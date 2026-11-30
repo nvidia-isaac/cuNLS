@@ -32,37 +32,50 @@ namespace cunlsdx {
 namespace factor {
 
 /**
- * Vector prior, item t: r = x - z (dim entries), J = I. Writes the item's residual and Jacobian
- * rows (FactorItems layout; either output may be null).
+ * Vector prior, one item: r = x - z (dim floats), J = I (dim x dim). Either output may be null.
  */
-__device__ __forceinline__ void VectorPriorItem(const FactorItems &items, int t,
-                                                const float *observations, int dim) {
-  if (items.residuals != nullptr) {
-    const float *z = observations + items.Factor(t) * dim;
-    const float *x = items.state_pointers[t];
-    for (int i = 0; i < dim; i++) items.residuals[dim * t + i] = x[i] - z[i];
+__device__ __forceinline__ void VectorPriorLinearize(const float *x, const float *z, int dim,
+                                                     float *r, float *J) {
+  if (r != nullptr) {
+    for (int i = 0; i < dim; i++) r[i] = x[i] - z[i];
   }
-  if (items.jacobians != nullptr) {
+  if (J != nullptr) {
     for (int i = 0; i < dim; i++) {
-      for (int j = 0; j < dim; j++) items.jacobians[(dim * t + i) * dim + j] = i == j ? 1.f : 0.f;
+      for (int j = 0; j < dim; j++) J[i * dim + j] = i == j ? 1.f : 0.f;
     }
   }
 }
 
+/** VectorPriorLinearize of item t of `items` (FactorItems layout; either output may be null). */
+__device__ __forceinline__ void VectorPriorItem(const FactorItems &items, int t,
+                                                const float *observations, int dim) {
+  VectorPriorLinearize(items.state_pointers[t], observations + items.Factor(t) * dim, dim,
+                       items.residuals != nullptr ? items.residuals + dim * t : nullptr,
+                       items.jacobians != nullptr
+                           ? items.jacobians + static_cast<long long>(dim) * dim * t
+                           : nullptr);
+}
+
 /**
- * SO(2) prior, item t: r = Log(Zᵀ X) = atan2(sin, cos), J = 1 (states and measurements are
- * row-major 2 x 2 rotations).
+ * SO(2) prior, one item: r = Log(Zᵀ X) = atan2(sin, cos) (1 float), J = 1 (states and
+ * measurements are row-major 2 x 2 rotations). Either output may be null.
  */
-__device__ __forceinline__ void SO2PriorItem(const FactorItems &items, int t,
-                                             const float *observations) {
-  const float *R = items.state_pointers[t];
-  const float c_curr = R[0], s_curr = R[2];
-  const float *R_target = observations + items.Factor(t) * 4;
-  const float c_tgt = R_target[0], s_tgt = R_target[2];
+__device__ __forceinline__ void SO2PriorLinearize(const float *X, const float *Z, float *r,
+                                                  float *J) {
+  const float c_curr = X[0], s_curr = X[2];
+  const float c_tgt = Z[0], s_tgt = Z[2];
   const float c_err = c_tgt * c_curr + s_tgt * s_curr;
   const float s_err = c_tgt * s_curr - s_tgt * c_curr;
-  if (items.residuals != nullptr) items.residuals[t] = atan2f(s_err, c_err);
-  if (items.jacobians != nullptr) items.jacobians[t] = 1.0f;
+  if (r != nullptr) r[0] = atan2f(s_err, c_err);
+  if (J != nullptr) J[0] = 1.0f;
+}
+
+/** SO2PriorLinearize of item t of `items` (FactorItems layout; either output may be null). */
+__device__ __forceinline__ void SO2PriorItem(const FactorItems &items, int t,
+                                             const float *observations) {
+  SO2PriorLinearize(items.state_pointers[t], observations + items.Factor(t) * 4,
+                    items.residuals != nullptr ? items.residuals + t : nullptr,
+                    items.jacobians != nullptr ? items.jacobians + t : nullptr);
 }
 
 /** E = Zᵀ X for SO(3) (row-major 3 x 3): X the state, Z the measured rotation. */

@@ -324,5 +324,12 @@ __device__ __forceinline__ void SL4Multiply(const float *x, const float *exp_del
 #undef DOT4
 }
 
+/** x ⊞ δ = x Exp(δ) for SL(4) (16 ambient floats, 15 tangent floats; right perturbation). */
+__device__ __forceinline__ void SL4Plus(const float *x, const float *delta, float *result) {
+  float E[16];
+  lie::ExpSL4(delta, E);
+  SL4Multiply(x, E, result);
+}
+
 }  // namespace manifold
 }  // namespace cunlsdx

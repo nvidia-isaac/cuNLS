@@ -190,50 +190,65 @@ __device__ inline void AddGradientEntry(const Storage &storage, const int *dims,
 }  // namespace detail
 
 /**
- * @brief Adds item t of `items` (m residuals, B = num_states states of tangent sizes
- * dims[0..B)) to `storage`, on the calling thread: H_item = JᵀJ and g_item = Jᵀr, O(m J²)
- * work. kAtomic: add with atomicAdd, for several threads adding to one system at once;
- * otherwise plain adds. The storage must be zeroed first. Prefer ScatterItemWarp unless J is
- * very small.
+ * @brief Adds one item to `storage`, on the calling thread: its m x J Jacobian `jacobian`
+ * (row-major, J = sum of dims[0..num_states)) and m residuals `residual` give H_item = JᵀJ and
+ * g_item = Jᵀr, O(m J²) work. kAtomic: add with atomicAdd, for several threads adding to one
+ * system at once; otherwise plain adds. The storage must be zeroed first. Prefer ScatterItemWarp
+ * unless J is very small.
  */
+template <bool kAtomic, typename Storage>
+__device__ inline void ScatterItem(const float *jacobian, const float *residual, int m,
+                                   int num_states, const int *dims, const Storage &storage) {
+  int J = 0;
+  for (int b = 0; b < num_states; ++b) J += dims[b];
+  for (int i = 0; i < J; ++i) {
+    float gi = 0.f;
+    for (int k = 0; k < m; ++k) gi += jacobian[k * J + i] * residual[k];
+    detail::AddGradientEntry<kAtomic>(storage, dims, i, gi);
+    for (int j = 0; j <= i; ++j) {
+      float hij = 0.f;
+      for (int k = 0; k < m; ++k) hij += jacobian[k * J + i] * jacobian[k * J + j];
+      detail::AddHessianEntry<kAtomic>(storage, dims, i, j, hij);
+    }
+  }
+}
+
+/** @brief ScatterItem of item t of `items` (FactorItems layout). */
 template <bool kAtomic, typename Storage>
 __device__ inline void ScatterItem(const FactorItems &items, int t, int m, int num_states,
                                    const int *dims, const Storage &storage) {
   int J = 0;
   for (int b = 0; b < num_states; ++b) J += dims[b];
-  const float *jac = items.jacobians + static_cast<long long>(t) * m * J;
-  const float *r = items.residuals + static_cast<long long>(t) * m;
-  for (int i = 0; i < J; ++i) {
-    float gi = 0.f;
-    for (int k = 0; k < m; ++k) gi += jac[k * J + i] * r[k];
-    detail::AddGradientEntry<kAtomic>(storage, dims, i, gi);
-    for (int j = 0; j <= i; ++j) {
-      float hij = 0.f;
-      for (int k = 0; k < m; ++k) hij += jac[k * J + i] * jac[k * J + j];
-      detail::AddHessianEntry<kAtomic>(storage, dims, i, j, hij);
-    }
-  }
+  ScatterItem<kAtomic>(items.jacobians + static_cast<long long>(t) * m * J,
+                       items.residuals + static_cast<long long>(t) * m, m, num_states, dims,
+                       storage);
 }
 
 /** @brief Floats of `stage` ScatterItemWarp needs per warp: m J + m. */
 __host__ __device__ constexpr int WarpStageFloats(int m, int num_cols) { return m * num_cols + m; }
 
 /**
- * @brief Adds item t to `storage` with the 32 lanes of a warp (all lanes call it, with the same
- * t; `lane` = lane index). The lanes load the item's Jacobian and residuals into `stage`
- * (WarpStageFloats(m, J) floats of the warp's own shared memory) with coalesced loads, then
- * split the J (J + 1) / 2 Hessian and J gradient entries among them, each an atomicAdd (lanes
- * of one item, and other warps, may hit the same entry). The storage must be zeroed first.
+ * @brief The largest WarpStageFloats of cuNLSDx's built-in factors: the SL(4) between factor,
+ * m = 15, J = 30 (465 floats). A stage of this size per warp fits every built-in factor.
+ */
+constexpr int kMaxWarpStageFloats = WarpStageFloats(15, 30);
+
+/**
+ * @brief Adds one item to `storage` with the 32 lanes of a warp (all lanes call it with the same
+ * item; `lane` = lane index). The lanes load its m x J Jacobian `jacobian` (row-major) and m
+ * residuals `residual` into `stage` (WarpStageFloats(m, J) floats of the warp's own shared
+ * memory; kMaxWarpStageFloats fits every built-in factor) with coalesced loads, then split the
+ * J (J + 1) / 2 Hessian and J gradient entries among them, each an atomicAdd (lanes of one item,
+ * and other warps, may hit the same entry). The storage must be zeroed first.
  */
 template <typename Storage>
-__device__ inline void ScatterItemWarp(const FactorItems &items, int t, int m, int num_states,
-                                       const int *dims, float *stage, int lane,
+__device__ inline void ScatterItemWarp(const float *jacobian, const float *residual, int m,
+                                       int num_states, const int *dims, float *stage, int lane,
                                        const Storage &storage) {
   int J = 0;
   for (int b = 0; b < num_states; ++b) J += dims[b];
-  const float *jac = items.jacobians + static_cast<long long>(t) * m * J;
-  for (int k = lane; k < m * J; k += 32) stage[k] = jac[k];
-  for (int k = lane; k < m; k += 32) stage[m * J + k] = items.residuals[t * m + k];
+  for (int k = lane; k < m * J; k += 32) stage[k] = jacobian[k];
+  for (int k = lane; k < m; k += 32) stage[m * J + k] = residual[k];
   __syncwarp();
   const float *r = stage + m * J;
   const int pairs = J * (J + 1) / 2;
@@ -252,6 +267,18 @@ __device__ inline void ScatterItemWarp(const FactorItems &items, int t, int m, i
     }
   }
   __syncwarp();  // `stage` may be reused for the warp's next item
+}
+
+/** @brief ScatterItemWarp of item t of `items` (FactorItems layout). */
+template <typename Storage>
+__device__ inline void ScatterItemWarp(const FactorItems &items, int t, int m, int num_states,
+                                       const int *dims, float *stage, int lane,
+                                       const Storage &storage) {
+  int J = 0;
+  for (int b = 0; b < num_states; ++b) J += dims[b];
+  ScatterItemWarp(items.jacobians + static_cast<long long>(t) * m * J,
+                  items.residuals + static_cast<long long>(t) * m, m, num_states, dims, stage, lane,
+                  storage);
 }
 
 }  // namespace normal

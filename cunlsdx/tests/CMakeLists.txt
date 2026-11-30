@@ -19,3 +19,7 @@ add_test(NAME cunlsdx_normal_equations_test COMMAND cunlsdx_normal_equations_tes
 add_executable(cunlsdx_al_test al_test.cu)
 target_link_libraries(cunlsdx_al_test PRIVATE cunlsdx::cunlsdx)
 add_test(NAME cunlsdx_al_test COMMAND cunlsdx_al_test)
+
+add_executable(cunlsdx_api_test api_test.cu)
+target_link_libraries(cunlsdx_api_test PRIVATE cunlsdx::cunlsdx)
+add_test(NAME cunlsdx_api_test COMMAND cunlsdx_api_test)

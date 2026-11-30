@@ -143,5 +143,39 @@ __device__ __forceinline__ float ResidualScaling(float sq_norm, const LossValue 
   return sqrt_rho1 / (1.0f - (1.0f - sqrtf(D)));
 }
 
+/**
+ * @brief Applies `loss` to one item: m residuals `r` and, if not null, its m x cols Jacobian `J`
+ * (row-major), in place, so that the item's Gauss-Newton terms become those of ρ(|r|²):
+ * J ← sqrt(ρ') (J - α r (rᵀ J)) (Triggs correction; α = JacobianScalingAlpha) with the original
+ * r, then r ← ResidualScaling r. Returns ρ and its derivatives at s = |r|²: the item's cost is
+ * ½ ρ. With Trivial the item is unchanged.
+ */
+template <typename Loss>
+__device__ inline LossValue WeightItem(const Loss &loss, float *r, float *J, int m, int cols) {
+  float s = 0.f;
+  for (int i = 0; i < m; ++i) s += r[i] * r[i];
+  const LossValue v = loss(s);
+  const float alpha = JacobianScalingAlpha(s, v), w = sqrtf(v.first);
+  if (J != nullptr && (alpha != 0.f || w != 1.f)) {  // e.g. Huber inside its knee: J unchanged
+    for (int c = 0; c < cols; ++c) {
+      float rJ = 0.f;
+      for (int i = 0; i < m; ++i) rJ += r[i] * J[i * cols + c];
+      for (int i = 0; i < m; ++i) J[i * cols + c] = w * (J[i * cols + c] - alpha * r[i] * rJ);
+    }
+  }
+  const float scale = ResidualScaling(s, v);
+  if (scale != 1.f) {
+    for (int i = 0; i < m; ++i) r[i] *= scale;
+  }
+  return v;
+}
+
+/** @brief WeightItem with no loss: the item is unchanged; returns ρ = s = |r|². */
+__device__ inline LossValue WeightItem(const Trivial &, float *r, float *, int m, int) {
+  float s = 0.f;
+  for (int i = 0; i < m; ++i) s += r[i] * r[i];
+  return {s, 1.f, 0.f};
+}
+
 }  // namespace loss
 }  // namespace cunlsdx

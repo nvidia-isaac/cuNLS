@@ -20,8 +20,8 @@ One directory per module, one namespace per directory (`cunlsdx::<module>`);
 | `core` | `items.h`, `memory.cuh` | `FactorItems`, the residual and Jacobian layout every factor writes; 16-float vector loads / stores and coalesced warp row stores |
 | `lie` | `so3` `se2` `se3` `sim` `sl4` `quaternion` `step_defect` (`lie.cuh`: all) | Exp, Log (SO(3), SE(2/3), Sim(2/3), SL(4)), Jacobians, adjoints, inverses; rigid-body step defects with their Jacobians |
 | `manifold` | `plus.cuh` | x ⊞ δ of vectors (with box bounds) and every group |
-| `factor` | `prior` `between` `motion` `information` `dynamics` `clearance` `joint_axis` `registration` `reprojection` `imu` `kinematics` `bound`, `articulation.h` | residuals and analytic Jacobians per item (or per warp; some families ship their tuned `__global__` kernel templates); every Lie-group prior and between is one call, `<Group>PriorLinearize(X, Z, r, J)` / `<Group>BetweenLinearize(L, R, Δ, r, J)` |
-| `loss` | `robust_loss.cuh` | ρ, ρ', ρ'' and the Triggs correction |
+| `factor` | `prior` `between` `motion` `information` `dynamics` `clearance` `joint_axis` `registration` `reprojection` `imu` `kinematics` `bound`, `articulation.h` | residuals and analytic Jacobians per item (or per warp; some families ship their tuned `__global__` kernel templates); every prior and between (vectors, SO(2), and every Lie group) is one call, `<Kind>PriorLinearize(X, Z, r, J)` / `<Kind>BetweenLinearize(L, R, Δ, r, J)` |
+| `loss` | `robust_loss.cuh` | ρ, ρ', ρ'' and the Triggs correction; `WeightItem` applies a loss to one item's residual and Jacobian |
 | `normal` | `assembly.cuh`, `pattern.cuh`, `curvature.cuh` | H += JᵀJ, g += Jᵀr into dense, CSR or BSR storage; write offsets from a sorted pattern; δᵀHδ and δᵀ diag(H) δ |
 | `step` | `lm_gn.cuh` | LM damping and its update, accept or reject a step, convergence |
 | `al` | `residual.cuh`, `multipliers.cuh`, `penalty.cuh` | augmented Lagrangian, the method's math: constraint rows as residuals, violations, multiplier updates, the penalty rule (with its stall signal). The outer loop and its policy (caps, stopping, warm starts) are the engine's |
@@ -32,9 +32,11 @@ One directory per module, one namespace per directory (`cunlsdx::<module>`);
 #include "cunlsdx/cunlsdx.cuh"
 using namespace cunlsdx;
 
-// 1. linearize: factor functions write residuals and Jacobians (FactorItems layout)
+// 1. linearize one item, then apply the robust loss to it (ρ: the item's cost is ½ ρ)
+factor::SE3BetweenLinearize(L, R, D, r, J);
+const loss::LossValue rho = loss::WeightItem(loss::Huber{1.f}, r, J, m, cols);
 // 2. H = Σ JᵀJ, g = Σ Jᵀr: a warp per item, into the caller's storage
-normal::ScatterItemWarp(items, t, m, num_states, dims, stage, lane,
+normal::ScatterItemWarp(J, r, m, num_states, dims, stage, lane,
                         normal::DenseStorage{columns, H, n, g});
 // 3. damping
 lambda = step::UpdatedLambda(rule, first, lambda, outcome, rejected, quality);
@@ -126,6 +128,8 @@ NVRTC programs.
   mappings, against a host reference (states of tangent 6 and 3, fixed states, one state in
   both slots of an item); the curvature; the LM and GN step decisions.
 - `tests/al_test.cu`: residual rows, violations, multipliers, penalty growth and stalling.
+- `tests/api_test.cu`: the vector and SO(2) one-call factors, `WeightItem`, `SL4Plus`, the pointer
+  forms of `ScatterItem`.
 - `examples/batched_pose_graph_lm.cu` checks its own result and runs under `ctest`.
 - `benchmarks/normal_bench.cu`, `benchmarks/primitives_bench.cu`: the table above. Factor
   families are benchmarked through cuNLS (`tests/factor_benchmark*_test.cpp`, with a bandwidth

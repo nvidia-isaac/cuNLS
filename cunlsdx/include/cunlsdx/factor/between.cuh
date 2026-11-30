@@ -37,33 +37,32 @@ namespace cunlsdx {
 namespace factor {
 
 /**
- * Vector between, item t: r = l - r - δ (dim entries), J = [I, -I] (dim x 2 dim). Writes the
- * item's residual and, if requested, Jacobian rows (FactorItems layout).
+ * Vector between, one item: r = l - r - δ (dim floats), J = [I, -I] (dim x 2 dim). Either output
+ * may be null.
  */
-__device__ __forceinline__ void VectorBetweenItem(const FactorItems &items, int t,
-                                                  const float *deltas, int dim) {
-  const float *left = items.state_pointers[2 * t];
-  const float *right = items.state_pointers[2 * t + 1];
-  const float *d = deltas + items.Factor(t) * dim;
-  float *res = items.residuals + t * dim;
-  for (int i = 0; i < dim; ++i) {
-    res[i] = left[i] - right[i] - d[i];
+__device__ __forceinline__ void VectorBetweenLinearize(const float *left, const float *right,
+                                                       const float *d, int dim, float *r,
+                                                       float *J) {
+  if (r != nullptr) {
+    for (int i = 0; i < dim; ++i) r[i] = left[i] - right[i] - d[i];
   }
-
-  if (items.jacobians == nullptr) {
-    return;
-  }
-
-  float *J = items.jacobians + t * dim * (2 * dim);
-  for (int r = 0; r < dim; ++r) {
-    for (int c = 0; c < 2 * dim; ++c) {
-      J[r * (2 * dim) + c] = 0.f;
+  if (J != nullptr) {
+    for (int i = 0; i < dim; ++i) {
+      for (int c = 0; c < 2 * dim; ++c) {
+        J[i * (2 * dim) + c] = c == i ? 1.f : (c == dim + i ? -1.f : 0.f);
+      }
     }
   }
-  for (int i = 0; i < dim; ++i) {
-    J[i * (2 * dim) + i] = 1.f;
-    J[i * (2 * dim) + dim + i] = -1.f;
-  }
+}
+
+/** VectorBetweenLinearize of item t of `items` (FactorItems layout; Jacobian if requested). */
+__device__ __forceinline__ void VectorBetweenItem(const FactorItems &items, int t,
+                                                  const float *deltas, int dim) {
+  VectorBetweenLinearize(items.state_pointers[2 * t], items.state_pointers[2 * t + 1],
+                         deltas + items.Factor(t) * dim, dim, items.residuals + t * dim,
+                         items.jacobians != nullptr
+                             ? items.jacobians + static_cast<long long>(t) * dim * 2 * dim
+                             : nullptr);
 }
 
 /** SO(2) error E = (Lᵀ R) Δ (2 x 2), into `out` (4 floats). */

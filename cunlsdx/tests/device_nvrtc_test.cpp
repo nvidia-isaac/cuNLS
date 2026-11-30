@@ -63,6 +63,14 @@ extern "C" __global__ void normal_equations(FactorItems items, const float *delt
                                                         offsets, H, g, normal::View::kLower});
   normal::ScatterItemWarp(items, 0, 3, 2, dims, stage, threadIdx.x % 32,
                           normal::CsrStorage(columns, 2, (const int *)deltas, offsets, H, g));
+  normal::ScatterItemWarp(items.jacobians, items.residuals, 3, 2, dims, stage, threadIdx.x % 32,
+                          normal::DenseStorage{columns, H, 6, g});
+  factor::VectorPriorLinearize(deltas, deltas + 3, 3, out, H);
+  factor::VectorBetweenLinearize(deltas, deltas + 3, deltas + 6, 3, out, H);
+  factor::SO2PriorLinearize(deltas, deltas + 4, out, H);
+  const loss::LossValue lv = loss::WeightItem(loss::Cauchy{1.f, 1.f}, out, H, 3, 6);
+  manifold::SL4Plus(H, deltas, g);
+  out[0] += lv.rho;
   const normal::Curvature c = normal::DenseCurvatureRow(H + 6 * threadIdx.x, 6, delta, threadIdx.x);
   H[threadIdx.x * 7] += step::DampingEntry(1e-3f, H[threadIdx.x * 7], 1e-6f);
   const step::StepTolerances tol{1e-10f, 0.f, 1e-10f, 0.f};
