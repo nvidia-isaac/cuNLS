@@ -1,0 +1,64 @@
+# AGENTS.md: cunlsdx
+
+Header-only device functions for nonlinear least squares, Dx style; cuNLS's kernels call them
+(`add_subdirectory` in the top-level `CMakeLists.txt`). Its own CMake project: builds, tests
+and benchmarks standalone. Read `README.md` first.
+
+## Scope
+
+General purpose: the nonlinear side of a least-squares solver, for any engine (Warp, cuNLS,
+third parties). Lie groups, x ⊞ δ, factor residuals and Jacobians, robust losses, the normal
+equations into the storages NVIDIA's solvers take (dense, CSR, BSR), LM / GN step control, and
+the augmented Lagrangian (constraint rows, violations, multipliers, the penalty rule). Warp's
+NLS minimizers are to be built on it, as cuNLS's kernels are.
+
+What belongs: the math of an NLS method, free of engine policy. A function is in if it is part
+of a model, a linearization, a step or a constrained formulation; it is out if it encodes how
+one engine runs its loop: iteration counts and caps, phases (cuNLS's AL polishing), stopping
+and status bookkeeping, warm starts, real-time modes, active-set heuristics. Those live with the
+minimizer (cuNLS's, or Warp's). Not here either: linear solvers (the caller's choice), sparsity
+patterns (host work), host-side launchers (cuNLS's `*_kernels.cuh`, see `cunls/AGENTS.md`). Add
+a feature when an engine needs it, not because one could; a storage or mapping no NVIDIA solver
+uses stays out.
+
+cuNLS does not have to use every function here, and may keep its own kernel where a benchmark
+shows it is faster (its sparse Cholesky, `BlockHessianAssembler`, the BA products). The reverse
+also holds: a cuNLSDx function is not changed to fit one cuNLS kernel at the cost of generality.
+
+## Layout
+
+`include/cunlsdx/<module>/`, one namespace per module (`core` is the base `cunlsdx`
+namespace): `core`, `lie`, `manifold`, `factor`, `loss`, `normal`, `step`, `al`;
+`cunlsdx.cuh` includes everything. A new header goes into its module and into `cunlsdx.cuh`.
+
+## Rules
+
+- Device code only: no host functions, no CUDA runtime calls, no allocation, no host-only
+  headers, no `math.h` macros (`INFINITY`: use `__int_as_float(0x7f800000)`).
+  `tests/device_nvrtc_test.cpp` compiles every header alone and the kernels of each module with
+  NVRTC; keep it passing.
+- Each header includes what it uses (the NVRTC test checks it header by header).
+- Functions work on one item, warp or block; the caller picks the threads and owns the memory
+  (outputs through pointers, so the caller can pass registers or shared memory). Where turning a
+  tuned kernel into a function changed its machine code (IMU, kinematics), the header holds the
+  `__global__` kernel template itself, which a JIT can compile and launch.
+- `__global__` functions in headers are templates, so the headers can be included in several
+  translation units.
+- No dependency on cuNLS: no `cunls/` includes, no spdlog, no `dvector`.
+
+## Speed is measured, not assumed
+
+- `benchmarks/` report every primitive's bandwidth as % of the GPU's copy bandwidth (L2 flushed
+  between runs); the README's table holds the current numbers. A change to a primitive reruns
+  its benchmark on an idle GPU, both GPU generations when available.
+- A kernel moved between cuNLS and here keeps its math, thread mapping, block size and launch
+  order; compare SASS (`cuobjdump -sass`) and run cuNLS's factor benchmarks
+  (`tests/factor_benchmark*_test.cpp`, `--gtest_also_run_disabled_tests`). Keep `__restrict__`
+  on the pointers in the kernel itself: qualifiers on an inlined function's parameters can be
+  lost.
+
+## Testing
+
+Build standalone (`cmake -S cunlsdx -B <dir>`) and run `ctest` (NVRTC, normal equations, AL,
+the batched pose-graph example). Then run cuNLS's C++ tests, which evaluate every factor, state,
+loss, step-control and augmented-Lagrangian path through these functions.

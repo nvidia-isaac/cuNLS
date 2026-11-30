@@ -18,54 +18,17 @@
 #include <cuda_runtime.h>
 
 #include "cunls/common/helper.h"
+#include "cunls/state/state_kernels.cuh"
+#include "cunls/state/vector_state_batch.h"
 
 namespace cunls {
-
-namespace {
-
-/**
- * @brief One thread per state: result = x + delta per component; with bounds,
- * a component with a nonzero delta is clamped into [lower, upper] (bounds
- * entry k % bound_values).
- */
-__global__ void vector_plus_kernel(const float *x, const float *delta, float *x_plus_delta,
-                                   int num_params, int dim, const float *lower, const float *upper,
-                                   size_t bound_values) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-
-  if (tid < num_params) {
-    const float *x_vec = x + tid * dim;
-    const float *delta_vec = delta + tid * dim;
-    float *result_vec = x_plus_delta + tid * dim;
-
-    for (int i = 0; i < dim; i++) {
-      float v = x_vec[i] + delta_vec[i];
-      if (lower != nullptr && delta_vec[i] != 0.f) {
-        const size_t k = (static_cast<size_t>(tid) * dim + i) % bound_values;
-        v = fminf(fmaxf(v, lower[k]), upper[k]);
-      }
-      result_vec[i] = v;
-    }
-  }
-}
-
-/** @brief Maximum CUDA block size for the vector_plus_kernel. */
-constexpr size_t kMaxBlockSize = 256;
-
-}  // namespace
 
 /** @copydoc CalculateVectorPlus */
 void CalculateVectorPlus(const float *x, const float *delta, float *x_plus_delta, size_t num_params,
                          int dim, cudaStream_t stream, const float *lower, const float *upper,
                          size_t bound_values) {
-  if (num_params == 0) {
-    return;
-  }
-  size_t num_cuda_blocks = (num_params + kMaxBlockSize - 1) / kMaxBlockSize;
-  vector_plus_kernel<<<num_cuda_blocks, kMaxBlockSize, 0, stream>>>(
-      x, delta, x_plus_delta, num_params, dim, bound_values > 0 ? lower : nullptr, upper,
-      bound_values);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  THROW_ON_KERNEL_ERROR(cunls::kernels::state::PlusVector(x, delta, x_plus_delta, num_params, dim,
+                                                          stream, lower, upper, bound_values));
 }
 
 }  // namespace cunls

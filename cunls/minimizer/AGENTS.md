@@ -20,7 +20,10 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   λ-update + damping kernel; all LM state lives there).
 - `problem_partition.h`: `ProblemPartition` (subproblem maps and sums, the device step decision
   `StepControl`, deterministic reductions, one-subproblem fast paths).
-- `augmented_lagrangian_minimizer.h`: AL outer loop around a GN / LM `Minimizer &`; finds
+- `augmented_lagrangian_minimizer.h`: AL outer loop around a GN / LM `Minimizer &` (the
+  method's math, AL rows, violations, multipliers and the penalty rule, is cuNLSDx's
+  `cunlsdx/al/`; this minimizer's policy stays here: the subproblem status machine, inner caps
+  and polishing, penalty warm starts, the box active set, and the kernels); finds
   constraint batches by type; per-subproblem penalties and stopping on the device. The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`

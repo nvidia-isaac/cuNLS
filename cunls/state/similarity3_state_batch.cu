@@ -16,75 +16,10 @@
  */
 
 #include "cunls/common/helper.h"
-#include "cunls/math/lie_device.cuh"
 #include "cunls/state/similarity3_state_batch.h"
+#include "cunls/state/state_kernels.cuh"
 
 namespace cunls {
-
-namespace {
-
-constexpr int kBlockSize = 256;
-
-/** Fused Sim(3) Exp + row-major multiply: result = x * Exp(xi) (4x4 row-major). */
-__global__ void sim3_apply_update_fused_kernel(const float *__restrict__ x,
-                                               const float *__restrict__ delta,
-                                               float *__restrict__ result, int n) {
-  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-  if (tid >= n) {
-    return;
-  }
-
-  const float *xi = delta + tid * 7;
-  float w1 = xi[0], w2 = xi[1], w3 = xi[2];
-  float u1 = xi[3], u2 = xi[4], u3 = xi[5];
-  float lambda = xi[6];
-
-  const float theta2 = w1 * w1 + w2 * w2 + w3 * w3;
-
-  // The Sim(3) exponential coefficients (shared with ComputeLogSim3): float32-safe at small angles
-  // and small log-scales, where the closed forms cancel.
-  float A1, A2, P_c, Q_c, R_c;
-  lie_device::Sim3VCoefficients(theta2, lambda, &A1, &A2, &P_c, &Q_c, &R_c);
-
-  const float ct_val = 1.0f - A2 * theta2;
-  const float e00 = ct_val + A2 * w1 * w1;
-  const float e01 = A2 * w1 * w2 - A1 * w3;
-  const float e02 = A2 * w1 * w3 + A1 * w2;
-  const float e10 = A2 * w2 * w1 + A1 * w3;
-  const float e11 = ct_val + A2 * w2 * w2;
-  const float e12 = A2 * w2 * w3 - A1 * w1;
-  const float e20 = A2 * w3 * w1 - A1 * w2;
-  const float e21 = A2 * w3 * w2 + A1 * w1;
-  const float e22 = ct_val + A2 * w3 * w3;
-
-  const float diag = P_c - R_c * theta2;
-  const float dot_wu = w1 * u1 + w2 * u2 + w3 * u3;
-  const float cx = w2 * u3 - w3 * u2;
-  const float cy = w3 * u1 - w1 * u3;
-  const float cz = w1 * u2 - w2 * u1;
-  const float e03 = diag * u1 + Q_c * cx + R_c * w1 * dot_wu;
-  const float e13 = diag * u2 + Q_c * cy + R_c * w2 * dot_wu;
-  const float e23 = diag * u3 + Q_c * cz + R_c * w3 * dot_wu;
-
-  const float e33 = expf(-lambda);
-
-  const float *xm = x + tid * 16;
-  float *rm = result + tid * 16;
-
-#pragma unroll
-  for (int r = 0; r < 4; ++r) {
-    const float xr0 = xm[r * 4 + 0];
-    const float xr1 = xm[r * 4 + 1];
-    const float xr2 = xm[r * 4 + 2];
-    const float xr3 = xm[r * 4 + 3];
-    rm[r * 4 + 0] = xr0 * e00 + xr1 * e10 + xr2 * e20;
-    rm[r * 4 + 1] = xr0 * e01 + xr1 * e11 + xr2 * e21;
-    rm[r * 4 + 2] = xr0 * e02 + xr1 * e12 + xr2 * e22;
-    rm[r * 4 + 3] = xr0 * e03 + xr1 * e13 + xr2 * e23 + xr3 * e33;
-  }
-}
-
-}  // namespace
 
 Similarity3StateBatch::Similarity3StateBatch(const float *device_ptr, size_t capacity)
     : Base(device_ptr, capacity) {}
@@ -101,9 +36,7 @@ void Similarity3StateBatch::Plus(const float *x, const float *delta, float *x_pl
     return;
   }
   const int n = static_cast<int>(num_transforms);
-  const int grid = (n + kBlockSize - 1) / kBlockSize;
-  sim3_apply_update_fused_kernel<<<grid, kBlockSize, 0, stream>>>(x, delta, x_plus_delta, n);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  THROW_ON_KERNEL_ERROR(cunls::kernels::state::PlusSim3(x, delta, x_plus_delta, n, stream));
 }
 
 }  // namespace cunls

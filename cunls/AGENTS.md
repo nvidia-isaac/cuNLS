@@ -24,6 +24,26 @@ This directory contains all core library modules and the public umbrella header
 - `robustifier/AGENTS.md`: robust loss batches.
 - `state/AGENTS.md`: manifold state batch implementations and update orchestration.
 
+## Kernels and cuNLSDx
+
+The per-item math (Lie groups, x ⊞ δ, factor residuals and Jacobians, robust losses, LM / GN
+step control, the augmented-Lagrangian rules) is cuNLSDx's (`cunlsdx/include/cunlsdx/<module>/`,
+see `cunlsdx/README.md`). Each module launches it
+from internal `*_kernels.cuh` headers next to its classes (`factor/**/<family>_kernels.cuh`,
+`state/state_kernels.cuh`, `math/lie_batch.cuh`, `robustifier/robust_loss_kernels.cuh`,
+`minimizer/{step_control,reduce}_kernels.cuh`), in namespace `cunls::kernels`: CUB-style
+launchers that never allocate, never synchronize, and return a `kernels::Status`
+(`common/kernel_status.h`) that the classes turn into exceptions (`THROW_ON_KERNEL_ERROR`). A
+kernel keeps its math, thread mapping and launch bounds when it moves between the two: compare
+SASS and the factor benchmarks (`tests/factor_benchmark*_test.cpp`). Names that exist both in
+`cunls` and in `cunlsdx` (`QuadrotorParameters`, `ImuParameters`, ...) are written
+`::cunlsdx::...` in the kernel headers: unqualified lookup would find the `cunls` one.
+
+cuNLSDx is general purpose and cuNLS need not use all of it: cuNLS keeps its own kernel where a
+benchmark shows it is faster (the sparse Cholesky in `linear_solver/sparse_cholesky*`,
+`minimizer/block_hessian_assembler`, the BA products), and a cuNLSDx function is not bent to
+fit one cuNLS kernel. Moving a kernel either way needs the benchmark, not just the tests.
+
 ## Typical dependency direction
 
 `factor/state` -> `minimizer` -> `linear_solver`/`math` + `common`. Two exceptions:

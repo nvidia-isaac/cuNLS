@@ -15,126 +15,16 @@
  * limitations under the License.
  */
 
+// The dynamics factor: the linearization kernels are in cunls/factor/dynamics/dynamics_kernels.cuh,
+// on cuNLSDx's device functions.
+
 #include <stdexcept>
 
 #include "cunls/common/helper.h"
+#include "cunls/factor/dynamics/dynamics_kernels.cuh"
 #include "cunls/factor/dynamics/se2_kinematic_bicycle_factor_batch.h"
-#include "cunls/math/lie_device.cuh"
 
 namespace cunls {
-
-namespace {
-
-/**
- * Factor (measurement) index of evaluation item `item`: factor_ids[item], or
- * item modulo the batch size when factor_ids is null (see FactorBatch::Evaluate).
- */
-__device__ __forceinline__ int FactorMeasurementIndex(int item, const int *factor_ids,
-                                                      int num_factors) {
-  if (factor_ids != nullptr) {
-    return factor_ids[item];
-  }
-  return item < num_factors ? item : item % num_factors;
-}
-
-}  // namespace
-
-namespace {
-
-constexpr int kBlockSize = 128;
-constexpr int kRows = 5;                         // residual size
-constexpr int kColumns = 3 + 2 + 2 + 3 + 2;      // T_k, z_k, u_k, T_{k+1}, z_{k+1}
-constexpr int kJacobianSize = kRows * kColumns;  // 60 floats per item
-
-/**
- * One thread per item. The per-item outputs are staged in shared memory (odd
- * strides: no bank conflicts) and the block then writes its contiguous ranges
- * of residuals and Jacobians with coalesced stores. kJacobian selects the
- * residual-only variant at compile time.
- */
-template <bool kJacobian>
-__global__ void __launch_bounds__(kBlockSize)
-    SE2KinematicBicycleKernel(const float *__restrict__ time_steps, float wheelbase,
-                              float const *const *__restrict__ state_pointers,
-                              float *__restrict__ residuals, float *__restrict__ jacobians,
-                              int num_items, const int *__restrict__ factor_ids, int num_factors) {
-  constexpr int kStride = kJacobian ? kRows + kJacobianSize : kRows;  // 65 or 5
-  __shared__ float out[kBlockSize * kStride];
-  const int first = blockIdx.x * kBlockSize;
-  const int t = first + threadIdx.x;
-
-  if (t < num_items) {
-    const int f = FactorMeasurementIndex(t, factor_ids, num_factors);
-    const lie_device::SE2Element X = lie_device::LoadSE2Element(state_pointers[5 * t + 0]);
-    const float *z = state_pointers[5 * t + 1];
-    const float *u = state_pointers[5 * t + 2];
-    const lie_device::SE2Element Y = lie_device::LoadSE2Element(state_pointers[5 * t + 3]);
-    const float *z_next = state_pointers[5 * t + 4];
-    const float dt = __ldg(time_steps + f);
-    const float v = __ldg(z), tan_delta = tanf(__ldg(z + 1));
-    const float a = __ldg(u), steer_rate = __ldg(u + 1);
-
-    // Pose: step dt ξ with ξ = [v, 0, v tan δ / L]. Speed and steering: Euler.
-    const float step[3] = {dt * v, 0.f, dt * v * tan_delta / wheelbase};
-    lie_device::SE2Element E;
-    float res[3];
-    lie_device::SE2StepDefect(X, Y, step, &E, res);
-
-    float *o = out + threadIdx.x * kStride;
-    o[0] = res[0];
-    o[1] = res[1];
-    o[2] = res[2];
-    o[3] = __ldg(z_next) - v - dt * a;
-    o[4] = __ldg(z_next + 1) - __ldg(z + 1) - dt * steer_rate;
-
-    if constexpr (kJacobian) {
-      // Pose rows: step defect rows (lie_device::SE2StepDefectRow) with
-      // ∂ξ/∂z = [[1, 0], [0, 0], [tan δ / L, v (1 + tan² δ) / L]]; nothing on u_k
-      // and z_{k+1}.
-      lie_device::SE2StepDefectJacobian J;
-      lie_device::InitSE2StepDefectJacobian(res, step, E, &J);
-      const float dw_dv = tan_delta / wheelbase;
-      const float dw_ddelta = v * (1.f + tan_delta * tan_delta) / wheelbase;
-#pragma unroll
-      for (int i = 0; i < 3; ++i) {
-        float *row = o + kRows + i * kColumns;
-        float m[3];
-        lie_device::SE2StepDefectRow(J, i, dt, row, m, row + 7);
-        row[3] = m[0] + m[2] * dw_dv;
-        row[4] = m[2] * dw_ddelta;
-        row[5] = 0.f;
-        row[6] = 0.f;
-        row[10] = 0.f;
-        row[11] = 0.f;
-      }
-      // Speed and steering rows: z_{k+1} - z_k - dt u_k.
-#pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        float *row = o + kRows + (3 + i) * kColumns;
-#pragma unroll
-        for (int j = 0; j < kColumns; ++j) row[j] = 0.f;
-        row[3 + i] = -1.f;
-        row[5 + i] = -dt;
-        row[10 + i] = 1.f;
-      }
-    }
-  }
-  __syncthreads();
-
-  // Coalesced block writes: items [first, first + count) are contiguous in the outputs.
-  const int count = min(kBlockSize, num_items - first);
-  for (int i = threadIdx.x; i < count * kRows; i += kBlockSize) {
-    residuals[static_cast<size_t>(first) * kRows + i] = out[(i / kRows) * kStride + i % kRows];
-  }
-  if constexpr (kJacobian) {
-    for (int i = threadIdx.x; i < count * kJacobianSize; i += kBlockSize) {
-      jacobians[static_cast<size_t>(first) * kJacobianSize + i] =
-          out[(i / kJacobianSize) * kStride + kRows + i % kJacobianSize];
-    }
-  }
-}
-
-}  // namespace
 
 SE2KinematicBicycleFactorBatch::SE2KinematicBicycleFactorBatch(const float *time_steps,
                                                                float wheelbase, size_t capacity)
@@ -154,17 +44,14 @@ bool SE2KinematicBicycleFactorBatch::Evaluate(float *residuals, float *jacobians
   const size_t num_factors = NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
   if (num_items == 0 || num_factors == 0) return true;
-  const unsigned blocks = static_cast<unsigned>((num_items + kBlockSize - 1) / kBlockSize);
-  if (jacobians != nullptr) {
-    SE2KinematicBicycleKernel<true><<<blocks, kBlockSize, 0, stream>>>(
-        time_steps_, wheelbase_, state_pointers, residuals, jacobians, static_cast<int>(num_items),
-        factor_ids, static_cast<int>(num_factors));
-  } else {
-    SE2KinematicBicycleKernel<false><<<blocks, kBlockSize, 0, stream>>>(
-        time_steps_, wheelbase_, state_pointers, residuals, nullptr, static_cast<int>(num_items),
-        factor_ids, static_cast<int>(num_factors));
-  }
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  const cunlsdx::FactorItems items{static_cast<int>(num_items),
+                                   static_cast<int>(num_factors),
+                                   factor_ids,
+                                   state_pointers,
+                                   residuals,
+                                   jacobians};
+  THROW_ON_KERNEL_ERROR(
+      cunls::kernels::factor::LinearizeSE2KinematicBicycle(items, time_steps_, wheelbase_, stream));
   return true;
 }
 

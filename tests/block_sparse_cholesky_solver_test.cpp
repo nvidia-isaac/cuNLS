@@ -332,10 +332,10 @@ TEST(BlockSparseCholeskyPlanTest, PanelsCoverTheColumns) {
   CudaStream stream;
   BlockSparseCholeskySolver solver;
   ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
-  const internal::CholeskyPlan &plan = solver.Plan();
+  const cunls::kernels::detail::CholeskyPlan &plan = solver.Plan();
   int next = 0;
   for (const auto &panel : plan.panels) {
-    EXPECT_LE(panel.width, internal::kCholeskyPanelWidth);
+    EXPECT_LE(panel.width, cunls::kernels::detail::kCholeskyPanelWidth);
     EXPECT_GE(panel.col, next);
     next = panel.col + panel.width;
   }
@@ -347,8 +347,9 @@ TEST(BlockSparseCholeskyPlanTest, PanelsCoverTheColumns) {
  * Per panel (factor, backward) or run (update): the tasks of the program's launches of that
  * phase that start it (a warp, or the CTA of its first tile).
  */
-std::vector<int> Started(const internal::CholeskyPlan &plan, internal::CholeskyPlan::Phase phase) {
-  using Phase = internal::CholeskyPlan::Phase;
+std::vector<int> Started(const cunls::kernels::detail::CholeskyPlan &plan,
+                         cunls::kernels::detail::CholeskyPlan::Phase phase) {
+  using Phase = cunls::kernels::detail::CholeskyPlan::Phase;
   std::vector<int> started(phase == Phase::kUpdate ? plan.runs.size() : plan.panels.size(), 0);
   for (const auto &launch : plan.program) {
     if (launch.phase != phase) continue;
@@ -362,7 +363,7 @@ std::vector<int> Started(const internal::CholeskyPlan &plan, internal::CholeskyP
 }
 
 TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
-  using Phase = internal::CholeskyPlan::Phase;
+  using Phase = cunls::kernels::detail::CholeskyPlan::Phase;
   auto plan_of = [](const BlockPattern &pattern) {
     const HostSystem s = MakeSystem(pattern, 1);
     DeviceSystem d(s);
@@ -371,16 +372,16 @@ TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
     EXPECT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
     return solver.Plan();
   };
-  constexpr int kBatch = internal::kCholeskyMinSmallPanelsPerLevel;
+  constexpr int kBatch = cunls::kernels::detail::kCholeskyMinSmallPanelsPerLevel;
   // A batch of 32-row blocks: every panel a warp; roots, so one factor launch is the program.
-  const internal::CholeskyPlan blocks = plan_of(Replicate({{32}, {}}, kBatch));
+  const cunls::kernels::detail::CholeskyPlan blocks = plan_of(Replicate({{32}, {}}, kBatch));
   EXPECT_EQ(blocks.num_small_panels, static_cast<int>(blocks.panels.size()));
   ASSERT_EQ(blocks.program.size(), 1u);
   EXPECT_EQ(blocks.program[0].phase, Phase::kFactor);
   EXPECT_EQ(blocks.program[0].warp_width, 32);
   EXPECT_EQ(plan_of(Replicate({{6}, {}}, kBatch)).program[0].warp_width, 8);
   // 33 rows, or too few panels in the level: the CTA kernels, the roots again in one launch.
-  const internal::CholeskyPlan tall = plan_of(Replicate({{33}, {}}, kBatch));
+  const cunls::kernels::detail::CholeskyPlan tall = plan_of(Replicate({{33}, {}}, kBatch));
   EXPECT_EQ(tall.num_small_panels, 0);
   ASSERT_EQ(tall.program.size(), 1u);
   EXPECT_EQ(tall.program[0].warp_width, 0);
@@ -388,7 +389,7 @@ TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
   // Chains and grids: every panel factored once, every run applied once, every panel but a
   // root (solved backward by its factor task) solved backward once.
   for (const BlockPattern &one : {BlockChain(40, 6), Grid(4, 4, 2)}) {
-    const internal::CholeskyPlan plan = plan_of(Replicate(one, kBatch));
+    const cunls::kernels::detail::CholeskyPlan plan = plan_of(Replicate(one, kBatch));
     EXPECT_GT(plan.num_small_panels, 0);
     const std::vector<int> factored = Started(plan, Phase::kFactor);
     const std::vector<int> backward = Started(plan, Phase::kBackward);
@@ -410,8 +411,9 @@ TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
 class BlockSparseCholeskyBatchTest : public ::testing::TestWithParam<int> {};
 
 /** The tests below run on one system (CTA kernels) and on a batch of copies (warp kernels). */
-INSTANTIATE_TEST_SUITE_P(Copies, BlockSparseCholeskyBatchTest,
-                         ::testing::Values(1, internal::kCholeskyMinSmallPanelsPerLevel));
+INSTANTIATE_TEST_SUITE_P(
+    Copies, BlockSparseCholeskyBatchTest,
+    ::testing::Values(1, cunls::kernels::detail::kCholeskyMinSmallPanelsPerLevel));
 
 TEST_P(BlockSparseCholeskyBatchTest, SkipsIdleComponents) {
   const int kChains = 3 * GetParam(), kBlocks = 12, kSize = 6;

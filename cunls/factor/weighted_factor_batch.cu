@@ -15,73 +15,18 @@
  * limitations under the License.
  */
 
+// The weighted wrapper: the weighting kernels are in cunls/factor/wrapper_kernels.cuh, on cuNLSDx's
+// device functions.
+
 #include <cuda_runtime.h>
 
 #include <numeric>
 
 #include "cunls/common/helper.h"
 #include "cunls/factor/weighted_factor_batch.h"
+#include "cunls/factor/wrapper_kernels.cuh"
 
 namespace cunls {
-
-namespace {
-
-/**
- * Factor (measurement) index of evaluation item `item`: factor_ids[item], or
- * item modulo the batch size when factor_ids is null (see FactorBatch::Evaluate).
- */
-__device__ __forceinline__ int FactorMeasurementIndex(int item, const int *factor_ids,
-                                                      int num_factors) {
-  if (factor_ids != nullptr) {
-    return factor_ids[item];
-  }
-  return item < num_factors ? item : item % num_factors;
-}
-
-}  // namespace
-
-namespace {
-
-constexpr int kBlockSize = 256;
-
-__global__ void UniformScaleKernel(float weight, float *data, size_t total_elements) {
-  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < total_elements) {
-    data[idx] *= weight;
-  }
-}
-
-// Scales each item's `stride` consecutive floats by the weight of the item's
-// factor (FactorMeasurementIndex: factor_ids[item] or item % num_factors).
-__global__ void PerFactorScaleKernel(const float *weights, float *data, size_t stride,
-                                     size_t num_items, const int *factor_ids, int num_factors) {
-  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t total = num_items * stride;
-  if (idx < total) {
-    const int item = static_cast<int>(idx / stride);
-    data[idx] *= weights[FactorMeasurementIndex(item, factor_ids, num_factors)];
-  }
-}
-
-/**
- * Scales each item's `stride` consecutive floats of `data` by the weight of the
- * item's factor, weights[f], or by `uniform_weight` when weights is null.
- */
-void ScaleItems(float uniform_weight, const float *weights, float *data, size_t stride,
-                size_t num_items, const int *factor_ids, size_t num_factors, cudaStream_t stream) {
-  const size_t total = num_items * stride;
-  if (total == 0) return;
-  const unsigned num_blocks = static_cast<unsigned>((total + kBlockSize - 1) / kBlockSize);
-  if (weights == nullptr) {
-    UniformScaleKernel<<<num_blocks, kBlockSize, 0, stream>>>(uniform_weight, data, total);
-  } else {
-    PerFactorScaleKernel<<<num_blocks, kBlockSize, 0, stream>>>(
-        weights, data, stride, num_items, factor_ids, static_cast<int>(num_factors));
-  }
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
-
-}  // namespace
 
 bool EvaluateWeighted(const FactorBatch &inner, float uniform_weight,
                       const float *per_factor_weights, float *residuals, float *jacobians,
@@ -93,17 +38,19 @@ bool EvaluateWeighted(const FactorBatch &inner, float uniform_weight,
   if (!inner.Evaluate(residuals, jacobians, state_pointers, stream, factor_ids, num_items)) {
     return false;
   }
-  const size_t rsize = inner.ResidualsSize();
-  if (residuals != nullptr) {
-    ScaleItems(uniform_weight, per_factor_weights, residuals, rsize, num_items, factor_ids,
-               num_factors, stream);
-  }
+  size_t pitch = 0;
   if (jacobians != nullptr) {
     const auto sizes = inner.StateSizes();
-    const size_t pitch = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
-    ScaleItems(uniform_weight, per_factor_weights, jacobians, rsize * pitch, num_items, factor_ids,
-               num_factors, stream);
+    pitch = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
   }
+  const cunlsdx::FactorItems items{static_cast<int>(num_items),
+                                   static_cast<int>(num_factors),
+                                   factor_ids,
+                                   state_pointers,
+                                   residuals,
+                                   jacobians};
+  THROW_ON_KERNEL_ERROR(cunls::kernels::factor::WeightFactorItems(
+      items, inner.ResidualsSize(), pitch, uniform_weight, per_factor_weights, stream));
   return true;
 }
 

@@ -23,13 +23,26 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/step_control_kernels.cuh"
 
 namespace cunls {
+
+// The step-control codes are cuNLSDx's (cunlsdx/step/lm_gn.cuh).
+static_assert(static_cast<int>(kStepInactive) == cunlsdx::step::kStepInactive &&
+                  static_cast<int>(kStepTaken) == cunlsdx::step::kStepTaken &&
+                  static_cast<int>(kStepLineSearched) == cunlsdx::step::kStepLineSearched &&
+                  static_cast<int>(kStepRejected) == cunlsdx::step::kStepRejected &&
+                  static_cast<int>(kStepConverged) == cunlsdx::step::kStepConverged,
+              "step outcome codes differ from cuNLSDx");
+static_assert(
+    static_cast<int>(TerminationReason::CostTolerance) == cunlsdx::step::kCostTolerance &&
+        static_cast<int>(TerminationReason::StateTolerance) == cunlsdx::step::kStateTolerance &&
+        static_cast<int>(TerminationReason::RelativeReductionTolerance) ==
+            cunlsdx::step::kRelativeReductionTolerance &&
+        static_cast<int>(TerminationReason::NoCostDecrease) == cunlsdx::step::kNoCostDecrease &&
+        static_cast<int>(TerminationReason::NotDetermined) == cunlsdx::step::kNotConverged,
+    "convergence codes differ from cuNLSDx");
 namespace {
-
-constexpr int kThreads = 256;
-
-unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
 
 /**
  * Rejections in a row that take the damping from lambda_min to lambda_max
@@ -68,82 +81,6 @@ MinimizerOptions BaseOptions(const LevenbergMarquardtMinimizerOptions &o) {
 }
 
 /** The damping options the λ update reads (kernel arguments must be trivially copyable). */
-struct DampingRule {
-  float initial_lambda, lambda_min, lambda_max, lambda_upscale, lambda_downscale,
-      lambda_downscale_threshold, min_diagonal;
-};
-
-/** λ of a subproblem after its previous step's outcome (see the class comment). */
-__device__ float UpdatedLambda(const DampingRule &o, bool first, float lambda, int outcome,
-                               int rejected, float quality) {
-  if (first) return o.initial_lambda;
-  if (outcome == kStepRejected) {
-    // Nielsen's escalation: the k-th consecutive rejection multiplies by
-    // lambda_upscale * 2^(k-1). Floored at lambda_min first, so an initial
-    // lambda of 0 can grow.
-    return fminf(
-        fmaxf(lambda, o.lambda_min) * o.lambda_upscale * ldexpf(1.f, min(rejected - 1, 30)),
-        o.lambda_max);
-  }
-  if (outcome == kStepTaken && quality > o.lambda_downscale_threshold) {
-    return fminf(fmaxf(lambda * o.lambda_downscale, o.lambda_min), o.lambda_max);
-  }
-  // A step taken by the line search keeps the damping: the step length is the
-  // line search's job.
-  return lambda;
-}
-
-/**
- * One thread per row and per subproblem (whichever is more): thread p < P
- * writes subproblem p's updated λ to lambda_out; thread r < rows writes
- * λ'_{problem(r)} max(diag(H)_r, min_diagonal) to damping (recomputing λ', so no thread reads
- * what another writes).
- */
-__global__ void damping_kernel(size_t num_rows, size_t num_problems, const int *row_problem,
-                               DampingRule o, bool first, const int *outcome, const int *rejected,
-                               const float *quality, const float *lambda_in, float *lambda_out,
-                               const float *diagonal, float *damping) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < num_problems) {
-    lambda_out[i] = UpdatedLambda(o, first, first ? 0.f : lambda_in[i], first ? 0 : outcome[i],
-                                  first ? 0 : rejected[i], first ? 0.f : quality[i]);
-  }
-  if (i < num_rows) {
-    const int p = row_problem != nullptr ? row_problem[i] : 0;
-    const float lambda = UpdatedLambda(o, first, first ? 0.f : lambda_in[p], first ? 0 : outcome[p],
-                                       first ? 0 : rejected[p], first ? 0.f : quality[p]);
-    damping[i] = lambda * fmaxf(diagonal[i], o.min_diagonal);
-  }
-}
-
-/** ρ and the rules of the class comment, per active subproblem. */
-__global__ void classify_kernel(size_t num_problems, const float *cost, const float *new_cost,
-                                const float *step_squared, const float *diag_weight,
-                                const float *matrix_weight, const float *lambda, const int *active,
-                                float state_tolerance, float cost_tolerance,
-                                float relative_reduction_tolerance, float step_accept_threshold,
-                                float *quality, int *reject, int *converged) {
-  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems || !active[p]) return;
-  const float current = cost[p], updated = new_cost[p];
-  // The damped step solves (H + λD) δ = -g, so the model decrease
-  // -gᵀδ - ½ δᵀHδ is ½ δᵀHδ + λ δᵀDδ (H undamped; cost = ½ Σ ρ). Relative:
-  const float predicted = (0.5f * matrix_weight[p] + lambda[p] * diag_weight[p]) / current;
-  const float rho = (1.f - updated / current) / predicted;
-  quality[p] = rho;
-  // Written so that a NaN rho (non-finite cost) rejects.
-  reject[p] = !(rho >= step_accept_threshold);
-  TerminationReason reason = TerminationReason::NotDetermined;
-  if (step_squared[p] < state_tolerance) {
-    reason = TerminationReason::StateTolerance;
-  } else if (predicted < relative_reduction_tolerance) {
-    reason = TerminationReason::RelativeReductionTolerance;
-  } else if (updated < cost_tolerance) {
-    reason = TerminationReason::CostTolerance;
-  }
-  converged[p] = static_cast<int>(reason);
-}
-
 }  // namespace
 
 void internal::ValidateDamping(const std::string &where, float initial_lambda, float lambda_min,
@@ -197,15 +134,13 @@ void LevenbergMarquardtMinimizer::UpdateSystem(cudaStream_t stream, size_t itera
   // p, with λ updated in the same pass.
   system.ExtractScaledHessianDiagonal(stream, scaled_diagonal_);
   damping_.resize(scaled_diagonal_.size());
-  const size_t n = std::max(scaled_diagonal_.size(), num_problems);
-  damping_kernel<<<Blocks(n), kThreads, 0, stream>>>(
+  THROW_ON_KERNEL_ERROR(cunls::kernels::step::LmDamping(
       scaled_diagonal_.size(), num_problems, partition.RowProblem(),
-      DampingRule{options_.initial_lambda, options_.lambda_min, options_.lambda_max,
-                  options_.lambda_upscale, options_.lambda_downscale,
-                  options_.lambda_downscale_threshold, options_.min_diagonal},
+      cunlsdx::step::DampingRule{options_.initial_lambda, options_.lambda_min, options_.lambda_max,
+                                 options_.lambda_upscale, options_.lambda_downscale,
+                                 options_.lambda_downscale_threshold, options_.min_diagonal},
       first, partition.Outcome(), partition.Rejected(), quality_.data(), lambda_.data(),
-      next_lambda_.data(), scaled_diagonal_.data(), damping_.data());
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+      next_lambda_.data(), scaled_diagonal_.data(), damping_.data(), stream));
   std::swap(lambda_, next_lambda_);
   system.SetDamping(&damping_);
 }
@@ -228,12 +163,11 @@ void LevenbergMarquardtMinimizer::ClassifySteps(cudaStream_t stream, const Linea
   partition.SumRows(stream, step.data(), nullptr, hessian_diagonal->data(), diag_weight_.data());
   system.StepCurvature(stream, step, partition, matrix_weight_.data());
   const MinimizerOptions &base = Options();
-  classify_kernel<<<Blocks(n), kThreads, 0, stream>>>(
+  THROW_ON_KERNEL_ERROR(cunls::kernels::step::LmClassify(
       n, partition.Cost(), partition.NewCost(), partition.StepSquared(), diag_weight_.data(),
       matrix_weight_.data(), lambda_.data(), partition.Active(), base.state_tolerance,
       base.cost_tolerance, options_.relative_reduction_tolerance, options_.step_accept_threshold,
-      quality_.data(), partition.Reject(), partition.Converged());
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+      quality_.data(), partition.Reject(), partition.Converged(), stream));
 }
 
 }  // namespace cunls

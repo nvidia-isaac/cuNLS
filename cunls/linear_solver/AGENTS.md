@@ -27,13 +27,19 @@ the matrix in place. `SetRowActivity` is advisory. Factory: `sparse_linear_solve
 - `BlockTridiagonalSolver`: Riccati recursion for systems block tridiagonal in time (needs
   `Problem::SetStateStages`; stage blocks <= 32); one warp per subproblem, cp.async prefetch;
   graph-capturable unless safety checks read back the singular-pivot count.
-- `BlockSparseCholeskySolver` (`block_sparse_cholesky_{solver,analysis}.h`): the default and the
-  Schur complement's solver. `Initialize`: supervariables and their graph on the GPU,
+- `BlockSparseCholeskySolver` (`block_sparse_cholesky_solver.h`): the default and the
+  Schur complement's solver; a thin wrapper over the sparse Cholesky of
+  `sparse_cholesky.h` / `.cuh` (with `sparse_cholesky_{analysis,plan,types}.h`,
+  `sparse_cholesky_kernels.cuh` and the per-task device routines `sparse_cholesky_tasks.cuh`),
+  which holds the code described here. It is CUB style: it never allocates (the caller passes
+  the workspace), `Analyze` and `Create` may synchronize, the numeric phase never does and stays
+  graph-capturable, errors are `kernels::Status` values or a device failure flag.
+  `tests/sparse_cholesky_test.cu` tests it directly. `Initialize`: supervariables and their graph on the GPU,
   minimum-degree or nested-dissection ordering by a cost model (`AnalyzeCholesky`, host),
   supernodes amalgamated and cut into panels of <= 64 columns, level schedule, assembly and
   update maps. Every policy of the numeric phase (warps or CTAs, warp width, which panels have
   a backward step) is decided there, once, as `CholeskyPlan::program`, a list of
-  launches over one `Task` array; `SolveStoredMatrix` replays it from one launch site
+  launches over one `Task` array; `FactorAndSolve` replays it from one launch site
   (`KernelOf`). Per level a factor kernel (one CTA per panel and 64 rows, forward
   substitution folded in) and an update kernel (64 x 64 tiles), then backward substitution by
   level. A root panel (no rows below) is solved backward by its factor task, CTA or warp.

@@ -19,7 +19,10 @@
 #include <cuda_runtime.h>
 
 #include <sstream>
+#include <stdexcept>
+#include <string>
 
+#include "cunls/common/kernel_status.h"
 #include "log.h"
 
 #define LOCATION (__FILE__ ":" + std::to_string(__LINE__))
@@ -63,4 +66,22 @@ namespace cunls {
  * @param status cudaError_t value returned by a CUDA runtime call.
  */
 #define WARN_ON_CUDA_ERROR(status) CHECK_CUDA_ERROR(status, cudaGetErrorString, false)
+
+/**
+ * @brief Throws on a kernel launcher's status other than kSuccess: the CUDA error for
+ * kCudaError (the launcher leaves it to cudaGetLastError), else a std::runtime_error naming the
+ * status.
+ * @param call An expression returning cunls::kernels::Status.
+ */
+#define THROW_ON_KERNEL_ERROR(call)                                             \
+  do {                                                                          \
+    const ::cunls::kernels::Status _kernel_status = (call);                     \
+    if (_kernel_status == ::cunls::kernels::Status::kCudaError) {               \
+      THROW_ON_CUDA_ERROR(cudaGetLastError());                                  \
+    }                                                                           \
+    if (_kernel_status != ::cunls::kernels::Status::kSuccess) {                 \
+      throw std::runtime_error(std::string("cuNLS kernel: ") +                  \
+                               ::cunls::kernels::StatusString(_kernel_status)); \
+    }                                                                           \
+  } while (0)
 }  // namespace cunls

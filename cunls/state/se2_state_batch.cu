@@ -16,64 +16,10 @@
  */
 
 #include "cunls/common/helper.h"
-#include "cunls/math/lie_device.cuh"
 #include "cunls/state/se2_state_batch.h"
+#include "cunls/state/state_kernels.cuh"
 
 namespace cunls {
-
-namespace {
-
-constexpr int kBlockSize = 256;
-
-__global__ void fused_se2_plus_kernel(const float *__restrict__ x, const float *__restrict__ delta,
-                                      float *__restrict__ result, int n) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= n) {
-    return;
-  }
-  // T = Exp(delta); result = x * T.
-  float T[9];
-  lie_device::ExpSE2(delta + tid * 3, T);
-  const float c = T[0];
-  const float s = T[3];
-  const float tx = T[2];
-  const float ty = T[5];
-
-  const float *X = x + tid * 9;
-  float *R = result + tid * 9;
-  float x0 = X[0];
-  float x1 = X[1];
-  float x2 = X[2];
-  float x3 = X[3];
-  float x4 = X[4];
-  float x5 = X[5];
-  float x6 = X[6];
-  float x7 = X[7];
-  float x8 = X[8];
-
-  R[0] = x0 * c + x1 * s;
-  R[1] = x0 * (-s) + x1 * c;
-  R[2] = x0 * tx + x1 * ty + x2;
-  R[3] = x3 * c + x4 * s;
-  R[4] = x3 * (-s) + x4 * c;
-  R[5] = x3 * tx + x4 * ty + x5;
-  R[6] = x6 * c + x7 * s;
-  R[7] = x6 * (-s) + x7 * c;
-  R[8] = x6 * tx + x7 * ty + x8;
-}
-
-void LaunchFusedSe2Plus(cudaStream_t stream, const float *x, const float *delta, float *result,
-                        size_t num_blocks) {
-  int n = static_cast<int>(num_blocks);
-  if (n <= 0) {
-    return;
-  }
-  int grid = (n + kBlockSize - 1) / kBlockSize;
-  fused_se2_plus_kernel<<<grid, kBlockSize, 0, stream>>>(x, delta, result, n);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
-
-}  // namespace
 
 SE2StateBatch::SE2StateBatch(const float *device_ptr, size_t capacity)
     : Base(device_ptr, capacity) {}
@@ -84,7 +30,8 @@ SE2StateBatch::SE2StateBatch(const float *device_ptr, size_t capacity,
 
 void SE2StateBatch::Plus(const float *x, const float *delta, float *x_plus_delta,
                          cudaStream_t stream, size_t num_replicas) {
-  LaunchFusedSe2Plus(stream, x, delta, x_plus_delta, NumActiveStates() * num_replicas);
+  THROW_ON_KERNEL_ERROR(cunls::kernels::state::PlusSE2(x, delta, x_plus_delta,
+                                                       NumActiveStates() * num_replicas, stream));
 }
 
 }  // namespace cunls

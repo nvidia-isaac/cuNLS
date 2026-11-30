@@ -78,9 +78,6 @@ class Similarity2PriorFactorBatch : public SizedFactorBatch<4, 4> {
  private:
   /// Pointer to user-managed device memory containing target transforms.
   const Matrix<3> *observations_ptr_;
-
-  /// Preallocated memory for transform error T_target^{-1} * T_current.
-  mutable DeviceVector<float> transforms_error_;  ///< T^{-1} * C, 9 floats per item.
 };
 
 }  // namespace cunls

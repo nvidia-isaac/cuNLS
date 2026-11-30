@@ -18,6 +18,11 @@ poses, `BetweenFactorBatch<Manifold>`), `prior/` (`PriorFactorBatch<Manifold>`),
   factor `factor_ids[t]` (or t % active count) with its own pointer row
   `state_pointers[t * slots ..]`; outputs are item-major and bitwise equal to a plain evaluation
   (device helper `FactorMeasurementIndex` in each `.cu`; RANSAC relies on it).
+- Factors whose whole linearization is one per-item function (the Lie priors and betweens:
+  cuNLSDx's `*PriorLinearize` / `*BetweenLinearize`) launch it through `staged_item_kernel.cuh`:
+  each thread fills its residual and Jacobian in shared memory, the warp stores them coalesced.
+  No scratch, one launch; writing per-item Jacobian rows straight to global memory is several
+  times slower (`tests/factor_benchmark*_test.cpp`, bandwidth column).
 - Poses (SE2 / SE3 / SO2 / SO3) are world_from_rig T, perturbed on the right (T Exp(δ)).
   Reprojection / PnP see a world point at E T^-1 P.
 - Robust losses come through `ResidualBatch` (`robustifier/`).
@@ -29,7 +34,8 @@ poses, `BetweenFactorBatch<Manifold>`), `prior/` (`PriorFactorBatch<Manifold>`),
 ## Factors in this directory
 
 - Vision: `reprojection_factor_batch.h`, `pnp_factor_batch.h` (fixed points, pose-only Jacobian;
-  one kernel for both in `reprojection_factor_batch.cu`).
+  one kernel for both: `reprojection_kernels.cuh`, on cuNLSDx's
+  `cunlsdx/include/cunlsdx/factor/reprojection.cuh`).
 - Registration: `point_to_point_`, `point_to_plane_`, `symmetric_point_to_plane_factor_batch.h`.
 - `weighted_factor_batch.h`: generic weighting wrapper; `EvaluateWeighted` for any inner batch.
 - `se3_joint_axis_factor_batch.h`: `SE3AxisAlignmentFactorBatch` (`R_1 a - R_0 a`, hinge) and

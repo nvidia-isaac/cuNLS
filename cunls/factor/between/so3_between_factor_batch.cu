@@ -3,154 +3,20 @@
  * All rights reserved. SPDX-License-Identifier: Apache-2.0
  */
 
-#include "cunls/common/cuda_stream.h"
+// The between factor: the linearization kernels are in cunls/factor/between/between_kernels.cuh, on
+// cuNLSDx's device functions.
+
 #include "cunls/common/helper.h"
-#include "cunls/common/types.h"
+#include "cunls/factor/between/between_kernels.cuh"
 #include "cunls/factor/between/so3_between_factor_batch.h"
-#include "cunls/math/lie_device.cuh"
-#include "cunls/math/so_se_lie_math.h"
 
 namespace cunls {
 
-namespace {
-
-/**
- * Factor (measurement) index of evaluation item `item`: factor_ids[item], or
- * item modulo the batch size when factor_ids is null (see FactorBatch::Evaluate).
- */
-__device__ __forceinline__ int FactorMeasurementIndex(int item, const int *factor_ids,
-                                                      int num_factors) {
-  if (factor_ids != nullptr) {
-    return factor_ids[item];
-  }
-  return item < num_factors ? item : item % num_factors;
-}
-
-}  // namespace
-
-constexpr size_t kBlockSize = 256;
-
-// SO(3) between factor layout constants
-constexpr size_t kRotationStride = 9;
-constexpr size_t kTwistStride = 3;
-
-/**
- * @brief Fused kernel: collect L/R rotations from state pointers, compute
- *        R_error = (R_left^T * R_right) * Delta in one pass.
- *
- * Fully unrolled: two 3x3 multiplies use 54 FMAs with zero local memory.
- */
-__global__ void collect_and_compute_so3_between_error_kernel(float const *const *state_pointers,
-                                                             const Matrix<3> *deltas,
-                                                             size_t num_items, Matrix<3> *errors,
-                                                             const int *factor_ids,
-                                                             int num_factors) {
-  const int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= (int)num_items) return;
-  const int m = FactorMeasurementIndex(tid, factor_ids, num_factors);
-
-  const float *__restrict__ L = state_pointers[2 * tid];
-  const float *__restrict__ R = state_pointers[2 * tid + 1];
-  const float *__restrict__ D = deltas[m].data();
-  float *__restrict__ out = errors[tid].data();
-
-  const float l0 = L[0], l1 = L[1], l2 = L[2];
-  const float l3 = L[3], l4 = L[4], l5 = L[5];
-  const float l6 = L[6], l7 = L[7], l8 = L[8];
-
-  const float r0 = R[0], r1 = R[1], r2 = R[2];
-  const float r3 = R[3], r4 = R[4], r5 = R[5];
-  const float r6 = R[6], r7 = R[7], r8 = R[8];
-
-  // temp = L^T * R  (27 FMAs, all in registers)
-  const float m0 = l0 * r0 + l3 * r3 + l6 * r6;
-  const float m1 = l0 * r1 + l3 * r4 + l6 * r7;
-  const float m2 = l0 * r2 + l3 * r5 + l6 * r8;
-  const float m3 = l1 * r0 + l4 * r3 + l7 * r6;
-  const float m4 = l1 * r1 + l4 * r4 + l7 * r7;
-  const float m5 = l1 * r2 + l4 * r5 + l7 * r8;
-  const float m6 = l2 * r0 + l5 * r3 + l8 * r6;
-  const float m7 = l2 * r1 + l5 * r4 + l8 * r7;
-  const float m8 = l2 * r2 + l5 * r5 + l8 * r8;
-
-  const float d0 = D[0], d1 = D[1], d2 = D[2];
-  const float d3 = D[3], d4 = D[4], d5 = D[5];
-  const float d6 = D[6], d7 = D[7], d8 = D[8];
-
-  // error = temp * D  (27 FMAs)
-  out[0] = m0 * d0 + m1 * d3 + m2 * d6;
-  out[1] = m0 * d1 + m1 * d4 + m2 * d7;
-  out[2] = m0 * d2 + m1 * d5 + m2 * d8;
-  out[3] = m3 * d0 + m4 * d3 + m5 * d6;
-  out[4] = m3 * d1 + m4 * d4 + m5 * d7;
-  out[5] = m3 * d2 + m4 * d5 + m5 * d8;
-  out[6] = m6 * d0 + m7 * d3 + m8 * d6;
-  out[7] = m6 * d1 + m7 * d4 + m8 * d7;
-  out[8] = m6 * d2 + m7 * d5 + m8 * d8;
-}
-
-// Fused kernel: computes BOTH left and right SO(3) Jacobians in one pass.
-//
-// Residual: r = Log(E), E = L^T * R * Delta  (see
-// collect_and_compute_so3_between_error_kernel). SO3StateBatch::Plus applies
-// a *right* local update (X' = X * Exp(eps)), so for the left pose L:
-//   E' = Exp(-eps_l) * E  =>  d r/d eps_l = -J_l^{-1}(r)         (no D factor)
-// and for the right pose R (perturbation passes through D via the SO(3)
-// adjoint Ad(D^T) = D^T):
-//   E' = L^T R Exp(eps_r) D = E * Exp(D^T * eps_r)  =>  d r/d eps_r = J_r^{-1}(r) * D^T
-//
-// Left  Jacobian (cols 0..2): -J_l^{-1}(r)
-// Right Jacobian (cols 3..5):  J_r^{-1}(r) * D^T,  J_r^{-1}(r) = J_l^{-1}(-r)
-// 1 thread per factor.
-__global__ void __launch_bounds__(256, 4)
-    so3_between_fused_jacobians_kernel(const float *__restrict__ residuals,
-                                       const Matrix<3> *__restrict__ deltas, int num_items,
-                                       float *__restrict__ jacobians,
-                                       const int *__restrict__ factor_ids, int num_factors) {
-  const int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= num_items) return;
-
-  const float *r = residuals + tid * kTwistStride;
-  float phi[3] = {r[0], r[1], r[2]};
-
-  const float *D = deltas[FactorMeasurementIndex(tid, factor_ids, num_factors)].data();
-  float *J = jacobians + tid * 18;
-
-  // Left block: -J_l_inv(phi)  (right-perturbation retraction; no D factor)
-  float jl[9], h, k;
-  lie_device::SO3JacobianLeftInverseCoefficients(phi, &h, &k);
-#pragma unroll
-  for (int row = 0; row < 3; ++row) {
-    lie_device::SO3JacobianLeftInverseRow(phi, h, k, row, &jl[row * 3]);
-  }
-#pragma unroll
-  for (int row = 0; row < 3; ++row) {
-    J[row * 6 + 0] = -jl[row * 3 + 0];
-    J[row * 6 + 1] = -jl[row * 3 + 1];
-    J[row * 6 + 2] = -jl[row * 3 + 2];
-  }
-
-  // Right block: J_r_inv(phi) * D^T,  J_r_inv(phi) = J_l_inv(-phi)
-  const float neg_phi[3] = {-phi[0], -phi[1], -phi[2]};
-  float jr[9];
-  // Equal to the coefficients of phi (even in phi); recomputed so h, k need not
-  // stay live across the left block (fewer registers).
-  lie_device::SO3JacobianLeftInverseCoefficients(neg_phi, &h, &k);
-#pragma unroll
-  for (int row = 0; row < 3; ++row) {
-    lie_device::SO3JacobianLeftInverseRow(neg_phi, h, k, row, &jr[row * 3]);
-  }
-#pragma unroll
-  for (int row = 0; row < 3; ++row) {
-    float a0 = jr[row * 3 + 0], a1 = jr[row * 3 + 1], a2 = jr[row * 3 + 2];
-    J[row * 6 + 3] = a0 * D[0] + a1 * D[1] + a2 * D[2];
-    J[row * 6 + 4] = a0 * D[3] + a1 * D[4] + a2 * D[5];
-    J[row * 6 + 5] = a0 * D[6] + a1 * D[7] + a2 * D[8];
-  }
-}
+static_assert(sizeof(SO3Rotation) == 9 * sizeof(float),
+              "cuNLSDx reads each measurement as 9 contiguous floats");
 
 SO3BetweenFactorBatch::SO3BetweenFactorBatch(const SO3Rotation *pose_deltas_ptr, size_t capacity)
-    : SizedFactorBatch(capacity), pose_deltas_ptr_(pose_deltas_ptr), errors_(capacity) {}
+    : SizedFactorBatch(capacity), pose_deltas_ptr_(pose_deltas_ptr) {}
 
 bool SO3BetweenFactorBatch::Evaluate(float *residuals, float *jacobians,
                                      float const *const *state_pointers, cudaStream_t stream,
@@ -159,27 +25,14 @@ bool SO3BetweenFactorBatch::Evaluate(float *residuals, float *jacobians,
   if (num_items == 0 || NumActiveFactors() == 0) {
     return true;
   }
-  const int num_factors = static_cast<int>(NumActiveFactors());
-  errors_.resize(num_items);  // keeps capacity: allocates at most once per size
-  size_t num_blocks = (num_items + kBlockSize - 1) / kBlockSize;
-
-  // Fused: collect L/R + compute R_error = (L^T * R) * Delta in one kernel
-  collect_and_compute_so3_between_error_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
-      state_pointers, pose_deltas_ptr_, num_items, errors_.data(), factor_ids, num_factors);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-
-  // residual = Log(R_error)
-  constexpr size_t rotation_pitch = 3;
-  ComputeLogSO3(stream, reinterpret_cast<const float *>(errors_.data()), rotation_pitch,
-                kRotationStride, kTwistStride, num_items, residuals);
-
-  if (jacobians != nullptr) {
-    so3_between_fused_jacobians_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
-        residuals, pose_deltas_ptr_, static_cast<int>(num_items), jacobians, factor_ids,
-        num_factors);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-
+  const cunlsdx::FactorItems items{static_cast<int>(num_items),
+                                   static_cast<int>(NumActiveFactors()),
+                                   factor_ids,
+                                   state_pointers,
+                                   residuals,
+                                   jacobians};
+  THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeSO3Between(
+      items, reinterpret_cast<const float *>(pose_deltas_ptr_), stream));
   return true;
 }
 

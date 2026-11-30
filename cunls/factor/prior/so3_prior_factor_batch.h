@@ -75,9 +75,6 @@ class SO3PriorFactorBatch : public SizedFactorBatch<3, 3> {
  private:
   /// Pointer to user-managed device memory containing target rotations.
   const Matrix<3> *observations_ptr_;
-
-  /// Preallocated memory for rotation error R_target^T * R_current.
-  mutable DeviceVector<Matrix<3>> rotations_error_;
 };
 
 }  // namespace cunls

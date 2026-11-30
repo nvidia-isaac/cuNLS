@@ -10,8 +10,9 @@ Motion priors between consecutive trajectory steps: constant velocity or constan
 ## Files
 
 - `constant_velocity_<group>_factor_batch.h` and `constant_acceleration_<group>_factor_batch.h`
-  for so2, so3, se2, se3; all eight are implemented in `motion_prior_factor_batches.cu` (one
-  kernel `MotionPriorKernel<Group, Order>`, coalesced writes, no scratch state).
+  for so2, so3, se2, se3; all eight evaluate through `motion_kernels.cuh` (on
+  `cunlsdx/include/cunlsdx/factor/motion.cuh`: one kernel per group and order, coalesced writes, no scratch state); `motion_prior_factor_batches.cu`
+  holds the cuNLS wrappers.
 - Facades `constant_velocity_factor_batch.h` / `constant_acceleration_factor_batch.h`:
   `ConstantVelocityFactorBatch<Manifold>` / `ConstantAccelerationFactorBatch<Manifold>`. The
   manifold is an **explicit** template argument: the constructor takes only time steps

@@ -33,8 +33,6 @@ class SO2BetweenFactorBatch : public SizedFactorBatch<1, 1, 1> {
 
  private:
   const Matrix<2> *pose_deltas_ptr_;
-  /// Scratch: the per-factor error transform whose Log is the residual.
-  mutable DeviceVector<Matrix<2>> errors_;
 };
 
 }  // namespace cunls
