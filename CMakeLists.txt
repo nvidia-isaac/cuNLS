@@ -72,8 +72,11 @@ include_directories(
 # cuNLSDx: the device functions cuNLS's kernels are built on (header-only, device code only; its
 # own CMake project, which also builds standalone). Every cuNLS target can include its headers:
 # the public articulation headers do. Installed next to cuNLS unless only the Python wheel is built.
+# The installed cunlsConfig.cmake finds cuNLSDx next to it, so the C++ install always includes it.
 if(BUILD_PYTHON_BINDINGS)
   set(CUNLSDX_INSTALL OFF)
+else()
+  set(CUNLSDX_INSTALL ON)
 endif()
 add_subdirectory(cunlsdx)
 link_libraries(cunlsdx::cunlsdx)

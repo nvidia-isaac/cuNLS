@@ -116,7 +116,9 @@ struct StepDecision {
  * @param cost Cost before the step.
  * @param new_cost Cost at x ⊞ δ.
  * @param step_squared |δ|².
- * @param diag_weight δᵀDδ, D = diag(H) without the min_diagonal floor.
+ * @param diag_weight δᵀDδ, D = diag(H) without the min_diagonal floor. The floor only applies to
+ *        unknowns the residuals (almost) do not observe, diag(H) below min_diagonal: their
+ *        gradient entries and steps are (near) zero, so the floor's term is negligible.
  * @param matrix_weight δᵀHδ.
  * @param lambda The damping λ the step was solved with.
  */

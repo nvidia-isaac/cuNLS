@@ -155,7 +155,9 @@ __device__ __forceinline__ void ProjectionItem(const FactorItems &items, int tid
                                                const float *observations, const float *points_world,
                                                const float *camera_from_rig, float z_threshold) {
   using namespace detail::projection;
-  const int m = items.Factor(tid);
+  // Offsets in size_t: 16 * factor overflows int from 2^27 factors.
+  const size_t m = static_cast<size_t>(items.Factor(tid));
+  const size_t item = static_cast<size_t>(tid);
   float const *const *state_pointers = items.state_pointers;
   float *residuals = items.residuals;
   float *jacobians = items.jacobians;
@@ -167,10 +169,10 @@ __device__ __forceinline__ void ProjectionItem(const FactorItems &items, int tid
   if (residuals == nullptr) return;
   // Plain loads (no __restrict__ here): in an inlined function the qualifier turns these into
   // read-only-cache loads, which measured slower for PnP than the original kernel's plain loads.
-  const float *rig = state_pointers[tid * kStates];
+  const float *rig = state_pointers[item * kStates];
   float P[3];
   if constexpr (kPointState) {
-    const float *pt = state_pointers[tid * kStates + 1];
+    const float *pt = state_pointers[item * kStates + 1];
     P[0] = pt[0];
     P[1] = pt[1];
     P[2] = pt[2];
@@ -187,7 +189,7 @@ __device__ __forceinline__ void ProjectionItem(const FactorItems &items, int tid
 
   float p_r[3], p_c[3];
   RigAndCameraPoint(T, E, P, p_r, p_c);
-  float *res_ptr = residuals + tid * kResidualDim;
+  float *res_ptr = residuals + item * kResidualDim;
   const bool valid = p_c[2] >= z_threshold;
   float inv_z = 0.0f;
   if (!valid) {
@@ -202,7 +204,7 @@ __device__ __forceinline__ void ProjectionItem(const FactorItems &items, int tid
 
   if (jacobians == nullptr) return;
   constexpr int kJacobianBlockSize = kResidualDim * kJacobianCols;
-  float *jac_ptr = jacobians + tid * kJacobianBlockSize;
+  float *jac_ptr = jacobians + item * kJacobianBlockSize;
   if (!valid) {
 #pragma unroll
     for (int i = 0; i < kJacobianBlockSize; i++) jac_ptr[i] = 0.0f;

@@ -32,6 +32,10 @@ bool BlockSparseCholeskySolver::Initialize(cudaStream_t stream, const Problem & 
              rhs.size(), result.size());
     return false;
   }
+  // Drop the previous factorization first: it points into workspace_ and plan_, which the
+  // analysis and resize below replace. If either throws, the solver holds no stale view.
+  cholesky_ = {};
+  plan_ = {};
   const cunls::kernels::CsrPattern pattern{
       static_cast<int>(n), static_cast<int64_t>(spd_matrix.col_ids.size()),
       spd_matrix.row_offsets.data(), spd_matrix.col_ids.data()};
@@ -64,7 +68,13 @@ void BlockSparseCholeskySolver::ClearMatrixStorage(cudaStream_t stream) {
 
 bool BlockSparseCholeskySolver::SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
                                                   dvector<float> &result) {
-  if (plan_.Size() == 0) return true;
+  if (plan_.Size() == 0) {
+    // Empty system, or no successful Initialize (a failed one leaves no plan).
+    if (rhs.empty()) return true;
+    LogError("BlockSparseCholeskySolver: Solve without a successful Initialize (rhs size {})",
+             rhs.size());
+    return false;
+  }
   if (safety_checks_) THROW_ON_KERNEL_ERROR(cholesky_.ResetFailure(stream));
   THROW_ON_KERNEL_ERROR(cholesky_.FactorAndSolve(rhs.data(), result.data(), stream, row_active_));
   if (safety_checks_) {
