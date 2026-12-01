@@ -17,7 +17,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "cunls/common/helper.h"
 #include "cunls/minimizer/residual_batch.h"
@@ -56,6 +59,13 @@ bool ResidualBatch::Evaluate(cudaStream_t stream, float *workspace, float *resid
   // grid.
   if (items == 0 || factor_batch_->NumActiveFactors() == 0) {
     return true;
+  }
+  // The factor kernels count items in int: a larger evaluation (RANSAC: factors x hypotheses)
+  // must not narrow into a negative count that launches nothing and reports success.
+  if (items > static_cast<size_t>(INT_MAX)) {
+    throw std::invalid_argument("ResidualBatch::Evaluate: item count exceeds INT_MAX (got " +
+                                std::to_string(items) + ", expected <= " + std::to_string(INT_MAX) +
+                                "). Fix: evaluate fewer factors or hypotheses per call.");
   }
 
   assert(residuals != nullptr);

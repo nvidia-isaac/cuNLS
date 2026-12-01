@@ -65,44 +65,15 @@ class ArticulationFactorBatch : public FactorBatch {
 
   /**
    * @brief The topology as cuNLSDx's ArticulationView (cunlsdx/factor/articulation.h), which the
-   * kinematic kernels read: the same object as Topology().View() (same layout).
+   * kinematic kernels read: Topology().View() (ArticulationTopology::DeviceView is that type).
    */
-  const cunlsdx::ArticulationView &DxView() const {
-    return reinterpret_cast<const cunlsdx::ArticulationView &>(topology_.View());
-  }
+  const cunlsdx::ArticulationView &DxView() const { return topology_.View(); }
 
  private:
   const ArticulationTopology &topology_;
   size_t residual_size_;
 };
 
-// DxView reads the topology's view in place: the same layout.
-#define CUNLS_SAME_VIEW_FIELD(field)                                 \
-  static_assert(offsetof(ArticulationTopology::DeviceView, field) == \
-                    offsetof(cunlsdx::ArticulationView, field),      \
-                "ArticulationTopology::DeviceView and cunlsdx::ArticulationView differ: " #field)
-static_assert(sizeof(ArticulationTopology::DeviceView) == sizeof(cunlsdx::ArticulationView),
-              "ArticulationTopology::DeviceView and cunlsdx::ArticulationView differ in size");
-CUNLS_SAME_VIEW_FIELD(num_joints);
-CUNLS_SAME_VIEW_FIELD(num_coords);
-CUNLS_SAME_VIEW_FIELD(num_dofs);
-CUNLS_SAME_VIEW_FIELD(ambient);
-CUNLS_SAME_VIEW_FIELD(ancestor_words);
-CUNLS_SAME_VIEW_FIELD(order);
-CUNLS_SAME_VIEW_FIELD(type);
-CUNLS_SAME_VIEW_FIELD(parent);
-CUNLS_SAME_VIEW_FIELD(child);
-CUNLS_SAME_VIEW_FIELD(q_start);
-CUNLS_SAME_VIEW_FIELD(qd_start);
-CUNLS_SAME_VIEW_FIELD(dof_dim);
-CUNLS_SAME_VIEW_FIELD(X_p);
-CUNLS_SAME_VIEW_FIELD(X_c_inv);
-CUNLS_SAME_VIEW_FIELD(axis);
-CUNLS_SAME_VIEW_FIELD(root);
-CUNLS_SAME_VIEW_FIELD(scalar_coord);
-CUNLS_SAME_VIEW_FIELD(dof_joint);
-CUNLS_SAME_VIEW_FIELD(ancestors);
-#undef CUNLS_SAME_VIEW_FIELD
 static_assert(static_cast<int>(ArticulationJointType::kBall) == cunlsdx::kArticulationBall,
               "joint type codes differ");
 static_assert(static_cast<int>(ArticulationJointType::kFree) == cunlsdx::kArticulationFree,

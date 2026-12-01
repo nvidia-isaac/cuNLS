@@ -705,7 +705,12 @@ __device__ __forceinline__ void SL4BetweenJacobianColumn(const float *D, const f
   }
 }
 
-/** SL(4) between Jacobian (15 x 30) from Δ (16 floats), one thread: [-Ad(Δ) | I]. */
+/**
+ * SL(4) between Jacobian (15 x 30) from Δ (16 floats), one thread: [-Ad(Δ) | I]. Approximate:
+ * exact at a zero residual (it omits the inverse right Jacobian of the residual, as the cuNLS
+ * SL(4) between factor always has), so a large residual converges slower and a nonzero-residual
+ * optimum is slightly biased.
+ */
 __device__ __forceinline__ void SL4BetweenJacobian(const float *D, float *J) {
   float T[16], Tinv[16];
 #pragma unroll
@@ -771,7 +776,7 @@ __device__ __forceinline__ void Sim3BetweenLinearize(const float *L, const float
   if (J != nullptr) Sim3BetweenJacobian(r, D, J);
 }
 
-/** SL(4): r = Log(Δ L⁻¹ R) (15 floats), J 15 x 30 (SL4BetweenJacobian). */
+/** SL(4): r = Log(Δ L⁻¹ R) (15 floats), J 15 x 30 (SL4BetweenJacobian: approximate). */
 __device__ __forceinline__ void SL4BetweenLinearize(const float *L, const float *R, const float *D,
                                                     float *r, float *J) {
   float E[16];

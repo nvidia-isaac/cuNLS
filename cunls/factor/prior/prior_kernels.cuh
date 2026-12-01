@@ -22,9 +22,8 @@
  * on `stream` without host synchronization and returns a Status.
  *
  * `measurements` holds the N measured elements, row-major, one after another (ambient floats
- * each: SO(2) 4, SO(3) 9, SE(2) 9, Sim(2) 9, SE(3) 16, Sim(3) 16, SL(4) 16). The Lie-group
- * priors other than SO(2) need `scratch` for the errors E: n times the ambient floats of the
- * group, 16-byte aligned.
+ * each: SO(2) 4, SO(3) 9, SE(2) 9, Sim(2) 9, SE(3) 16, Sim(3) 16, SL(4) 16). The errors E are
+ * staged in shared memory: no caller-owned scratch.
  */
 
 #pragma once

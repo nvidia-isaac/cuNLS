@@ -29,21 +29,16 @@ namespace cunls {
 
 namespace {
 
-// QuadrotorParameters and cuNLSDx's are the same plain struct of floats.
-using DxQuadrotorParameters = cunlsdx::factor::QuadrotorParameters;
-static_assert(sizeof(QuadrotorParameters) == sizeof(DxQuadrotorParameters));
-static_assert(offsetof(QuadrotorParameters, mass) == offsetof(DxQuadrotorParameters, mass));
-static_assert(offsetof(QuadrotorParameters, inertia) == offsetof(DxQuadrotorParameters, inertia));
-static_assert(offsetof(QuadrotorParameters, arm_length) ==
-              offsetof(DxQuadrotorParameters, arm_length));
-static_assert(offsetof(QuadrotorParameters, torque_coefficient) ==
-              offsetof(DxQuadrotorParameters, torque_coefficient));
-static_assert(offsetof(QuadrotorParameters, linear_drag) ==
-              offsetof(DxQuadrotorParameters, linear_drag));
-static_assert(offsetof(QuadrotorParameters, gravity) == offsetof(DxQuadrotorParameters, gravity));
-
-const DxQuadrotorParameters &ToCunlsdx(const QuadrotorParameters &parameters) {
-  return *reinterpret_cast<const DxQuadrotorParameters *>(&parameters);
+/** The parameters as cuNLSDx's struct, copied field by field (a value, not a reinterpretation). */
+cunlsdx::factor::QuadrotorParameters ToCunlsdx(const QuadrotorParameters &p) {
+  cunlsdx::factor::QuadrotorParameters dx;
+  dx.mass = p.mass;
+  for (int k = 0; k < 3; ++k) dx.inertia[k] = p.inertia[k];
+  dx.arm_length = p.arm_length;
+  dx.torque_coefficient = p.torque_coefficient;
+  dx.linear_drag = p.linear_drag;
+  dx.gravity = p.gravity;
+  return dx;
 }
 
 }  // namespace

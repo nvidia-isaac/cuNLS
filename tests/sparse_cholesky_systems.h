@@ -159,19 +159,19 @@ inline HostCsr MakeSystem(const BlockGraph &g, unsigned seed = 7) {
   return a;
 }
 
-/** |A x - b|_inf / |b|_inf (host, double). */
+/** |A x - b|_2 / |b|_2 (host, double; a NaN in x gives NaN, which fails any tolerance). */
 inline double RelativeResidual(const HostCsr &a, const std::vector<float> &x,
                                const std::vector<float> &b) {
-  double worst = 0.0, scale = 0.0;
+  double residual2 = 0.0, scale2 = 0.0;
   for (int r = 0; r < a.n; ++r) {
     double s = 0.0;
     for (int e = a.row_offsets[r]; e < a.row_offsets[r + 1]; ++e) {
       s += static_cast<double>(a.values[e]) * x[a.col_ids[e]];
     }
-    worst = std::max(worst, std::fabs(s - b[r]));
-    scale = std::max(scale, std::fabs(static_cast<double>(b[r])));
+    residual2 += (s - b[r]) * (s - b[r]);
+    scale2 += static_cast<double>(b[r]) * b[r];
   }
-  return worst / std::max(scale, 1e-30);
+  return std::sqrt(residual2 / std::max(scale2, 1e-60));
 }
 
 /** A device buffer (cudaMalloc), freed on destruction. */

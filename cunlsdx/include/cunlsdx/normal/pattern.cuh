@@ -53,6 +53,11 @@ __device__ inline int FindInRow(const Offset *row_offsets, const int *col_indice
  * pattern of tile size block_size (1 for CSR): entry a * B + b is where state b's first tile
  * sits in state a's first tile row, -1 for a fixed state or a block the pattern does not hold
  * (the triangle a view leaves out). For kUpper the diagonal block is found from its first tile.
+ *
+ * Requires a pattern at state granularity: every tile row of a state holds the same tile columns
+ * (as a pattern built from the factors' state blocks does). The offset found in a state's first
+ * row then holds in all its rows; a pattern sparser inside a state block would make the storages
+ * write to the wrong column.
  */
 template <typename Offset>
 __device__ inline void FindWriteOffsets(int num_states, const int *columns, int block_size,

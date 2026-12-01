@@ -93,8 +93,9 @@ struct DenseStorage {
  * first tile row of state a, counted from that row's start, or -1 when the view leaves block
  * (a, b) out; FindWriteOffsets fills it. Tile (I, J) of block (a, b) is then tile
  * row_offsets[a's first tile row + I] + write_offsets[a * B + b] + J (minus I for kUpper, whose
- * rows start at the diagonal). Offset is the type of row_offsets (int, or long long for cuDSS's
- * 64-bit offsets).
+ * rows start at the diagonal), so every tile row of a state must hold the same tile columns
+ * (a pattern at state granularity; see FindWriteOffsets). Offset is the type of row_offsets
+ * (int, or long long for cuDSS's 64-bit offsets).
  */
 template <typename Offset>
 struct BsrStorage {

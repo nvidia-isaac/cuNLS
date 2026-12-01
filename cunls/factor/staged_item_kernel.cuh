@@ -100,8 +100,8 @@ Status LaunchStagedItems(const ::cunlsdx::FactorItems &items, const float *measu
   auto launch = [&](auto with_jacobian) {
     constexpr bool kJ = decltype(with_jacobian)::value;
     constexpr int warps = StagedLayout<Op, kJ>::kWarps;
-    const unsigned blocks =
-        static_cast<unsigned>((items.num_items + 32 * warps - 1) / (32 * warps));
+    const unsigned blocks = cunls::kernels::detail::GridSize(static_cast<size_t>(items.num_items),
+                                                             static_cast<size_t>(32 * warps));
     StagedItemKernel<Op, kJ><<<blocks, 32 * warps, 0, stream>>>(items, measurements);
   };
   bool done = false;

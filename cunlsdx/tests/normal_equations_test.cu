@@ -187,15 +187,16 @@ void TestDenseAccumulation() {
   CHECK_CUDA(cudaDeviceSynchronize());
   const std::vector<float> h_H = ToHost(d_H, n * n), h_g = ToHost(d_g, n);
 
-  double err = 0.0;
-  for (int i = 0; i < n * n; ++i) err = std::fmax(err, std::fabs(h_H[i] - H[i]));
-  for (int i = 0; i < n; ++i) err = std::fmax(err, std::fabs(h_g[i] - g[i]));
+  // Entry by entry: a NaN entry fails its comparison.
+  bool matches = true;
+  for (int i = 0; i < n * n; ++i) matches &= std::fabs(h_H[i] - H[i]) < 1e-4;
+  for (int i = 0; i < n; ++i) matches &= std::fabs(h_g[i] - g[i]) < 1e-4;
   // Both triangles hold the same sums, added in a different order by the atomics.
   bool symmetric = true;
   for (int i = 0; i < n; ++i) {
     for (int j = 0; j < i; ++j) symmetric &= std::fabs(h_H[i * n + j] - h_H[j * n + i]) < 1e-5f;
   }
-  Report("dense_accumulation_matches_host", err < 1e-4);
+  Report("dense_accumulation_matches_host", matches);
   Report("dense_accumulation_is_symmetric", symmetric);
 
   // Curvature terms δᵀHδ and δᵀ diag(H) δ.
@@ -458,24 +459,30 @@ void TestStorages() {
         Assemble(p, c.s, view, warp, H, g);
         // The entries the view keeps: by entry for dense and CSR, by tile for BSR.
         const int tile = c.s > 1 ? c.s : 1;
+        // Entry by entry (a NaN entry fails its comparison); the largest error for the report.
+        bool matches = true;
         double err = 0.0;
+        auto compare = [&](double e) {
+          matches &= e < 1e-4;
+          err = std::fmax(err, e);
+        };
         for (int r = 0; r < n; ++r) {
           for (int col = 0; col < n; ++col) {
             const int tr = r / tile, tc = col / tile;
             const bool kept = view == View::kFull || (view == View::kLower && tr >= tc) ||
                               (view == View::kUpper && tr <= tc);
             const double expected = kept ? H_ref[r * n + col] : 0.0;
-            err = std::fmax(err, std::fabs(H[r * n + col] - expected));
+            compare(std::fabs(H[r * n + col] - expected));
           }
-          err = std::fmax(err, std::fabs(g[r] - g_ref[r]));
+          compare(std::fabs(g[r] - g_ref[r]));
         }
         const char *view_name = view == View::kFull    ? "full"
                                 : view == View::kLower ? "lower"
                                                        : "upper";
         const std::string name =
             std::string(c.name) + "_" + view_name + (warp ? "_warp" : "_thread") + "_matches_host";
-        Report(name.c_str(), err < 1e-4);
-        if (err >= 1e-4) std::printf("    max error %.3g\n", err);
+        Report(name.c_str(), matches);
+        if (!matches) std::printf("    max error %.3g\n", err);
       }
     }
   }

@@ -75,6 +75,10 @@ class BlockSparseCholeskySolver : public SparseLinearSolver {
  public:
   BlockSparseCholeskySolver();
 
+  /** Not copyable or movable: the factorization (cholesky_) points to this solver's plan_. */
+  BlockSparseCholeskySolver(const BlockSparseCholeskySolver &) = delete;
+  BlockSparseCholeskySolver &operator=(const BlockSparseCholeskySolver &) = delete;
+
   using SparseLinearSolver::Initialize;  // the BSR overloads: block storage is not supported
 
   /** @brief Analyzes the pattern of @p spd_matrix (host) and allocates the factor. */

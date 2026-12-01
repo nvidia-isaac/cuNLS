@@ -29,8 +29,10 @@ namespace al {
 
 /**
  * @brief Violation of one constraint row: |c| for an equality, max(c, 0) for an inequality;
- * +inf for a NaN c, so a non-finite constraint never counts as satisfied. A subproblem's
- * violation is the max over its rows (non-negative, so an integer atomicMax on the bits works).
+ * +inf for a NaN c, so a failed evaluation never counts as satisfied. An inequality at
+ * c = -inf is satisfied (violation 0): that is the row of an unbounded side of a box bound,
+ * lower - x with lower = -inf (factor/bound.cuh). A subproblem's violation is the max over its
+ * rows (non-negative, so an integer atomicMax on the bits works).
  */
 __device__ inline float RowViolation(float c, bool inequality) {
   if (isnan(c)) return __int_as_float(0x7f800000);  // +inf (NVRTC has no INFINITY macro)

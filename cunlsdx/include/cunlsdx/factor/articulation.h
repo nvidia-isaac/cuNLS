@@ -39,7 +39,7 @@ namespace cunlsdx {
 
 /**
  * @brief The kinematic tree, as device arrays (no ownership). Joints are in topological order
- * of `order` (parents first); joint j moves link j.
+ * of `order` (parents first); joint j moves its child link child[j].
  */
 struct ArticulationView {
   int num_joints = 0;              ///< J (== number of links).

@@ -77,6 +77,7 @@ __global__ void RulesKernel(float *out) {
   // At max_penalty and stagnating: stalls.
   out[12] = UpdatedPenalty(rule, 0.95f, 1.f, 1000.f, 1e-6f, false, &stalled);  // 1000
   out[13] = stalled;                                                           // 1
+  out[14] = RowViolation(-INFINITY, true);  // an unbounded side of a box bound: satisfied, 0
 }
 
 /** AugmentedLagrangianItem on the same rows as ResidualKernel; inequality rows c = (0.5, -2). */
@@ -114,8 +115,8 @@ int main() {
   RulesKernel<<<1, 1>>>(d_out);
   std::vector<float> o(kOut);
   CHECK_CUDA(cudaMemcpy(o.data(), d_out, kOut * sizeof(float), cudaMemcpyDeviceToHost));
-  Report("violation_of_equality_inequality_and_nan",
-         o[0] == 2.f && o[1] == 0.f && o[2] == 3.f && std::isinf(o[3]));
+  Report("violation_of_equality_inequality_nan_and_unbounded",
+         o[0] == 2.f && o[1] == 0.f && o[2] == 3.f && std::isinf(o[3]) && o[14] == 0.f);
   Report("multiplier_update_and_projection", o[4] == 6.f && o[5] == 0.f);
   Report("penalty_grows_on_insufficient_decrease_only",
          o[6] == 100.f && o[7] == 10.f && o[8] == 10.f);

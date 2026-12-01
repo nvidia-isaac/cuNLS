@@ -29,15 +29,13 @@ namespace cunls {
 
 namespace {
 
-// QuadrupedParameters and cuNLSDx's are the same plain struct of floats.
-using DxQuadrupedParameters = cunlsdx::factor::QuadrupedParameters;
-static_assert(sizeof(QuadrupedParameters) == sizeof(DxQuadrupedParameters));
-static_assert(offsetof(QuadrupedParameters, mass) == offsetof(DxQuadrupedParameters, mass));
-static_assert(offsetof(QuadrupedParameters, inertia) == offsetof(DxQuadrupedParameters, inertia));
-static_assert(offsetof(QuadrupedParameters, gravity) == offsetof(DxQuadrupedParameters, gravity));
-
-const DxQuadrupedParameters &ToCunlsdx(const QuadrupedParameters &parameters) {
-  return *reinterpret_cast<const DxQuadrupedParameters *>(&parameters);
+/** The parameters as cuNLSDx's struct, copied field by field (a value, not a reinterpretation). */
+cunlsdx::factor::QuadrupedParameters ToCunlsdx(const QuadrupedParameters &p) {
+  cunlsdx::factor::QuadrupedParameters dx;
+  dx.mass = p.mass;
+  for (int k = 0; k < 3; ++k) dx.inertia[k] = p.inertia[k];
+  dx.gravity = p.gravity;
+  return dx;
 }
 
 }  // namespace

@@ -96,9 +96,13 @@ __global__ void __launch_bounds__(32 * kSL4JacobianWarps)
   __syncwarp();
   if (half < count && col == 0) {
     float Ti[16];
-    invertible[warp][half] = ::cunlsdx::lie::Inv4(T, Ti) ? 1 : 0;
+    const bool ok = ::cunlsdx::lie::Inv4(T, Ti);
+    invertible[warp][half] = ok ? 1 : 0;
+    // Inv4 leaves Ti unwritten when it fails; the fallback then never reads Δ⁻¹.
+    if (ok) {
 #pragma unroll
-    for (int k = 0; k < 16; ++k) Tinv[k] = Ti[k];
+      for (int k = 0; k < 16; ++k) Tinv[k] = Ti[k];
+    }
   }
   __syncwarp();
   if (half < count && col < 15) {

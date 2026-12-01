@@ -26,6 +26,7 @@
 
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstddef>
 
 #include "cunls/common/kernel_status.h"
@@ -60,14 +61,17 @@ __global__ void PlusKernel(const float *__restrict__ x, const float *__restrict_
   if (tid >= n) {
     return;
   }
-  Plus(x + tid * kAmbient, delta + tid * kTangent, result + tid * kAmbient);
+  const size_t k = static_cast<size_t>(tid);
+  Plus(x + k * kAmbient, delta + k * kTangent, result + k * kAmbient);
 }
 
 template <void (*Plus)(const float *, const float *, float *), int kAmbient, int kTangent>
 Status Launch(const float *x, const float *delta, float *result, size_t num_states,
               cudaStream_t stream) {
+  if (num_states == 0) return Status::kSuccess;
+  if (num_states > static_cast<size_t>(INT_MAX))
+    return Status::kInvalidValue;  // grid of int states
   const int n = static_cast<int>(num_states);
-  if (n <= 0) return Status::kSuccess;
   const int grid = (n + kStateBlock - 1) / kStateBlock;
   PlusKernel<Plus, kAmbient, kTangent><<<grid, kStateBlock, 0, stream>>>(x, delta, result, n);
   return cunls::kernels::detail::Check(cudaPeekAtLastError());

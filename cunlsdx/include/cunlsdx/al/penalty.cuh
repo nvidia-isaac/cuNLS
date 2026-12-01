@@ -34,8 +34,7 @@
  * multiplier estimate of that subproblem's optimum. With a penalty grown in between (β ρ), the
  * update overshoots λ* by about (β - 1) ρ c, the violation flips sign and grows back, the penalty
  * keeps growing, and the multipliers end as noise far from λ* (seen with β = 4 at a 1e-5
- * tolerance in float32). An engine that keeps the inner solve's penalties in a separate array until
- * the next solve (cuNLS) gets this order either way.
+ * tolerance in float32).
  */
 
 #pragma once

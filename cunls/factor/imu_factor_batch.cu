@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
-#include <type_traits>
 
 #include "cunls/common/helper.h"
 #include "cunls/factor/imu_factor_batch.h"
@@ -29,29 +28,22 @@
 
 namespace cunls {
 
-// cuNLSDx reads the parameters in place: the same layout.
-using DxImuParameters = cunlsdx::factor::ImuParameters;
-static_assert(sizeof(ImuParameters) == sizeof(DxImuParameters), "ImuParameters layout");
-static_assert(std::is_standard_layout_v<ImuParameters>, "ImuParameters layout");
-static_assert(offsetof(ImuParameters, gravity) == offsetof(DxImuParameters, gravity),
-              "ImuParameters layout");
-static_assert(offsetof(ImuParameters, gyro_noise_density) ==
-                  offsetof(DxImuParameters, gyro_noise_density),
-              "ImuParameters layout");
-static_assert(offsetof(ImuParameters, accel_noise_density) ==
-                  offsetof(DxImuParameters, accel_noise_density),
-              "ImuParameters layout");
-static_assert(offsetof(ImuParameters, integration_noise_density) ==
-                  offsetof(DxImuParameters, integration_noise_density),
-              "ImuParameters layout");
-static_assert(offsetof(ImuParameters, gyro_bias_random_walk) ==
-                  offsetof(DxImuParameters, gyro_bias_random_walk),
-              "ImuParameters layout");
-static_assert(offsetof(ImuParameters, accel_bias_random_walk) ==
-                  offsetof(DxImuParameters, accel_bias_random_walk),
-              "ImuParameters layout");
-static_assert(offsetof(ImuParameters, body_from_imu) == offsetof(DxImuParameters, body_from_imu),
-              "ImuParameters layout");
+namespace {
+
+/** The parameters as cuNLSDx's struct, copied field by field (a value, not a reinterpretation). */
+cunlsdx::factor::ImuParameters ToCunlsdx(const ImuParameters &p) {
+  cunlsdx::factor::ImuParameters dx;
+  for (int k = 0; k < 3; ++k) dx.gravity[k] = p.gravity[k];
+  dx.gyro_noise_density = p.gyro_noise_density;
+  dx.accel_noise_density = p.accel_noise_density;
+  dx.integration_noise_density = p.integration_noise_density;
+  dx.gyro_bias_random_walk = p.gyro_bias_random_walk;
+  dx.accel_bias_random_walk = p.accel_bias_random_walk;
+  for (int k = 0; k < 16; ++k) dx.body_from_imu[k] = p.body_from_imu[k];
+  return dx;
+}
+
+}  // namespace
 
 ImuFactorBatch::ImuFactorBatch(const float *imu_samples, const int *sample_offsets,
                                size_t num_samples, const ImuParameters &parameters, size_t capacity)
@@ -87,8 +79,7 @@ bool ImuFactorBatch::Evaluate(float *residuals, float *jacobians,
                                    residuals,
                                    jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeImu(
-      items, imu_samples_, sample_offsets_,
-      reinterpret_cast<const cunlsdx::factor::ImuParameters &>(parameters_), group_size, stream));
+      items, imu_samples_, sample_offsets_, ToCunlsdx(parameters_), group_size, stream));
   return true;
 }
 

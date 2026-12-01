@@ -195,7 +195,8 @@ __device__ __forceinline__ void PointToPointItem(const FactorItems &items, int t
  * where:
  *   - p is the target 3D point (observation)
  *   - q is the source 3D point (observation)
- *   - Nq is the normal vector at q in the source frame (observation)
+ *   - Nq is the plane normal at the target point p, in the target frame (observation; T does
+ *     not rotate it)
  *   - T = [R, t; 0, 1] is the SE(3) transformation (state)
  *   - R is the 3x3 rotation matrix
  *   - t = [tx, ty, tz] is the translation vector

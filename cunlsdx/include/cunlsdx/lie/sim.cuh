@@ -476,7 +476,7 @@ __device__ __forceinline__ void Sim3JrInv(const float *xi, float *J) {
 }
 
 /**
- * Log of Sim(2): T = [s R t; 0 0 1/s] -> tangent [u_x, u_y, θ, λ] (θ = atan2, λ = log s,
+ * Log of Sim(2): T = [R t; 0 0 1/s] -> tangent [u_x, u_y, θ, λ] (θ = atan2, λ = log s,
  * u = V(θ, λ)⁻¹ t with V from Sim2VCoefficients; u = t if V is singular).
  */
 __device__ inline void LogSim2(const float *T, float *xi) {

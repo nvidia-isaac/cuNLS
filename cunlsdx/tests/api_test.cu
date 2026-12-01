@@ -86,8 +86,8 @@ __global__ void Kernel(float *out) {
   manifold::SL4Plus(S, delta, A);
   lie::ExpSL4(delta, E);
   manifold::SL4Multiply(S, E, B);
-  float diff = 0.f;
-  for (int k = 0; k < 16; ++k) diff = fmaxf(diff, fabsf(A[k] - B[k]));
+  float diff = 0.f;  // squared norm of the difference (a NaN propagates)
+  for (int k = 0; k < 16; ++k) diff += (A[k] - B[k]) * (A[k] - B[k]);
   out[29] = diff;
   // ScatterItem on pointers equals the items form.
   const int dims[1] = {2}, columns[1] = {0};
@@ -100,9 +100,9 @@ __global__ void Kernel(float *out) {
   items.jacobians = const_cast<float *>(Jp);
   items.residuals = const_cast<float *>(rp);
   normal::ScatterItem<false>(items, 0, 3, 1, dims, normal::DenseStorage{columns, H2, 2, g2});
-  float sdiff = 0.f;
-  for (int k = 0; k < 4; ++k) sdiff = fmaxf(sdiff, fabsf(H1[k] - H2[k]));
-  for (int k = 0; k < 2; ++k) sdiff = fmaxf(sdiff, fabsf(g1[k] - g2[k]));
+  float sdiff = 0.f;  // squared norm of the difference (a NaN propagates)
+  for (int k = 0; k < 4; ++k) sdiff += (H1[k] - H2[k]) * (H1[k] - H2[k]);
+  for (int k = 0; k < 2; ++k) sdiff += (g1[k] - g2[k]) * (g1[k] - g2[k]);
   out[30] = sdiff;
   out[31] = H1[0];  // 1 + 9 + 25
   out[32] = g1[1];  // 2 - 4 + 12
@@ -117,9 +117,9 @@ __global__ void LocalMemoryKernel(float *out) {
   using namespace cunlsdx::factor;
   float I3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, I4[16] = {};
   for (int k = 0; k < 4; ++k) I4[5 * k] = 1.f;
-  float r[15], J[15 * 30], worst = 0.f, jdiag = 0.f;
+  float r[15], J[15 * 30], residual2 = 0.f, jdiag = 0.f;  // squared residual norm (NaN propagates)
   auto check = [&](int m) {
-    for (int i = 0; i < m; ++i) worst = fmaxf(worst, fabsf(r[i]));
+    for (int i = 0; i < m; ++i) residual2 += r[i] * r[i];
   };
   SO3PriorLinearize(I3, I3, r, J), check(3), jdiag += J[0] + J[4] + J[8];
   SE2PriorLinearize(I3, I3, r, J), check(3);
@@ -133,7 +133,7 @@ __global__ void LocalMemoryKernel(float *out) {
   SE3BetweenLinearize(I4, I4, I4, r, J), check(6);
   Sim3BetweenLinearize(I4, I4, I4, r, J), check(7);
   SL4BetweenLinearize(I4, I4, I4, r, J), check(15);
-  out[0] = worst;
+  out[0] = residual2;
   out[1] = jdiag;
 }
 
@@ -157,12 +157,12 @@ int main() {
   Report("weight_item_huber", Near(o[20], 9.f) && Near(o[21], 3.f * w) && Near(o[22], 4.f * w) &&
                                   Near(o[23], w) && Near(o[24], 0.f) && Near(o[26], w));
   Report("weight_item_trivial_is_identity", Near(o[27], 25.f) && Near(o[28], 17.f));
-  Report("sl4_plus_is_exp_then_multiply", o[29] < 1e-6f);
+  Report("sl4_plus_is_exp_then_multiply", o[29] < 1e-12f);
   Report("scatter_item_pointer_form", o[30] == 0.f && Near(o[31], 35.f) && Near(o[32], 10.f));
   LocalMemoryKernel<<<1, 1>>>(d_out);
   std::vector<float> lm(2);
   CHECK_CUDA(cudaMemcpy(lm.data(), d_out, 2 * sizeof(float), cudaMemcpyDeviceToHost));
-  Report("factors_take_inputs_in_local_memory", lm[0] < 1e-5f && Near(lm[1], 6.f));
+  Report("factors_take_inputs_in_local_memory", lm[0] < 1e-10f && Near(lm[1], 6.f));
   CHECK_CUDA(cudaFree(d_out));
   std::printf("%d failure(s)\n", g_failures);
   return g_failures == 0 ? 0 : 1;

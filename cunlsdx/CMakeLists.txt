@@ -36,13 +36,20 @@ target_include_directories(cunlsdx INTERFACE
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
-target_compile_features(cunlsdx INTERFACE cxx_std_17)
+target_compile_features(cunlsdx INTERFACE cxx_std_17 cuda_std_17)
 target_link_libraries(cunlsdx INTERFACE CUDA::cudart)
 
 if(CUNLSDX_BUILD_TESTS OR CUNLSDX_BUILD_EXAMPLES OR CUNLSDX_BUILD_BENCHMARKS)
   enable_language(CUDA)
+  # A caller's choice wins; CMake's own default (52) is too old for the kernels.
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "52")
-    set(CMAKE_CUDA_ARCHITECTURES native)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+      set(CMAKE_CUDA_ARCHITECTURES native)
+    else()
+      # `native` needs CMake 3.24: every architecture all supported toolkits know (PTX of each
+      # runs on newer GPUs).
+      set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90)
+    endif()
   endif()
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)

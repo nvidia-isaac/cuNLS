@@ -145,8 +145,9 @@ __global__ void violation_kernel(bool inequality, const float *values, size_t nu
  * multiplier estimate of that subproblem's optimum, and with a grown penalty
  * the update would overshoot, the violation would oscillate with growing
  * amplitude and the penalty run to its cap (cunlsdx/al/penalty.cuh). A row whose
- * value is not finite keeps its multiplier (the control step fails the
- * subproblem); a subproblem that finishes now keeps the updated multipliers.
+ * value or update is not finite (a failed inner solve: the control step fails the
+ * subproblem next) keeps its multiplier, so a warm start never inherits an
+ * infinite one; a subproblem that finishes now keeps the updated multipliers.
  */
 __global__ void multiplier_kernel(bool inequality, const float *values, size_t num_rows_total,
                                   int rows, const int *factor_problem, const int *status,
@@ -156,8 +157,9 @@ __global__ void multiplier_kernel(bool inequality, const float *values, size_t n
   const int f = static_cast<int>(idx / rows);
   const int p = factor_problem != nullptr ? factor_problem[f] : 0;
   if (!IsIterating(status[p]) || !isfinite(values[idx])) return;
-  multipliers[idx] =
+  const float updated =
       ::cunlsdx::al::UpdatedMultiplier(multipliers[idx], penalty[p], values[idx], inequality);
+  if (isfinite(updated)) multipliers[idx] = updated;
 }
 
 /**

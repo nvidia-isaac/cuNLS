@@ -75,31 +75,17 @@ std::vector<float> Rotation3() {
           k[2] * k[0] * v - k[1] * s, k[2] * k[1] * v + k[0] * s, c + k[2] * k[2] * v};
 }
 
-/** [s R t; 0 1] (3 x 3) for a random planar rotation and translation, scale s. */
-std::vector<float> Planar(float scale) {
+/** [R t; 0 w] (3 x 3) for a random planar rotation and translation (w = 1: SE(2), 1/s: Sim(2)). */
+std::vector<float> Planar(float w) {
   const float a = Uniform(1.5f), c = std::cos(a), s = std::sin(a);
-  return {scale * c, -scale * s, Uniform(2.f), scale * s, scale * c, Uniform(2.f), 0, 0, 1};
+  return {c, -s, Uniform(2.f), s, c, Uniform(2.f), 0, 0, w};
 }
 
-/** [s R t; 0 1] (4 x 4). */
-std::vector<float> Spatial(float scale) {
+/** [R t; 0 w] (4 x 4) (w = 1: SE(3), 1/s: Sim(3)). */
+std::vector<float> Spatial(float w) {
   const std::vector<float> r = Rotation3();
-  return {scale * r[0],
-          scale * r[1],
-          scale * r[2],
-          Uniform(2.f),
-          scale * r[3],
-          scale * r[4],
-          scale * r[5],
-          Uniform(2.f),
-          scale * r[6],
-          scale * r[7],
-          scale * r[8],
-          Uniform(2.f),
-          0,
-          0,
-          0,
-          1};
+  return {r[0], r[1], r[2], Uniform(2.f), r[3], r[4], r[5], Uniform(2.f),
+          r[6], r[7], r[8], Uniform(2.f), 0,    0,    0,    w};
 }
 
 /** A random 4 x 4 matrix of determinant 1 near a rigid transform. */
@@ -193,9 +179,9 @@ TEST(FactorBenchmark, DISABLED_Priors) {
   BenchPrior<SE2PriorFactorBatch, SE2Transform>("prior_se2", 9, [] { return Planar(1.f); });
   BenchPrior<SE3PriorFactorBatch, SE3Transform>("prior_se3", 16, [] { return Spatial(1.f); });
   BenchPrior<Similarity2PriorFactorBatch, Similarity2Transform>(
-      "prior_sim2", 9, [] { return Planar(1.f + Uniform(0.3f)); });
+      "prior_sim2", 9, [] { return Planar(1.f / (1.f + Uniform(0.3f))); });
   BenchPrior<Similarity3PriorFactorBatch, Similarity3Transform>(
-      "prior_sim3", 16, [] { return Spatial(1.f + Uniform(0.3f)); });
+      "prior_sim3", 16, [] { return Spatial(1.f / (1.f + Uniform(0.3f))); });
   BenchPrior<SL4PriorFactorBatch, SL4Transform>("prior_sl4", 16, SL4);
 }
 
@@ -252,8 +238,9 @@ TEST(FactorBenchmark, DISABLED_StatePlus) {
   BenchStates<SO3StateBatch>("so3", 3, Rotation3);
   BenchStates<SE2StateBatch>("se2", 3, [] { return Planar(1.f); });
   BenchStates<SE3StateBatch>("se3", 6, [] { return Spatial(1.f); });
-  BenchStates<Similarity2StateBatch>("sim2", 4, [] { return Planar(1.f + Uniform(0.3f)); });
-  BenchStates<Similarity3StateBatch>("sim3", 7, [] { return Spatial(1.f + Uniform(0.3f)); });
+  BenchStates<Similarity2StateBatch>("sim2", 4, [] { return Planar(1.f / (1.f + Uniform(0.3f))); });
+  BenchStates<Similarity3StateBatch>("sim3", 7,
+                                     [] { return Spatial(1.f / (1.f + Uniform(0.3f))); });
   BenchStates<SL4StateBatch>("sl4", 15, SL4);
 }
 

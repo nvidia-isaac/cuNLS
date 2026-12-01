@@ -79,11 +79,14 @@ __global__ void reduce_pass1_kernel(const float *__restrict__ a, const float *__
   if (lane == 0) smem[warp_id] = sum;
   __syncthreads();
 
+  // The whole of warp 0 reduces the per-warp sums: warp_reduce_sum shuffles with a full mask, so
+  // every lane of the warp must take part (lanes past the warp count add zero).
   constexpr int num_warps = kReduceBlockSize / kWarpSize;
-  if (tid < num_warps) {
-    sum = smem[tid];
+  static_assert(num_warps <= kWarpSize, "the per-warp sums must fit in one warp");
+  if (warp_id == 0) {
+    sum = lane < num_warps ? smem[lane] : 0.0f;
     sum = warp_reduce_sum(sum);
-    if (tid == 0) partials[blockIdx.x] = sum;
+    if (lane == 0) partials[blockIdx.x] = sum;
   }
 }
 
@@ -107,11 +110,14 @@ __global__ void reduce_pass2_kernel(const float *__restrict__ partials, int num_
   if (lane == 0) smem[warp_id] = sum;
   __syncthreads();
 
+  // The whole of warp 0 reduces the per-warp sums: warp_reduce_sum shuffles with a full mask, so
+  // every lane of the warp must take part (lanes past the warp count add zero).
   constexpr int num_warps = kReduceBlockSize / kWarpSize;
-  if (tid < num_warps) {
-    sum = smem[tid];
+  static_assert(num_warps <= kWarpSize, "the per-warp sums must fit in one warp");
+  if (warp_id == 0) {
+    sum = lane < num_warps ? smem[lane] : 0.0f;
     sum = warp_reduce_sum(sum);
-    if (tid == 0) *output = sum;
+    if (lane == 0) *output = sum;
   }
 }
 
