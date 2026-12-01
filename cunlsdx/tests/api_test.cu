@@ -108,6 +108,35 @@ __global__ void Kernel(float *out) {
   out[32] = g1[1];  // 2 - 4 + 12
 }
 
+/**
+ * Every Lie prior and between from local arrays (registers / local memory): the functions must
+ * not assume global memory (a read-only global load on a local address is CUDA error 717).
+ * X = Z = identity-like elements: r = 0, and the prior Jacobian is the identity.
+ */
+__global__ void LocalMemoryKernel(float *out) {
+  using namespace cunlsdx::factor;
+  float I3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, I4[16] = {};
+  for (int k = 0; k < 4; ++k) I4[5 * k] = 1.f;
+  float r[15], J[15 * 30], worst = 0.f, jdiag = 0.f;
+  auto check = [&](int m) {
+    for (int i = 0; i < m; ++i) worst = fmaxf(worst, fabsf(r[i]));
+  };
+  SO3PriorLinearize(I3, I3, r, J), check(3), jdiag += J[0] + J[4] + J[8];
+  SE2PriorLinearize(I3, I3, r, J), check(3);
+  Sim2PriorLinearize(I3, I3, r, J), check(4);
+  SE3PriorLinearize(I4, I4, r, J), check(6), jdiag += J[0] + J[7] + J[35];
+  Sim3PriorLinearize(I4, I4, r, J), check(7);
+  SL4PriorLinearize(I4, I4, r, J), check(15);
+  SO3BetweenLinearize(I3, I3, I3, r, J), check(3);
+  SE2BetweenLinearize(I3, I3, I3, r, J), check(3);
+  Sim2BetweenLinearize(I3, I3, I3, r, J), check(4);
+  SE3BetweenLinearize(I4, I4, I4, r, J), check(6);
+  Sim3BetweenLinearize(I4, I4, I4, r, J), check(7);
+  SL4BetweenLinearize(I4, I4, I4, r, J), check(15);
+  out[0] = worst;
+  out[1] = jdiag;
+}
+
 }  // namespace
 
 int main() {
@@ -130,6 +159,10 @@ int main() {
   Report("weight_item_trivial_is_identity", Near(o[27], 25.f) && Near(o[28], 17.f));
   Report("sl4_plus_is_exp_then_multiply", o[29] < 1e-6f);
   Report("scatter_item_pointer_form", o[30] == 0.f && Near(o[31], 35.f) && Near(o[32], 10.f));
+  LocalMemoryKernel<<<1, 1>>>(d_out);
+  std::vector<float> lm(2);
+  CHECK_CUDA(cudaMemcpy(lm.data(), d_out, 2 * sizeof(float), cudaMemcpyDeviceToHost));
+  Report("factors_take_inputs_in_local_memory", lm[0] < 1e-5f && Near(lm[1], 6.f));
   CHECK_CUDA(cudaFree(d_out));
   std::printf("%d failure(s)\n", g_failures);
   return g_failures == 0 ? 0 : 1;

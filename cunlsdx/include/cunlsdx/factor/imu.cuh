@@ -27,6 +27,7 @@
 #pragma once
 
 #include "cunlsdx/core/items.h"
+#include "cunlsdx/core/memory.cuh"
 #include "cunlsdx/lie/lie.cuh"
 
 namespace cunlsdx {
@@ -469,7 +470,7 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
   int first_sample = 0, end_sample = 0, active = 1;
   if (valid) {
     const int f = factor_items.Factor(t);
-    const int begin = __ldg(offsets + f), n = __ldg(offsets + f + 1) - begin;
+    const int begin = LoadReadOnly(offsets + f), n = LoadReadOnly(offsets + f + 1) - begin;
     active = group_size;
     while (active > 1 && active * kMinSamplesPerLane > n) active >>= 1;
     if (group_lane < active) {
@@ -477,8 +478,8 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
       end_sample = begin + ((group_lane + 1) * n) / active;
     }
   }
-  const float bg[3] = {__ldg(s[2] + 0), __ldg(s[2] + 1), __ldg(s[2] + 2)};
-  const float ba[3] = {__ldg(s[2] + 3), __ldg(s[2] + 4), __ldg(s[2] + 5)};
+  const float bg[3] = {LoadReadOnly(s[2] + 0), LoadReadOnly(s[2] + 1), LoadReadOnly(s[2] + 2)};
+  const float ba[3] = {LoadReadOnly(s[2] + 3), LoadReadOnly(s[2] + 4), LoadReadOnly(s[2] + 5)};
 
   Summary sum;
   Identity(sum);
@@ -488,7 +489,7 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
   if (first_sample < end_sample) {
 #pragma unroll
     for (int i = 0; i < kSampleSize; ++i)
-      next[i] = __ldg(samples + static_cast<size_t>(kSampleSize) * first_sample + i);
+      next[i] = LoadReadOnly(samples + static_cast<size_t>(kSampleSize) * first_sample + i);
   }
   for (int k = first_sample; k < end_sample; ++k) {
     float cur[kSampleSize];
@@ -497,7 +498,7 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     if (k + 1 < end_sample) {
 #pragma unroll
       for (int i = 0; i < kSampleSize; ++i)
-        next[i] = __ldg(samples + static_cast<size_t>(kSampleSize) * (k + 1) + i);
+        next[i] = LoadReadOnly(samples + static_cast<size_t>(kSampleSize) * (k + 1) + i);
     }
     Step<kJacobian>(cur, bg, ba, prm, sum);
   }
@@ -531,15 +532,15 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     for (int i = 0; i < 3; ++i) {
 #pragma unroll
       for (int j = 0; j < 3; ++j) {
-        Ra[i * 3 + j] = __ldg(Ta + i * 4 + j);
-        Rb[i * 3 + j] = __ldg(Tb + i * 4 + j);
+        Ra[i * 3 + j] = LoadReadOnly(Ta + i * 4 + j);
+        Rb[i * 3 + j] = LoadReadOnly(Tb + i * 4 + j);
       }
     }
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-      pa[i] = __ldg(Ta + i * 4 + 3) + Ra[i * 3] * tbi[0] + Ra[i * 3 + 1] * tbi[1] +
+      pa[i] = LoadReadOnly(Ta + i * 4 + 3) + Ra[i * 3] * tbi[0] + Ra[i * 3 + 1] * tbi[1] +
               Ra[i * 3 + 2] * tbi[2];
-      pb[i] = __ldg(Tb + i * 4 + 3) + Rb[i * 3] * tbi[0] + Rb[i * 3 + 1] * tbi[1] +
+      pb[i] = LoadReadOnly(Tb + i * 4 + 3) + Rb[i * 3] * tbi[0] + Rb[i * 3 + 1] * tbi[1] +
               Rb[i * 3 + 2] * tbi[2];
     }
     MulRotation(Ra, prm.body_from_imu, R0);  // IMU rotation at keyframe a
@@ -555,7 +556,7 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
       // v̂ - v_a = g T + R0 Δv; p̂ - p_a - v_a T = ½ g T² + R0 Δp.
-      const float va = __ldg(s[1] + i), vb = __ldg(s[4] + i);
+      const float va = LoadReadOnly(s[1] + i), vb = LoadReadOnly(s[4] + i);
       const float dv = prm.gravity[i] * Tsum +
                        (R0[i * 3] * sum.v[0] + R0[i * 3 + 1] * sum.v[1] + R0[i * 3 + 2] * sum.v[2]);
       const float dp = 0.5f * prm.gravity[i] * Tsum * Tsum +
@@ -642,7 +643,8 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
       res[i] = v;
     }
 #pragma unroll
-    for (int i = 0; i < 6; ++i) res[9 + i] = sigma_inv[i] * (__ldg(s[5] + i) - __ldg(s[2] + i));
+    for (int i = 0; i < 6; ++i)
+      res[9 + i] = sigma_inv[i] * (LoadReadOnly(s[5] + i) - LoadReadOnly(s[2] + i));
   }
   WriteGroupRows(stage, items, lane, warp_groups, leader, group_in_warp, res, kRows, 0,
                  factor_items.residuals, kRows);

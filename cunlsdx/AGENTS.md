@@ -38,6 +38,11 @@ namespace): `core`, `lie`, `manifold`, `factor`, `loss`, `normal`, `step`, `al`;
   `tests/device_nvrtc_test.cpp` compiles every header alone and the kernels of each module with
   NVRTC; keep it passing.
 - Each header includes what it uses (the NVRTC test checks it header by header).
+- Inputs may live in any memory (registers, local, shared, global): never `__ldg` directly, read
+  through `LoadReadOnly` (`core/memory.cuh`), which uses the read-only cache only for global
+  addresses (`__ldg` on a local address is CUDA error 717). An engine whose inputs are all global
+  defines `CUNLSDX_INPUTS_IN_GLOBAL_MEMORY` (cuNLS does) to skip the address-space test.
+  `tests/api_test.cu` calls the one-call factors on local arrays.
 - Functions work on one item, warp or block; the caller picks the threads and owns the memory
   (outputs through pointers, so the caller can pass registers or shared memory). Where turning a
   tuned kernel into a function changed its machine code (IMU, kinematics), the header holds the

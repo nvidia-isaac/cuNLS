@@ -35,6 +35,7 @@
 #pragma once
 
 #include "cunlsdx/core/items.h"
+#include "cunlsdx/core/memory.cuh"
 #include "cunlsdx/factor/articulation.h"
 #include "cunlsdx/lie/lie.cuh"
 
@@ -93,7 +94,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
   if (t >= items.num_items) return;
   const int f = items.Factor(t);
   const float *x = items.state_pointers[t];
-  const int link = __ldg(links + f);
+  const int link = LoadReadOnly(links + f);
   if (link < 0 || link >= v.num_joints) {
     // Not a link of the topology: NaN residual (diagnose reports it), zero Jacobian, and no read
     // past the instance's cache.
@@ -112,7 +113,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
 
   float w[m];
 #pragma unroll
-  for (int r = 0; r < m; ++r) w[r] = weights != nullptr ? __ldg(weights + m * f + r) : 1.f;
+  for (int r = 0; r < m; ++r) w[r] = weights != nullptr ? LoadReadOnly(weights + m * f + r) : 1.f;
 
   float r[m];
   float xw[3] = {0.f, 0.f, 0.f};  // world point (position rows)
@@ -122,13 +123,13 @@ __global__ void __launch_bounds__(kKinematicsBlock)
     if (frames != nullptr) {
       const int stride = kRows == LinkTargetRows::kPose ? 7 : 3;
 #pragma unroll
-      for (int i = 0; i < 3; ++i) c[i] = __ldg(frames + stride * f + i);
+      for (int i = 0; i < 3; ++i) c[i] = LoadReadOnly(frames + stride * f + i);
     }
     const int tstride = kRows == LinkTargetRows::kPose ? 7 : 3;
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
       xw[i] = RL[3 * i] * c[0] + RL[3 * i + 1] * c[1] + RL[3 * i + 2] * c[2] + P[4 * i + 3];
-      r[kPos + i] = xw[i] - __ldg(targets + tstride * f + i);
+      r[kPos + i] = xw[i] - LoadReadOnly(targets + tstride * f + i);
     }
   }
   if constexpr (kOri >= 0) {
@@ -138,7 +139,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
       const int at = kRows == LinkTargetRows::kPose ? 3 : 0;
       float q[4], Roff[9];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) q[i] = __ldg(frames + stride * f + at + i);
+      for (int i = 0; i < 4; ++i) q[i] = LoadReadOnly(frames + stride * f + at + i);
       lie::QuatToMatrix<true>(q, Roff);
       lie::MatMul3x3(RL, Roff, Rcur);
     } else {
@@ -149,7 +150,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
     const int tat = kRows == LinkTargetRows::kPose ? 3 : 0;
     float q[4], Rt[9];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) q[i] = __ldg(targets + tstride * f + tat + i);
+    for (int i = 0; i < 4; ++i) q[i] = LoadReadOnly(targets + tstride * f + tat + i);
     lie::QuatToMatrix<true>(q, Rt);
     float M[9];  // Rcur Rtᵀ
 #pragma unroll
@@ -178,7 +179,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
     float *J = items.jacobians + static_cast<size_t>(t) * m * T;
     for (int j = lane; j < T; j += G) {
       float col[m];
-      if ((__ldg(anc + (j >> 5)) >> (j & 31)) & 1u) {
+      if ((LoadReadOnly(anc + (j >> 5)) >> (j & 31)) & 1u) {
         const float *c = columns + 6 * j;
         const float om[3] = {c[0], c[1], c[2]};
         if constexpr (kPos >= 0) {
@@ -253,12 +254,13 @@ __global__ void __launch_bounds__(kKinematicsBlock)
       if (type == kArticulationBall) {
         PostureQuatError(x + q0, qt + q0, r);
       } else if (type == kArticulationFree) {
-        for (int i = 0; i < 3; ++i) r[i] = x[q0 + i] - __ldg(qt + q0 + i);
+        for (int i = 0; i < 3; ++i) r[i] = x[q0 + i] - LoadReadOnly(qt + q0 + i);
         PostureQuatError(x + q0 + 3, qt + q0 + 3, r + 3);
       } else {
-        for (int i = 0; i < n; ++i) r[i] = x[q0 + i] - __ldg(qt + q0 + i);
+        for (int i = 0; i < n; ++i) r[i] = x[q0 + i] - LoadReadOnly(qt + q0 + i);
       }
-      for (int i = 0; i < n; ++i) res[d0 + i] = (w != nullptr ? __ldg(w + d0 + i) : 1.f) * r[i];
+      for (int i = 0; i < n; ++i)
+        res[d0 + i] = (w != nullptr ? LoadReadOnly(w + d0 + i) : 1.f) * r[i];
     }
   }
   if constexpr (kJacobian) {
@@ -285,7 +287,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
           } else if (r == c) {
             value = 1.f;
           }
-          if (w != nullptr) value *= __ldg(w + r);
+          if (w != nullptr) value *= LoadReadOnly(w + r);
         }
         Jt[static_cast<size_t>(r) * T + c] = value;
       }
@@ -313,8 +315,8 @@ __global__ void __launch_bounds__(kKinematicsBlock)
   const int lane = threadIdx.x % kMimicJointGroup;
   if (t >= items.num_items) return;
   const int f = items.Factor(t);
-  const int dm = __ldg(mimic_dofs + f), dr = __ldg(reference_dofs + f);
-  const float a = __ldg(coefficients + 2 * f), b = __ldg(coefficients + 2 * f + 1);
+  const int dm = LoadReadOnly(mimic_dofs + f), dr = LoadReadOnly(reference_dofs + f);
+  const float a = LoadReadOnly(coefficients + 2 * f), b = LoadReadOnly(coefficients + 2 * f + 1);
   // A DOF outside the topology, or of a BALL / FREE joint, has no scalar coordinate: NaN residual.
   const bool in_range = dm >= 0 && dm < v.num_dofs && dr >= 0 && dr < v.num_dofs;
   const int cm = in_range ? v.scalar_coord[dm] : -1, cr = in_range ? v.scalar_coord[dr] : -1;
@@ -363,7 +365,7 @@ __global__ void GatherLinkFramesKernel(ArticulationView v, LinkFrameSlotMap map,
   const float *x = items.state_pointers[static_cast<size_t>(t) * map.num_outer];
   const int nF = map.num_frame_slots;
   for (int s = 0; s < nF; ++s) {
-    const int link = __ldg(topology_links + static_cast<size_t>(f) * nF + s);
+    const int link = LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
     float *F = frames + (static_cast<size_t>(t) * nF + s) * kLinkFrameFloats;
     float R[9], p[3];
     if (link < -1 || link >= v.num_joints) {
@@ -376,10 +378,11 @@ __global__ void GatherLinkFramesKernel(ArticulationView v, LinkFrameSlotMap map,
       float Ro[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, po[3] = {0, 0, 0};
       if (frame_offsets != nullptr) {
         const float *o = frame_offsets + (static_cast<size_t>(f) * nF + s) * 7;
-        po[0] = __ldg(o);
-        po[1] = __ldg(o + 1);
-        po[2] = __ldg(o + 2);
-        float qx = __ldg(o + 3), qy = __ldg(o + 4), qz = __ldg(o + 5), qw = __ldg(o + 6);
+        po[0] = LoadReadOnly(o);
+        po[1] = LoadReadOnly(o + 1);
+        po[2] = LoadReadOnly(o + 2);
+        float qx = LoadReadOnly(o + 3), qy = LoadReadOnly(o + 4), qz = LoadReadOnly(o + 5),
+              qw = LoadReadOnly(o + 6);
         const float n = rsqrtf(qx * qx + qy * qy + qz * qz + qw * qw);
         qx *= n, qy *= n, qz *= n, qw *= n;
         Ro[0] = 1.f - 2.f * (qy * qy + qz * qz);
@@ -461,7 +464,7 @@ __global__ void CarryLinkFrameJacobianKernel(ArticulationView v, LinkFrameSlotMa
   const int f = items.Factor(t);
   const int nF = map.num_frame_slots;
   for (int s = 0; s < nF; ++s) {
-    const int link = __ldg(topology_links + static_cast<size_t>(f) * nF + s);
+    const int link = LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
     if (link < -1 || link >= v.num_joints) {
       // A link outside the topology: the residual is NaN, so the whole Jacobian row block is
       // zero, the inner factor's columns for the other slots included.
@@ -483,11 +486,12 @@ __global__ void CarryLinkFrameJacobianKernel(ArticulationView v, LinkFrameSlotMa
   float b[kLinkFrameMaxSlots][6];
   bool moves[kLinkFrameMaxSlots];
   for (int s = 0; s < nF; ++s) {
-    const int link = __ldg(topology_links + static_cast<size_t>(f) * nF + s);
-    moves[s] = link >= 0 && link < v.num_joints &&
-               ((__ldg(v.ancestors + static_cast<size_t>(link) * v.ancestor_words + (c >> 5)) >>
-                 (c & 31)) &
-                1u);
+    const int link = LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
+    moves[s] =
+        link >= 0 && link < v.num_joints &&
+        ((LoadReadOnly(v.ancestors + static_cast<size_t>(link) * v.ancestor_words + (c >> 5)) >>
+          (c & 31)) &
+         1u);
     if (!moves[s]) continue;
     const float *F = frames + (static_cast<size_t>(t) * nF + s) * kLinkFrameFloats;
     const FrameView view = map.frame_view[s];

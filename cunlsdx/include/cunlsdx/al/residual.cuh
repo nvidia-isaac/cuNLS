@@ -58,5 +58,26 @@ __device__ __forceinline__ void AugmentedLagrangianRow(const FactorItems &items,
   }
 }
 
+/**
+ * The augmented-Lagrangian residual of one item, in place: its m constraint values c become
+ * √ρ z with z = scale c + λ/ρ (λ: the item's m multipliers, ρ its penalty), and its Jacobian
+ * (m x cols, row-major, or null) is scaled by scale √ρ; an inequality row (c <= 0) with z <= 0 is
+ * inactive and becomes zero, with its Jacobian row. The per-row math of AugmentedLagrangianRow.
+ */
+__device__ inline void AugmentedLagrangianItem(float *c, float *J, int m, int cols,
+                                               const float *lambda, float rho, float scale,
+                                               bool inequality) {
+  const float sqrt_rho = sqrtf(rho);
+  for (int i = 0; i < m; ++i) {
+    const float z = scale * c[i] + lambda[i] / rho;
+    const bool active = !inequality || z > 0.f;
+    c[i] = active ? sqrt_rho * z : 0.f;
+    if (J != nullptr) {
+      const float w = active ? scale * sqrt_rho : 0.f;
+      for (int k = 0; k < cols; ++k) J[i * cols + k] *= w;
+    }
+  }
+}
+
 }  // namespace al
 }  // namespace cunlsdx

@@ -25,6 +25,8 @@
 
 #pragma once
 
+#include "cunlsdx/core/memory.cuh"
+
 namespace cunlsdx {
 namespace factor {
 
@@ -41,10 +43,11 @@ struct SE2DiskClearance {
   template <bool kJacobian>
   __device__ __forceinline__ void Item(const float *T, const float *o, float *out_item) const {
     // SE(2) storage: [c, -s, x; s, c, y; 0 0 1].
-    const float c = __ldg(T), s = __ldg(T + 3);
-    const float d[2] = {__ldg(T + 2) - __ldg(o), __ldg(T + 5) - __ldg(o + 1)};
+    const float c = LoadReadOnly(T), s = LoadReadOnly(T + 3);
+    const float d[2] = {LoadReadOnly(T + 2) - LoadReadOnly(o),
+                        LoadReadOnly(T + 5) - LoadReadOnly(o + 1)};
     const float dist = sqrtf(d[0] * d[0] + d[1] * d[1]);
-    const float radius = __ldg(o + 2);
+    const float radius = LoadReadOnly(o + 2);
     out_item[0] = radius + margin - dist;
     if constexpr (kJacobian) {
       // ∂c/∂δv = -(dᵀ / ‖d‖) R, ∂c/∂δθ = 0.
@@ -72,12 +75,12 @@ struct SE3SphereClearance {
     float d[3], R[9];
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-      d[i] = __ldg(T + 4 * i + 3) - __ldg(o + i);
+      d[i] = LoadReadOnly(T + 4 * i + 3) - LoadReadOnly(o + i);
 #pragma unroll
-      for (int j = 0; j < 3; ++j) R[3 * i + j] = __ldg(T + 4 * i + j);
+      for (int j = 0; j < 3; ++j) R[3 * i + j] = LoadReadOnly(T + 4 * i + j);
     }
     const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    const float radius = __ldg(o + 3);
+    const float radius = LoadReadOnly(o + 3);
     out_item[0] = radius + margin - dist;
     if constexpr (kJacobian) {
       // Tangent [φ, ρ]: ∂c/∂δφ = 0, ∂c/∂δρ = -(dᵀ / ‖d‖) R.

@@ -136,7 +136,7 @@ struct SE2Element {
 
 /** Loads an SE(2) element from its row-major 3x3 storage through the read-only cache. */
 __device__ __forceinline__ SE2Element LoadSE2Element(const float *T) {
-  return {__ldg(T + 0), __ldg(T + 3), __ldg(T + 2), __ldg(T + 5)};
+  return {LoadReadOnly(T + 0), LoadReadOnly(T + 3), LoadReadOnly(T + 2), LoadReadOnly(T + 5)};
 }
 
 /** a b of two SE(2) elements. */

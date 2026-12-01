@@ -79,6 +79,22 @@ __global__ void RulesKernel(float *out) {
   out[13] = stalled;                                                           // 1
 }
 
+/** AugmentedLagrangianItem on the same rows as ResidualKernel; inequality rows c = (0.5, -2). */
+__global__ void ItemKernel(float *out) {
+  float c[2] = {0.5f, 2.f}, J[4] = {1.f, 2.f, 3.f, 4.f};
+  const float lambda[2] = {1.f, 0.f};
+  AugmentedLagrangianItem(c, J, 2, 2, lambda, 4.f, 1.f, false);
+  float ci[2] = {0.5f, -2.f}, Ji[4] = {1.f, 2.f, 3.f, 4.f};
+  AugmentedLagrangianItem(ci, Ji, 2, 2, lambda, 4.f, 1.f, true);
+  out[0] = c[0];
+  out[1] = c[1];
+  out[2] = J[0];
+  out[3] = J[3];
+  out[4] = ci[0];  // active: 1.5
+  out[5] = ci[1];  // z = -2 <= 0: inactive, 0
+  out[6] = Ji[2] + Ji[3];
+}
+
 /** One item, two rows (one equality, one inequality), Jacobian pitch 2. */
 __global__ void ResidualKernel(float *values, float *jacobians, const float *lambda,
                                const float *rho) {
@@ -125,6 +141,12 @@ int main() {
   Report("residual_rows_scaled_by_sqrt_penalty", std::fabs(r[0] - 1.5f) < 1e-6f &&
                                                      std::fabs(r[1] - 4.f) < 1e-6f && j[0] == 2.f &&
                                                      j[3] == 8.f);
+  ItemKernel<<<1, 1>>>(d_out);
+  std::vector<float> it(7);
+  CHECK_CUDA(cudaMemcpy(it.data(), d_out, 7 * sizeof(float), cudaMemcpyDeviceToHost));
+  Report("item_form_matches_rows_and_drops_inactive_inequalities",
+         std::fabs(it[0] - 1.5f) < 1e-6f && std::fabs(it[1] - 4.f) < 1e-6f && it[2] == 2.f &&
+             it[3] == 8.f && std::fabs(it[4] - 1.5f) < 1e-6f && it[5] == 0.f && it[6] == 0.f);
   for (void *p :
        {(void *)d_out, (void *)d_values, (void *)d_jac, (void *)d_lambda, (void *)d_rho}) {
     CHECK_CUDA(cudaFree(p));

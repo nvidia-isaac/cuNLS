@@ -243,7 +243,7 @@ __device__ __forceinline__ void SE3JacobianLeftInverse(const float *xi, float *J
 /** Rows 0..2 of an SE(3) storage matrix (row-major 4x4): R and t, pitch 4, read-only cache. */
 __device__ __forceinline__ void LoadSE3Rows(const float *T, float *P) {
 #pragma unroll
-  for (int i = 0; i < 12; ++i) P[i] = __ldg(T + i);
+  for (int i = 0; i < 12; ++i) P[i] = LoadReadOnly(T + i);
 }
 
 /**

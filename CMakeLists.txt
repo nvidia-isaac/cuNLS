@@ -77,6 +77,9 @@ if(BUILD_PYTHON_BINDINGS)
 endif()
 add_subdirectory(cunlsdx)
 link_libraries(cunlsdx::cunlsdx)
+# Every pointer cuNLS hands to cuNLSDx is global memory: read-only loads skip the address-space
+# test (see LoadReadOnly in cunlsdx/core/memory.cuh).
+add_compile_definitions(CUNLSDX_INPUTS_IN_GLOBAL_MEMORY)
 
 # Add submodules
 add_subdirectory(cunls)

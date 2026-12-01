@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include "cunlsdx/core/memory.cuh"
+
 namespace cunlsdx {
 namespace factor {
 
@@ -47,9 +49,9 @@ __device__ __forceinline__ void ReadPose(const float *X, float *R, float *p) {
 
 /** The normalized axis of factor f. */
 __device__ __forceinline__ void ReadAxis(const float *axes, int f, float *a) {
-  a[0] = __ldg(axes + 3 * f);
-  a[1] = __ldg(axes + 3 * f + 1);
-  a[2] = __ldg(axes + 3 * f + 2);
+  a[0] = LoadReadOnly(axes + 3 * f);
+  a[1] = LoadReadOnly(axes + 3 * f + 1);
+  a[2] = LoadReadOnly(axes + 3 * f + 2);
   const float n = rsqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
   a[0] *= n, a[1] *= n, a[2] *= n;
 }

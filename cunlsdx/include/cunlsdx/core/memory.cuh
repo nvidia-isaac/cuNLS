@@ -27,6 +27,25 @@
 namespace cunlsdx {
 
 /**
+ * *p through the read-only data cache (__ldg) when p points to global memory, else a plain load.
+ * Device functions take their inputs in any memory (registers, local, shared or global), and
+ * __ldg on a non-global address is an error (CUDA error 717), so every read-only load goes
+ * through this.
+ *
+ * The address-space test costs up to ~20% in latency-bound kernels. An engine whose every input
+ * pointer is global memory defines CUNLSDX_INPUTS_IN_GLOBAL_MEMORY (cuNLS does) and gets plain
+ * __ldg.
+ */
+template <typename T>
+__device__ __forceinline__ T LoadReadOnly(const T *p) {
+#if defined(CUNLSDX_INPUTS_IN_GLOBAL_MEMORY)
+  return __ldg(p);
+#else
+  return __isGlobal(p) ? __ldg(p) : *p;
+#endif
+}
+
+/**
  * Loads a 4x4 (16-float) matrix: four 16-byte vector loads when `p` is 16-byte
  * aligned (always true for cudaMalloc'd batches of 16-float blocks), scalar
  * loads otherwise. Memory-bound kernels issue 4x fewer load instructions.
@@ -36,7 +55,7 @@ __device__ __forceinline__ void Load16(const float *__restrict__ p, float (&v)[1
     const float4 *q = reinterpret_cast<const float4 *>(p);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      const float4 a = __ldg(q + k);
+      const float4 a = LoadReadOnly(q + k);
       v[4 * k + 0] = a.x;
       v[4 * k + 1] = a.y;
       v[4 * k + 2] = a.z;

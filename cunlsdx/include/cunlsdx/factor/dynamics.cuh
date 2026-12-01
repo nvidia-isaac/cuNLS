@@ -33,6 +33,7 @@
 #pragma once
 
 #include "cunlsdx/core/items.h"
+#include "cunlsdx/core/memory.cuh"
 #include "cunlsdx/lie/lie.cuh"
 
 namespace cunlsdx {
@@ -57,8 +58,9 @@ struct SE2Kinematics {
     const lie::SE2Element X = lie::LoadSE2Element(states[0]);
     const float *xi = states[1];
     const lie::SE2Element Y = lie::LoadSE2Element(states[2]);
-    const float dt = __ldg(time_step);
-    const float step[3] = {dt * __ldg(xi), dt * __ldg(xi + 1), dt * __ldg(xi + 2)};
+    const float dt = LoadReadOnly(time_step);
+    const float step[3] = {dt * LoadReadOnly(xi), dt * LoadReadOnly(xi + 1),
+                           dt * LoadReadOnly(xi + 2)};
     lie::SE2Element E;
     float res[3];
     lie::SE2StepDefect(X, Y, step, &E, res);
@@ -101,8 +103,8 @@ struct SE2DifferentialDrive {
     const lie::SE2Element X = lie::LoadSE2Element(states[0]);
     const float *u = states[1];
     const lie::SE2Element Y = lie::LoadSE2Element(states[2]);
-    const float dt = __ldg(time_step);
-    const float wl = __ldg(u), wr = __ldg(u + 1);
+    const float dt = LoadReadOnly(time_step);
+    const float wl = LoadReadOnly(u), wr = LoadReadOnly(u + 1);
     const float r = wheel_radius, b = track_width;
 
     // Step dt ξ, ξ = [r (ω_R + ω_L) / 2, 0, r (ω_R - ω_L) / b], and the defect.
@@ -156,9 +158,9 @@ struct SE2KinematicBicycle {
     const float *u = states[2];
     const lie::SE2Element Y = lie::LoadSE2Element(states[3]);
     const float *z_next = states[4];
-    const float dt = __ldg(time_step);
-    const float v = __ldg(z), tan_delta = tanf(__ldg(z + 1));
-    const float a = __ldg(u), steer_rate = __ldg(u + 1);
+    const float dt = LoadReadOnly(time_step);
+    const float v = LoadReadOnly(z), tan_delta = tanf(LoadReadOnly(z + 1));
+    const float a = LoadReadOnly(u), steer_rate = LoadReadOnly(u + 1);
 
     // Pose: step dt ξ with ξ = [v, 0, v tan δ / L]. Speed and steering: Euler.
     const float step[3] = {dt * v, 0.f, dt * v * tan_delta / wheelbase};
@@ -169,8 +171,8 @@ struct SE2KinematicBicycle {
     o[0] = res[0];
     o[1] = res[1];
     o[2] = res[2];
-    o[3] = __ldg(z_next) - v - dt * a;
-    o[4] = __ldg(z_next + 1) - __ldg(z + 1) - dt * steer_rate;
+    o[3] = LoadReadOnly(z_next) - v - dt * a;
+    o[4] = LoadReadOnly(z_next + 1) - LoadReadOnly(z + 1) - dt * steer_rate;
 
     if constexpr (kJacobian) {
       // Pose rows: step defect rows (lie::SE2StepDefectRow) with
@@ -226,10 +228,10 @@ struct SE3Kinematics {
     lie::LoadSE3Rows(states[0], X);
     const float *xi = states[1];
     lie::LoadSE3Rows(states[2], Y);
-    const float dt = __ldg(time_step);
+    const float dt = LoadReadOnly(time_step);
     float step[6];
 #pragma unroll
-    for (int i = 0; i < 6; ++i) step[i] = dt * __ldg(xi + i);
+    for (int i = 0; i < 6; ++i) step[i] = dt * LoadReadOnly(xi + i);
 
     float E[16], e[6];
     lie::SE3StepDefect(X, Y, step, E, e);
@@ -281,8 +283,8 @@ struct SE3DifferentialDrive {
     lie::LoadSE3Rows(states[0], X);
     const float *u = states[1];
     lie::LoadSE3Rows(states[2], Y);
-    const float dt = __ldg(time_step);
-    const float wl = __ldg(u), wr = __ldg(u + 1);
+    const float dt = LoadReadOnly(time_step);
+    const float wl = LoadReadOnly(u), wr = LoadReadOnly(u + 1);
     const float r = wheel_radius, b = track_width;
 
     // Step dt ξ, ξ = [0, 0, ω, v, 0, 0], and e = Log((X Exp(dt ξ))⁻¹ Y).
@@ -341,8 +343,8 @@ struct SE3KinematicBicycle {
     const float *u = states[2];
     lie::LoadSE3Rows(states[3], Y);
     const float *z_next = states[4];
-    const float dt = __ldg(time_step);
-    const float v = __ldg(z), delta = __ldg(z + 1), tan_delta = tanf(delta);
+    const float dt = LoadReadOnly(time_step);
+    const float v = LoadReadOnly(z), delta = LoadReadOnly(z + 1), tan_delta = tanf(delta);
 
     // Pose: step dt ξ, ξ = [0, 0, v tan δ / L, v, 0, 0]. Speed and steering: Euler.
     const float step[6] = {0.f, 0.f, dt * v * tan_delta / wheelbase, dt * v, 0.f, 0.f};
@@ -351,8 +353,8 @@ struct SE3KinematicBicycle {
 
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = e[2 + i];
-    o[4] = __ldg(z_next) - v - dt * __ldg(u);
-    o[5] = __ldg(z_next + 1) - delta - dt * __ldg(u + 1);
+    o[4] = LoadReadOnly(z_next) - v - dt * LoadReadOnly(u);
+    o[5] = LoadReadOnly(z_next + 1) - delta - dt * LoadReadOnly(u + 1);
 
     if constexpr (kJacobian) {
       // Pose rows: rows 2..5 of the step defect (lie::SE3StepDefectRow) with
@@ -415,11 +417,12 @@ struct SO3Kinematics {
     float X[9], Y[9];
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
-      X[i] = __ldg(Rk + i);
-      Y[i] = __ldg(Rn + i);
+      X[i] = LoadReadOnly(Rk + i);
+      Y[i] = LoadReadOnly(Rn + i);
     }
-    const float dt = __ldg(time_step);
-    const float step[3] = {dt * __ldg(w), dt * __ldg(w + 1), dt * __ldg(w + 2)};
+    const float dt = LoadReadOnly(time_step);
+    const float step[3] = {dt * LoadReadOnly(w), dt * LoadReadOnly(w + 1),
+                           dt * LoadReadOnly(w + 2)};
 
     // r = Log((X E)ᵀ Y) with E = Exp(step).
     float E[9], Phi[9], D[9], res[3];
@@ -518,14 +521,14 @@ struct Quadrotor {
       lie::LoadSE3Rows(s[4], Y);
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
-        v[i] = __ldg(s[1] + i);
-        w[i] = __ldg(s[2] + i);
-        vn[i] = __ldg(s[5] + i);
-        wn[i] = __ldg(s[6] + i);
+        v[i] = LoadReadOnly(s[1] + i);
+        w[i] = LoadReadOnly(s[2] + i);
+        vn[i] = LoadReadOnly(s[5] + i);
+        wn[i] = LoadReadOnly(s[6] + i);
       }
 #pragma unroll
-      for (int i = 0; i < 4; ++i) f[i] = __ldg(s[3] + i);
-      dt = __ldg(time_steps + fi);
+      for (int i = 0; i < 4; ++i) f[i] = LoadReadOnly(s[3] + i);
+      dt = LoadReadOnly(time_steps + fi);
     } else {
       X[0] = X[5] = X[10] = Y[0] = Y[5] = Y[10] = 1.f;
     }
@@ -680,19 +683,20 @@ struct Quadruped {
       lie::LoadSE3Rows(s[4], Y);
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
-        v[i] = __ldg(s[1] + i);
-        w[i] = __ldg(s[2] + i);
-        vn[i] = __ldg(s[5] + i);
-        wn[i] = __ldg(s[6] + i);
+        v[i] = LoadReadOnly(s[1] + i);
+        w[i] = LoadReadOnly(s[2] + i);
+        vn[i] = LoadReadOnly(s[5] + i);
+        wn[i] = LoadReadOnly(s[6] + i);
       }
 #pragma unroll
       for (int i = 0; i < 12; ++i) {
-        F[i] = __ldg(s[3] + i);
-        feet[i] = __ldg(foot_positions + 12 * static_cast<size_t>(fi) + i);
+        F[i] = LoadReadOnly(s[3] + i);
+        feet[i] = LoadReadOnly(foot_positions + 12 * static_cast<size_t>(fi) + i);
       }
 #pragma unroll
-      for (int i = 0; i < 4; ++i) contact[i] = __ldg(contacts + 4 * static_cast<size_t>(fi) + i);
-      dt = __ldg(time_steps + fi);
+      for (int i = 0; i < 4; ++i)
+        contact[i] = LoadReadOnly(contacts + 4 * static_cast<size_t>(fi) + i);
+      dt = LoadReadOnly(time_steps + fi);
     } else {
       X[0] = X[5] = X[10] = Y[0] = Y[5] = Y[10] = 1.f;
     }

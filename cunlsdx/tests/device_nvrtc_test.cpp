@@ -81,6 +81,7 @@ extern "C" __global__ void augmented_lagrangian(FactorItems items, float *c, flo
                                                 float *rho, int *status, float *x) {
   const int i = threadIdx.x;
   al::AugmentedLagrangianRow(items, 2, 6, true, 1.f, lambda, rho, i);
+  al::AugmentedLagrangianItem(c, x, 2, 1, lambda, rho[0], 1.f, false);
   const float v = al::RowViolation(c[i], i % 2 == 0);
   lambda[i] = al::UpdatedMultiplier(lambda[i], rho[0], c[i], i % 2 == 0);
   bool stalled = false;
