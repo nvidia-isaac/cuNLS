@@ -137,6 +137,69 @@ __device__ inline StepDecision ClassifyLmStep(float cost, float new_cost, float 
 }
 
 /**
+ * @brief The fraction of the cost below which a float32 cost difference is rounding noise: the
+ * residuals carry a relative error of a few ulps, so Σ (|r_old|² - |r_new|²) / 2 is uncertain by
+ * about this times the cost even when summed item by item.
+ */
+constexpr float kCostResolution = 2e-6f;
+
+/**
+ * @brief The LM decision on a step from its actual reduction and the gradient at both ends, for
+ * float32 solves that must converge below the resolution of the cost.
+ *
+ * Two float32 effects stop ClassifyLmStep short of the optimum once part of the cost is
+ * irreducible (a target out of reach, a state held at a bound, an augmented-Lagrangian residual
+ * balancing the objective):
+ *
+ * - cost - new_cost cannot resolve a reduction below about 1e-7 cost. The caller sums the actual
+ *   reduction item by item instead, Σ_i (r_old,i - r_new,i)(r_old,i + r_new,i) / 2 per item (or
+ *   ρ_old - ρ_new for a robust item), which is exact where residuals do not change.
+ * - Near a constrained optimum the items' reductions cancel each other (objective against
+ *   constraint), and the Gauss-Newton model can be off by the curvature it omits (Σ r ∇²r: the
+ *   multiplier times the constraint's curvature), so steps must still be judged, below
+ *   kCostResolution · cost where the cost cannot judge them. The gradient g = Jᵀr has no such
+ *   floor (its terms cancel to float32 precision of the forces, ~1e-7, not of the cost): a step
+ *   whose predicted reduction is below the resolution is taken iff it lowers |g|² (quality 1 or 0).
+ *
+ * Otherwise as ClassifyLmStep: ρ = actual / predicted, taken iff ρ >= step_accept_threshold; a step
+ * whose predicted reduction is not positive, or whose new cost is not finite, is rejected.
+ *
+ * @param cost Cost before the step.
+ * @param actual_reduction cost - new_cost, summed item by item.
+ * @param new_cost Cost at x ⊞ δ.
+ * @param step_squared, diag_weight, matrix_weight, lambda As for ClassifyLmStep.
+ * @param gradient_squared |g|² at x (with any components held at bounds left out).
+ * @param new_gradient_squared |g|² at x ⊞ δ, likewise.
+ */
+__device__ inline StepDecision ClassifyLmReduction(float cost, float actual_reduction,
+                                                   float new_cost, float step_squared,
+                                                   float diag_weight, float matrix_weight,
+                                                   float lambda, float gradient_squared,
+                                                   float new_gradient_squared,
+                                                   const StepTolerances &tol) {
+  const float predicted_reduction = 0.5f * matrix_weight + lambda * diag_weight;
+  const bool descent = predicted_reduction > 0.f;
+  const bool resolved = predicted_reduction > kCostResolution * fabsf(cost);
+  float rho;
+  if (!descent) {
+    rho = 0.f;  // the model does not predict a decrease: more damping follows
+  } else if (resolved) {
+    rho = actual_reduction / predicted_reduction;
+  } else {
+    rho = new_gradient_squared < gradient_squared ? 1.f : 0.f;
+  }
+  int reason = kNotConverged;
+  if (step_squared < tol.state_tolerance) {
+    reason = kStateTolerance;
+  } else if (descent && predicted_reduction / cost < tol.relative_reduction_tolerance) {
+    reason = kRelativeReductionTolerance;
+  } else if (new_cost < tol.cost_tolerance) {
+    reason = kCostTolerance;
+  }
+  return {rho, !isfinite(new_cost) || !descent || !(rho >= tol.step_accept_threshold), reason};
+}
+
+/**
  * @brief The Gauss-Newton decision on a full step: rejected unless the cost fell (a NaN cost
  * rejects); converged on a tiny step, a small cost, or no decrease.
  */
@@ -144,6 +207,31 @@ __device__ inline StepDecision ClassifyGnStep(float cost, float new_cost, float 
                                               const StepTolerances &tol) {
   const float quality = new_cost / cost;
   const bool lowered = quality < 1.f;
+  int reason = kNotConverged;
+  if (step_squared < tol.state_tolerance) {
+    reason = kStateTolerance;
+  } else if (new_cost < tol.cost_tolerance) {
+    reason = kCostTolerance;
+  } else if (!lowered) {
+    reason = kNoCostDecrease;
+  }
+  return {quality, !lowered, reason};
+}
+
+/**
+ * @brief The Gauss-Newton decision from the actual reduction and the gradient at both ends (see
+ * ClassifyLmReduction): the step is taken iff the reduction is positive, or, where the reduction
+ * is below kCostResolution · cost, iff it lowers |g|².
+ */
+__device__ inline StepDecision ClassifyGnReduction(float cost, float actual_reduction,
+                                                   float new_cost, float step_squared,
+                                                   float gradient_squared,
+                                                   float new_gradient_squared,
+                                                   const StepTolerances &tol) {
+  const float quality = new_cost / cost;
+  const bool resolved = fabsf(actual_reduction) > kCostResolution * fabsf(cost);
+  const bool lowered = isfinite(new_cost) && (resolved ? actual_reduction > 0.f
+                                                       : new_gradient_squared < gradient_squared);
   int reason = kNotConverged;
   if (step_squared < tol.state_tolerance) {
     reason = kStateTolerance;

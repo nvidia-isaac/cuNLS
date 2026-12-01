@@ -138,20 +138,26 @@ __global__ void violation_kernel(bool inequality, const float *values, size_t nu
 }
 
 /**
- * One thread per constraint row of a batch: first-order multiplier update with
- * the factor's current penalty, for subproblems still running after the
- * control step (a finished subproblem keeps the multipliers it finished with).
+ * One thread per constraint row of a batch: the first-order multiplier update
+ * λ <- λ + ρ c of the subproblems that took part in the inner solve, before the
+ * control step. `penalty` holds the batch's penalty per subproblem as the inner
+ * solve used it (the control step grows it afterwards): λ + ρ c(x) is the
+ * multiplier estimate of that subproblem's optimum, and with a grown penalty
+ * the update would overshoot, the violation would oscillate with growing
+ * amplitude and the penalty run to its cap (cunlsdx/al/penalty.cuh). A row whose
+ * value is not finite keeps its multiplier (the control step fails the
+ * subproblem); a subproblem that finishes now keeps the updated multipliers.
  */
 __global__ void multiplier_kernel(bool inequality, const float *values, size_t num_rows_total,
                                   int rows, const int *factor_problem, const int *status,
-                                  const float *penalties, float *multipliers) {
+                                  const float *penalty, float *multipliers) {
   const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (idx >= num_rows_total) return;
   const int f = static_cast<int>(idx / rows);
   const int p = factor_problem != nullptr ? factor_problem[f] : 0;
-  if (!IsIterating(status[p])) return;
+  if (!IsIterating(status[p]) || !isfinite(values[idx])) return;
   multipliers[idx] =
-      ::cunlsdx::al::UpdatedMultiplier(multipliers[idx], penalties[f], values[idx], inequality);
+      ::cunlsdx::al::UpdatedMultiplier(multipliers[idx], penalty[p], values[idx], inequality);
 }
 
 /**
@@ -835,6 +841,20 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       offset += rows;
     }
+    // The multipliers, with the penalties the inner solve used; then the control step grows them.
+    offset = 0;
+    for (size_t c = 0; c < constraints_.size(); ++c) {
+      const ConstraintBatchState &con = constraints_[c];
+      const size_t rows = con.num_factors * con.batch->ResidualsSize();
+      if (rows == 0) continue;
+      multiplier_kernel<<<Blocks(rows), kThreads, 0, stream>>>(
+          con.batch->Kind() == ConstraintKind::kInequality, values_.data() + offset, rows,
+          static_cast<int>(con.batch->ResidualsSize()),
+          con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
+          problem_status_.data(), penalty_.data() + c * num_problems_, con.batch->Multipliers());
+      THROW_ON_CUDA_ERROR(cudaGetLastError());
+      offset += rows;
+    }
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out_.data(), 0, kNumOut * sizeof(float), stream));
     control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
         num_problems_, static_cast<int>(constraints_.size()), options_.constraint_tolerance,
@@ -843,19 +863,6 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
         violation_.data(), prev_violation_.data(), penalty_.data(), problem_status_.data(),
         d_out_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
-    // Multiplier updates of the subproblems still running.
-    offset = 0;
-    for (const ConstraintBatchState &con : constraints_) {
-      const size_t rows = con.num_factors * con.batch->ResidualsSize();
-      if (rows == 0) continue;
-      multiplier_kernel<<<Blocks(rows), kThreads, 0, stream>>>(
-          con.batch->Kind() == ConstraintKind::kInequality, values_.data() + offset, rows,
-          static_cast<int>(con.batch->ResidualsSize()),
-          con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
-          problem_status_.data(), con.batch->Penalties(), con.batch->Multipliers());
-      THROW_ON_CUDA_ERROR(cudaGetLastError());
-      offset += rows;
-    }
     if (real_time) {
       // No read-back: the budget is fixed; penalties go back to the batches on the device.
       if (!last) ScatterPenalties(stream, constraints_, penalty_, num_problems_);

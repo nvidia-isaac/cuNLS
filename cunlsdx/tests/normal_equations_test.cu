@@ -104,6 +104,29 @@ __global__ void DecisionKernel(float *out) {
   out[5] = gn.reject;
   out[6] = gn.converged;
   out[7] = DampingEntry(0.5f, 1e-9f, 1e-6f);
+  // A resolved reduction (2e-5 of a cost of 1, as predicted): ρ = 1, taken.
+  const float cost = 1.f, change = 2e-5f;
+  const StepDecision kept =
+      ClassifyLmReduction(cost, change, cost - change, 1.f, 0.f, 2.f * change, 0.f, 1.f, 2.f, tol);
+  // Below the cost's resolution the gradient decides: taken iff |g|² fell.
+  const float small = 1e-8f;
+  const StepDecision lower_g =
+      ClassifyLmReduction(cost, -small, cost, 1.f, 0.f, 2.f * small, 0.f, 1.f, 0.5f, tol);
+  const StepDecision higher_g =
+      ClassifyLmReduction(cost, small, cost, 1.f, 0.f, 2.f * small, 0.f, 1.f, 2.f, tol);
+  const StepDecision gn_lower_g = ClassifyGnReduction(cost, -small, cost, 1.f, 1.f, 0.5f, tol);
+  const StepDecision nan_cost =
+      ClassifyLmReduction(10.f, 1.f, NAN, 1.f, 2.f, 4.f, 0.5f, 1.f, 0.5f, tol);
+  // An uphill prediction: rejected even though actual / predicted is positive.
+  const StepDecision uphill =
+      ClassifyLmReduction(10.f, -1.f, 11.f, 1.f, 0.f, -2.f, 0.f, 1.f, 0.5f, tol);
+  out[8] = kept.reject;
+  out[9] = kept.quality;
+  out[10] = lower_g.reject;
+  out[11] = higher_g.reject;
+  out[12] = gn_lower_g.reject;
+  out[13] = nan_cost.reject;
+  out[14] = uphill.reject + 2 * uphill.converged;
 }
 
 void TestDenseAccumulation() {
@@ -197,15 +220,18 @@ void TestDenseAccumulation() {
 }
 
 void TestStepDecisions() {
-  float *d_out = ToDevice(std::vector<float>(8, 0.f));
+  float *d_out = ToDevice(std::vector<float>(15, 0.f));
   DecisionKernel<<<1, 1>>>(d_out);
-  const std::vector<float> o = ToHost(d_out, 8);
+  const std::vector<float> o = ToHost(d_out, 15);
   using namespace cunlsdx::step;
   Report("lm_quality_is_actual_over_predicted", std::fabs(o[0] - 0.5f) < 1e-6f && o[1] == 0.f);
   Report("lm_rejects_a_cost_increase_and_nan", o[2] == 1.f && o[3] == 1.f);
   Report("lm_converges_on_a_tiny_step", o[4] == kStateTolerance);
   Report("gn_rejects_and_converges_without_decrease", o[5] == 1.f && o[6] == kNoCostDecrease);
   Report("damping_floors_the_diagonal", std::fabs(o[7] - 0.5e-6f) < 1e-12f);
+  Report("reduction_is_exact_when_resolved", o[8] == 0.f && std::fabs(o[9] - 1.f) < 1e-6f);
+  Report("below_resolution_the_gradient_decides", o[10] == 0.f && o[11] == 1.f && o[12] == 0.f);
+  Report("reduction_rejects_a_nan_cost_and_an_uphill_prediction", o[13] == 1.f && o[14] == 1.f);
   CHECK_CUDA(cudaFree(d_out));
 }
 

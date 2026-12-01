@@ -26,9 +26,16 @@
  *
  *   constraint rows → residuals: AugmentedLagrangianRow (al/residual.cuh), then the inner solve;
  *   v_c = max over the rows of group c of RowViolation (al/multipliers.cuh);
+ *   λ = UpdatedMultiplier(λ, ρ_c, c, inequality) for every row, with the ρ_c of the inner solve;
  *   ρ_c = UpdatedPenalty(rule, v_c, v_prev_c, ρ_c, tol, at_cap, &stalled);  v_prev_c = v_c;
- *   λ = UpdatedMultiplier(λ, ρ_c, c, inequality) for every row;
  *   stop when max_c v_c <= tol after an inner solve that converged; give up when stalled.
+ *
+ * The multipliers must be updated with the penalty the inner solve used: λ + ρ c(x) is the
+ * multiplier estimate of that subproblem's optimum. With a penalty grown in between (β ρ), the
+ * update overshoots λ* by about (β - 1) ρ c, the violation flips sign and grows back, the penalty
+ * keeps growing, and the multipliers end as noise far from λ* (seen with β = 4 at a 1e-5
+ * tolerance in float32). An engine that keeps the inner solve's penalties in a separate array until
+ * the next solve (cuNLS) gets this order either way.
  */
 
 #pragma once

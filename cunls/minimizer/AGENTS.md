@@ -24,7 +24,11 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   method's math, AL rows, violations, multipliers and the penalty rule, is cuNLSDx's
   `cunlsdx/al/`; this minimizer's policy stays here: the subproblem status machine, inner caps
   and polishing, penalty warm starts, the box active set, and the kernels); finds
-  constraint batches by type; per-subproblem penalties and stopping on the device. The only solver
+  constraint batches by type; per-subproblem penalties and stopping on the device. Each outer
+  iteration updates the multipliers with the penalties the inner solve used (`penalty_`), then
+  `control_kernel` grows them: the reverse order makes the multipliers overshoot and the
+  penalties run to their cap (`cunlsdx/al/penalty.cuh`; test
+  `AugmentedLagrangian.SphereMultipliersUseTheInnerSolvesPenalty`). The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
   active-set refinements. GN / LM / RANSAC reject bounded problems.

@@ -75,6 +75,8 @@ extern "C" __global__ void normal_equations(FactorItems items, const float *delt
   H[threadIdx.x * 7] += step::DampingEntry(1e-3f, H[threadIdx.x * 7], 1e-6f);
   const step::StepTolerances tol{1e-10f, 0.f, 1e-10f, 0.f};
   out[threadIdx.x] = step::ClassifyLmStep(2.f, 1.f, 1e-2f, c.diagonal, c.matrix, 1e-3f, tol).quality +
+                     step::ClassifyLmReduction(2.f, 1.f, 1.f, 1e-2f, c.diagonal, c.matrix, 1e-3f, 1.f, 0.5f, tol).quality +
+                     step::ClassifyGnReduction(2.f, 1.f, 1.f, 1e-2f, 1.f, 0.5f, tol).quality +
                      step::ClassifyGnStep(2.f, 1.f, 1e-2f, tol).quality;
 }
 extern "C" __global__ void augmented_lagrangian(FactorItems items, float *c, float *lambda,
