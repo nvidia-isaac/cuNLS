@@ -8,8 +8,8 @@ This document serves as a self-contained technical overview and user guide for t
 
 ### Key Takeaways at a Glance
 
-* **Dramatically lifting valid submissions (9.7% → 96.7%) and solved tasks (6.4×):** Under Stargazer's default `PythonREPL` workflow, local Nemotron 30B fails to produce *any* valid submission in **90.3% of episodes** (submitting in only **35/360 = 9.7%** of runs and solving **16/360 = 4.4%**). Equipping the exact same 30B model with the `cuNLS-Stargazer` harness raises valid episode submissions to **348/360 (96.7%)** with **zero execution errors** and lifts official solved episodes to **102/360 (28.3%)**-solving **66** episodes on the first submission and salvaging **36** more via candidate-ledger rollback (**76/360 = 21.1%** under the stricter full-system Equation 5 audit vs. **4.4%** default).
-* **Open-weights 30B approaches proprietary frontier models on Easy & Medium:** Even with a compact 30B MoE model (~3B active parameters, thinking disabled), `cuNLS-Stargazer` reaches **78.3%** on Easy-nearly matching **GPT-5.3-codex (80.0%)** and surpassing **Claude-Sonnet-4.6 (68.3%)**-and achieves **26.7%** on Medium, ahead of **Claude-Sonnet-4.6 (22.5%)** and close to **GPT-5.3-codex (30.8%)**.
+* **Dramatically lifting valid submissions (9.7% → 96.7%) and solved tasks (6.4×):** Under Stargazer's default `PythonREPL` workflow, local Nemotron 30B fails to produce *any* valid submission in **90.3% of episodes** (submitting in only **35/360 = 9.7%** of runs and solving **16/360 = 4.4%**). Equipping the exact same 30B model with the `cuNLS-Stargazer` harness raises valid episode submissions to **348/360 (96.7%)** with **zero execution errors** and lifts official solved episodes to **102/360 (28.3%)** - solving **66** episodes on the first submission and salvaging **36** more via candidate-ledger rollback (**76/360 = 21.1%** under the stricter full-system Equation 5 audit vs. **4.4%** default).
+* **Open-weights 30B approaches proprietary frontier models on Easy & Medium:** Even with a compact 30B MoE model (~3B active parameters, thinking disabled), `cuNLS-Stargazer` reaches **78.3%** on Easy - nearly matching **GPT-5.3-codex (80.0%)** and surpassing **Claude-Sonnet-4.6 (68.3%)** - and achieves **26.7%** on Medium, ahead of **Claude-Sonnet-4.6 (22.5%)** and close to **GPT-5.3-codex (30.8%)**.
 * **Hard-tier solve rate beats unassisted frontier models and matches skills-assisted proprietary agents:** On Hard tasks, `cuNLS-Stargazer` lifts Nemotron 30B from **0.0% → 16.7%**, beating every unassisted model in Paper Table 1 (**≤ 5.8%**) and matching the reported performance of **Gemini-3.1-Pro** with curated domain `skills.md` assistance (**16.7%** in Paper Table 2), while also solving **1 of 20 (5.0%)** archival Real tasks (**0/20** across all 8 baseline models in Paper Table 1).
 
 ### Contents
@@ -74,11 +74,11 @@ Stargazer comprises **120 tasks** split into **100 procedurally generated synthe
 | --- | ---: | :---: | :---: | :---: | --- | --- |
 | **Easy** | 20 | 1–2 | 40–100+ | 1 | High SNR, well-sampled inner orbits, low activity | App. A.1–A.2, Table 3 |
 | **Medium** | 40 | 1–3 | 40–114 | 1 | Moderate SNR, incomplete outer orbits ($P > T_{\mathrm{span}}$), moderate eccentricity | App. A.1–A.2, Table 3 |
-| **Hard** | 40 | 2–4 | 40–114 | 1 | Sub-$\mathrm{m/s}$ signals ($\mathrm{SNR} \le 1$), near-resonant chains (2:1, 3:2, 5:3), quasi-periodic GP stellar noise | App. A.1–A.2, Table 3 |
+| **Hard** | 40 | 2–4 | 40–114 | 1 | Sub-m/s signals ($\mathrm{SNR} \le 1$), near-resonant chains (2:1, 3:2, 5:3), quasi-periodic GP stellar noise | App. A.1–A.2, Table 3 |
 | **Real** | 20 | 1–7 | 21–639 | 1–6 | Multi-spectrograph offsets, sparse cadence, stellar activity, $N$-body resonances | App. A.3, Tables 4–5 |
 
-* **Synthetic generation (Appendix A.2):** Each synthetic system is controlled by a seed that draws log-uniform periods ($2\text{–}300\text{ d}$), near-resonant period ratios, minimum masses ($0.01\text{–}1.0\,M_{\mathrm{Jup}}$), Kipping Beta eccentricities ($\alpha = 0.867, \beta = 3.03$), white uncertainties ($\sim 0.5\text{–}5\text{ m/s}$), optional quadrature jitter, and (in 40% of tasks) correlated stellar activity from a quasi-periodic `celerite2` Gaussian process. Tasks are scored on an integer rubric $d \in [1, 10]$ summing six difficulty drivers (multiplicity, SNR, resonance, period coverage, observation count, and GP amplitude; see Paper Table 3) and filtered for physical identifiability. To ensure exact reproducibility, all evaluations in this report load the **frozen released task JSON files** from the pinned repository (where the 100 synthetic tasks use the `rebound` signal engine and span $N \in [40, 114]$ points).
-* **Archival real tasks (Appendix A.3):** Drawn from the NASA Exoplanet Archive and VizieR with peer-reviewed literature solutions verified via RadVel (see Paper Tables 4–5 for full provenance). All star names, catalog identifiers, and spectrograph names are stripped so agents cannot solve tasks via memorization. Representative challenges include fitting six independent spectrograph zero points on 51 Peg (`real_001`, $N=639$), extracting three sub-$4\text{ m/s}$ Neptune-mass signals on HD 69830 (`real_018`, $N=74$), handling sparse 21-point coverage on HD 88133 (`real_020`), and confronting strong planet–planet interactions in GJ 876's four-planet Laplace resonance (`real_004`), where Keplerian superposition itself breaks down.
+* **Synthetic generation (Appendix A.2):** Each synthetic system is controlled by a seed that draws log-uniform periods ($2\text{-}300\text{ d}$), near-resonant period ratios, minimum masses ($0.01\text{-}1.0\,M_{\mathrm{Jup}}$), Kipping Beta eccentricities ($\alpha = 0.867, \beta = 3.03$), white uncertainties ($\sim 0.5\text{-}5\text{ m/s}$), optional quadrature jitter, and (in 40% of tasks) correlated stellar activity from a quasi-periodic `celerite2` Gaussian process. Tasks are scored on an integer rubric $d \in [1, 10]$ summing six difficulty drivers (multiplicity, SNR, resonance, period coverage, observation count, and GP amplitude; see Paper Table 3) and filtered for physical identifiability. To ensure exact reproducibility, all evaluations in this report load the **frozen released task JSON files** from the pinned repository (where the 100 synthetic tasks use the `rebound` signal engine and span $N \in [40, 114]$ points).
+* **Archival real tasks (Appendix A.3):** Drawn from the NASA Exoplanet Archive and VizieR with peer-reviewed literature solutions verified via RadVel (see Paper Tables 4–5 for full provenance). All star names, catalog identifiers, and spectrograph names are stripped so agents cannot solve tasks via memorization. Representative challenges include fitting six independent spectrograph zero points on 51 Peg (`real_001`, $N=639$), extracting three sub-4 m/s Neptune-mass signals on HD 69830 (`real_018`, $N=74$), handling sparse 21-point coverage on HD 88133 (`real_020`), and confronting strong planet–planet interactions in GJ 876's four-planet Laplace resonance (`real_004`), where Keplerian superposition itself breaks down.
 
 ### 1.3 Native Agent Environment and Grading Criteria
 
@@ -88,7 +88,7 @@ In the Stargazer authors' baseline environment ([Section 3.2](https://arxiv.org/
 
 Multiple submissions are permitted within tier-specific token, wall-clock, and submission budgets. For each submission, the native evaluator forward-models the Keplerian RV curve, fits maximum-likelihood per-instrument offsets, and checks a **four-criterion conjunction gate** ([Section 3.3](https://arxiv.org/html/2604.15664v2#S3.SS3)):
 
-1. **BIC improvement (`ok_delta_bic`):** $\Delta\mathrm{BIC}/N = (\mathrm{BIC}_{\mathrm{null}} - \mathrm{BIC}_{\mathrm{model}})/N > 0$, penalizing over-parameterized fits ($k = 5n_{\mathrm{guess}} + J$ free parameters) relative to weighted per-instrument constants.
+1. **BIC improvement (`ok_delta_bic`):** $\Delta\mathrm{BIC}/N = (\mathrm{BIC}_ {\mathrm{null}} - \mathrm{BIC}_ {\mathrm{model}})/N > 0$, penalizing over-parameterized fits ($k = 5n_{\mathrm{guess}} + J$ free parameters) relative to weighted per-instrument constants.
 2. **Residual quality (`ok_rms`):** Raw residual root-mean-square $\mathrm{RMS} \le 1.5\,\operatorname{median}(\sigma_i)$.
 3. **Physical orbital match (`ok_match`):** Pairwise Hungarian matching score $S_{\mathrm{native}} \ge 0.8$ between predicted and ground-truth single-planet RV curves and orbital parameters (defined in Section 4.1).
 4. **Exact planet count (`ok_count`):** $n_{\mathrm{guess}} = n_{\mathrm{truth}}$.
@@ -122,7 +122,7 @@ $$
 $$
 
 **Concrete sizing on Stargazer tasks:**
-* **`seed96_diff3` ($N = 75$ observations, $J = 1$ instrument):** A 1-planet hypothesis has $d = 6$ parameters; a 2-planet hypothesis has $d = 11$. Escalating from 1 to 2 planets requires **jointly optimizing all 11 parameters**-fitting a second 1-planet curve to the raw data or frozen residuals leaves the outer period biased.
+* **`seed96_diff3` ($N = 75$ observations, $J = 1$ instrument):** A 1-planet hypothesis has $d = 6$ parameters; a 2-planet hypothesis has $d = 11$. Escalating from 1 to 2 planets requires **jointly optimizing all 11 parameters** - fitting a second 1-planet curve to the raw data or frozen residuals leaves the outer period biased.
 * **`real_001` / 51 Peg ($N = 639$ observations, $J = 6$ instruments):** Even a 1-planet model has $d = 5(1) + 6 = 11$ coupled parameters because all six spectrograph zero points must be solved alongside the orbit.
 * **Maximum supported layout ($n = 7$ planets, $J = 6$ instruments):** $d = 41$ parameters per restart.
 
@@ -138,57 +138,52 @@ $$
 
 defined as follows:
 
-1. **Guarded log-period and log-semi-amplitude:**
-   With $\tilde{\ell}_P = \operatorname{clip}(\ell_P, -20, 20)$ and $\tilde{\ell}_K = \operatorname{clip}(\ell_K, -20, 20)$ acting as numerical `float32`/`float64` overflow guards,
+**1. Guarded log-period and log-semi-amplitude.** With $\tilde{\ell}_P = \operatorname{clip}(\ell_P, -20, 20)$ and $\tilde{\ell}_K = \operatorname{clip}(\ell_K, -20, 20)$ acting as numerical `float32`/`float64` overflow guards,
 
-   $$
-   P = \exp(\tilde{\ell}_P) \;\;[\mathrm{days}], \qquad K = \exp(\tilde{\ell}_K) \;\;[\mathrm{m/s}].
-   $$
+$$
+P = \exp(\tilde{\ell}_P) \;\;[\mathrm{days}], \qquad K = \exp(\tilde{\ell}_K) \;\;[\mathrm{m/s}].
+$$
 
-   Any solution touching $\lvert \ell_P \rvert \ge 20$ or $\lvert \ell_K \rvert \ge 20$ is flagged with an `overflow_guard_hit` warning rather than treated as a clean fit.
+Any solution touching $\lvert \ell_P \rvert \ge 20$ or $\lvert \ell_K \rvert \ge 20$ is flagged with an `overflow_guard_hit` warning rather than treated as a clean fit.
 
-2. **Smooth disk map for the eccentricity vector:**
-   Let $z = (u, v)^\top \in \mathbb{R}^2$ and $\rho = \sqrt{u^2 + v^2}$. We map $\mathbb{R}^2$ smoothly onto the open disk of radius $e_{\max} = 0.8$ via
+**2. Smooth disk map for the eccentricity vector.** Let $z = (u, v)^\top \in \mathbb{R}^2$ and $\rho = \sqrt{u^2 + v^2}$. We map $\mathbb{R}^2$ smoothly onto the open disk of radius $e_{\max} = 0.8$ via
 
-   $$
-   \begin{pmatrix} h \\ k \end{pmatrix} = g(\rho) \begin{pmatrix} u \\ v \end{pmatrix}, \qquad g(\rho) = e_{\max}\,\frac{\tanh \rho}{\rho}, \qquad e_{\max} = 0.8,
-   $$
+$$
+\begin{pmatrix} h \\ k \end{pmatrix} = g(\rho) \begin{pmatrix} u \\ v \end{pmatrix}, \qquad g(\rho) = e_{\max}\,\frac{\tanh \rho}{\rho}, \qquad e_{\max} = 0.8,
+$$
 
-   where $(h, k) = (e \cos \omega,\, e \sin \omega)$ are the Poincaré eccentricity components and $e = \sqrt{h^2 + k^2} = e_{\max} \tanh \rho < 0.8$. Near the origin ($\rho < 10^{-4}$ in `float32`, $\rho < 10^{-5}$ in `float64`), $g(\rho)$ is evaluated via its analytic Taylor series $e_{\max}\bigl(1 - \frac{\rho^2}{3} + \frac{2\rho^4}{15}\bigr)$, giving a well-conditioned identity Jacobian $e_{\max} I_2$ right at circular orbits ($u = v = 0$). Capping eccentricity at $e_{\max} = 0.8$ keeps Kepler's equation uniformly well-conditioned on GPU hardware, at the deliberate cost of excluding extreme $e \ge 0.8$ orbits.
+where $(h, k) = (e \cos \omega,\, e \sin \omega)$ are the Poincaré eccentricity components and $e = \sqrt{h^2 + k^2} = e_{\max} \tanh \rho < 0.8$. Near the origin ($\rho < 10^{-4}$ in `float32`, $\rho < 10^{-5}$ in `float64`), $g(\rho)$ is evaluated via its analytic Taylor series $e_{\max}\bigl(1 - \frac{\rho^2}{3} + \frac{2\rho^4}{15}\bigr)$, giving a well-conditioned identity Jacobian $e_{\max} I_2$ right at circular orbits ($u = v = 0$). Capping eccentricity at $e_{\max} = 0.8$ keeps Kepler's equation uniformly well-conditioned on GPU hardware, at the deliberate cost of excluding extreme $e \ge 0.8$ orbits.
 
-3. **Eccentric-longitude Kepler equation:**
-   Here $\lambda_0 = \omega + M_0$ (in radians) is the **mean longitude** at epoch $t_0$. At elapsed time $\Delta t = t - t_0$, the mean longitude is
+**3. Eccentric-longitude Kepler equation.** Here $\lambda_0 = \omega + M_0$ (in radians) is the **mean longitude** at epoch $t_0$. At elapsed time $\Delta t = t - t_0$, the mean longitude is
 
-   $$
-   \lambda(\Delta t) = \lambda_0 + \frac{2\pi\,\Delta t}{P}.
-   $$
+$$
+\lambda(\Delta t) = \lambda_0 + \frac{2\pi\,\Delta t}{P}.
+$$
 
-   Defining the **eccentric longitude** $F = E + \omega$, the trigonometric identity $h \sin F - k \cos F = e \cos\omega \sin(E + \omega) - e \sin\omega \cos(E + \omega) = e \sin E$ transforms Kepler's equation $E - e \sin E = M$ into the nonsingular implicit equation
+Defining the **eccentric longitude** $F = E + \omega$, the trigonometric identity $h \sin F - k \cos F = e \cos\omega \sin(E + \omega) - e \sin\omega \cos(E + \omega) = e \sin E$ transforms Kepler's equation $E - e \sin E = M$ into the nonsingular implicit equation
 
-   $$
-   F - h \sin F + k \cos F = \lambda(\Delta t),
-   $$
+$$
+F - h \sin F + k \cos F = \lambda(\Delta t),
+$$
 
-   which never references $\omega$ separately. After wrapping $\tilde{\lambda} = \operatorname{rem}(\lambda(\Delta t), 2\pi) \in [-\pi, \pi]$, the unique root $F \in [\tilde{\lambda} - e, \tilde{\lambda} + e]$ is found via safeguarded Newton–bisection (falling back to midpoint bisection whenever a Newton step leaves the bracket; up to 40 iterations to tolerance $2 \times 10^{-7}$ in `float32` on GPU, and 64 iterations to $2 \times 10^{-14}$ in `float64` on CPU).
+which never references $\omega$ separately. After wrapping $\tilde{\lambda} = \operatorname{rem}(\lambda(\Delta t), 2\pi) \in [-\pi, \pi]$, the unique root $F \in [\tilde{\lambda} - e, \tilde{\lambda} + e]$ is found via safeguarded Newton–bisection (falling back to midpoint bisection whenever a Newton step leaves the bracket; up to 40 iterations to tolerance $2 \times 10^{-7}$ in `float32` on GPU, and 64 iterations to $2 \times 10^{-14}$ in `float64` on CPU).
 
-4. **Singularity-free Keplerian RV evaluation:**
-   Writing $c = \cos F$, $s = \sin F$, and introducing the auxiliary scalars
+**4. Singularity-free Keplerian RV evaluation.** Writing $c = \cos F$, $s = \sin F$, and introducing the auxiliary scalars
 
-   $$
-   b = \sqrt{1 - h^2 - k^2}, \qquad \beta = \frac{1}{1 + b}, \qquad a_1 = 1 - \beta k^2, \qquad a_2 = \beta h k,
-   $$
+$$
+\begin{aligned}
+b &= \sqrt{1 - h^2 - k^2}, & \beta &= \frac{1}{1 + b}, & a_1 &= 1 - \beta k^2, & a_2 &= \beta h k, \\
+C &= a_1 c + a_2 s - h, & D &= 1 - h c - k s,
+\end{aligned}
+$$
 
-   $$
-   C = a_1 c + a_2 s - h, \qquad D = 1 - h c - k s,
-   $$
+standard elliptic-motion identities express $\cos(\nu + \omega) = C / D$, so planet $p$'s radial velocity is simply
 
-   standard elliptic-motion identities express $\cos(\nu + \omega) = C / D$, so planet $p$'s radial velocity is simply
+$$
+V(\Delta t; q_p) = K \left(\frac{C}{D} + h\right).
+$$
 
-   $$
-   V(\Delta t; q_p) = K \left(\frac{C}{D} + h\right).
-   $$
-
-   At circular orbits ($h = k = 0$), $\beta = \frac{1}{2}$, $a_1 = 1$, $a_2 = 0$, $D = 1$, $F = \lambda$, and $V$ reduces smoothly to $K \cos \lambda(\Delta t)$. Because $e < 0.8$, the denominator satisfies $D \ge 1 - e > 0.2$ everywhere, preventing division-by-zero instabilities in both forward evaluation and differentiation.
+At circular orbits ($h = k = 0$), $\beta = \frac{1}{2}$, $a_1 = 1$, $a_2 = 0$, $D = 1$, $F = \lambda$, and $V$ reduces smoothly to $K \cos \lambda(\Delta t)$. Because $e < 0.8$, the denominator satisfies $D \ge 1 - e > 0.2$ everywhere, preventing division-by-zero instabilities in both forward evaluation and differentiation.
 
 ### 2.3 Analytic CUDA Jacobians and Partitioned GPU Optimization
 
@@ -200,38 +195,31 @@ defined as follows:
 
 Rather than relying on finite differences over an iterative root-finder, the CUDA factor kernel differentiates the implicit Kepler equation analytically in closed form:
 
-1. **Eccentricity disk Jacobian:**
-   With $z = (u, v)^\top$, the $2 \times 2$ derivative of $(h, k)$ with respect to $(u, v)$ is
+**1. Eccentricity disk Jacobian.** With $z = (u, v)^\top$, the $2 \times 2$ derivative of $(h, k)$ with respect to $(u, v)$ is
 
-   $$
-   \frac{\partial(h, k)}{\partial(u, v)} = g(\rho)\,I_2 + g_{\mathrm{rad}}(\rho)\,z z^\top, \qquad g_{\mathrm{rad}}(\rho) = \frac{g'(\rho)}{\rho} = e_{\max}\,\frac{\rho(1 - \tanh^2\rho) - \tanh\rho}{\rho^3},
-   $$
+$$
+\frac{\partial(h, k)}{\partial(u, v)} = g(\rho)\,I_2 + g_{\mathrm{rad}}(\rho)\,z z^\top, \qquad g_{\mathrm{rad}}(\rho) = \frac{g'(\rho)}{\rho} = e_{\max}\,\frac{\rho(1 - \tanh^2\rho) - \tanh\rho}{\rho^3},
+$$
 
-   using the smooth Taylor expansion $g_{\mathrm{rad}}(\rho) \approx e_{\max}\bigl(-\frac{2}{3} + \frac{8\rho^2}{15}\bigr)$ near $\rho = 0$.
+using the smooth Taylor expansion $g_{\mathrm{rad}}(\rho) \approx e_{\max}\bigl(-\frac{2}{3} + \frac{8\rho^2}{15}\bigr)$ near $\rho = 0$.
 
-2. **Implicit differentiation of eccentric longitude $F$:**
-   Differentiating $F - h \sin F + k \cos F = \lambda(\Delta t)$ yields
+**2. Implicit differentiation of eccentric longitude $F$.** Differentiating $F - h \sin F + k \cos F = \lambda(\Delta t)$ yields
 
-   $$
-   dF = \frac{d\lambda + s\,dh - c\,dk}{D}, \qquad d\lambda = d\lambda_0 - \mathbf{1}[\lvert \ell_P \rvert < 20]\,\frac{2\pi\,\Delta t}{P}\,d\ell_P.
-   $$
+$$
+dF = \frac{d\lambda + s\,dh - c\,dk}{D}, \qquad d\lambda = d\lambda_0 - \mathbf{1}[\lvert \ell_P \rvert < 20]\,\frac{2\pi\,\Delta t}{P}\,d\ell_P.
+$$
 
-3. **Chain rule for $V(\Delta t; q_p)$ and whitened residuals:**
-   Propagating differentials through $\beta, a_1, a_2, C,$ and $D$ gives
+**3. Chain rule for $V(\Delta t; q_p)$ and whitened residuals.** Propagating differentials through $\beta, a_1, a_2, C,$ and $D$ gives
 
-   $$
-   d\beta = \frac{\beta^2}{b}(h\,dh + k\,dk), \qquad da_1 = -k^2\,d\beta - 2\beta k\,dk, \qquad da_2 = h k\,d\beta + \beta(k\,dh + h\,dk),
-   $$
+$$
+\begin{aligned}
+d\beta &= \frac{\beta^2}{b}(h\,dh + k\,dk), \qquad da_1 = -k^2\,d\beta - 2\beta k\,dk, \qquad da_2 = h k\,d\beta + \beta(k\,dh + h\,dk), \\
+dC &= c\,da_1 + s\,da_2 + (-a_1 s + a_2 c)\,dF - dh, \qquad dD = -c\,dh - s\,dk + (h s - k c)\,dF, \\
+dV &= \mathbf{1}[\lvert \ell_K \rvert < 20]\,V\,d\ell_K + K\left(\frac{D\,dC - C\,dD}{D^2} + dh\right).
+\end{aligned}
+$$
 
-   $$
-   dC = c\,da_1 + s\,da_2 + (-a_1 s + a_2 c)\,dF - dh, \qquad dD = -c\,dh - s\,dk + (h s - k c)\,dF,
-   $$
-
-   $$
-   dV = \mathbf{1}[\lvert \ell_K \rvert < 20]\,V\,d\ell_K + K\left(\frac{D\,dC - C\,dD}{D^2} + dh\right).
-   $$
-
-   Dividing by $\sigma_i$ produces the exact whitened residual gradient $\frac{\partial r_i}{\partial q_p} = \frac{1}{\sigma_i}\frac{\partial V(t_i - t_0; q_p)}{\partial q_p}$, while the instrument-offset derivatives are simply $\frac{\partial r_i}{\partial \gamma_j} = \frac{1}{\sigma_i}\mathbf{1}[j(i) = j]$.
+Dividing by $\sigma_i$ produces the exact whitened residual gradient $\frac{\partial r_i}{\partial q_p} = \frac{1}{\sigma_i}\frac{\partial V(t_i - t_0; q_p)}{\partial q_p}$, while the instrument-offset derivatives are simply $\frac{\partial r_i}{\partial \gamma_j} = \frac{1}{\sigma_i}\mathbf{1}[j(i) = j]$.
 
 **How `pycunls` executes $B$ multi-start restarts in one GPU solve:**
 For a fixed candidate period list of length $n$ and restart count $B \in [1, 64]$, all $B$ starting vectors $\{\theta^{(b)}\}_{b=1}^{B} \subset \mathbb{R}^{5n + J}$ are packed into a single `StateBatch` (`pycunls.VectorStateBatch(states_gpu, B, dim=5*n + J)`). A single `pycunls.warp.WarpFactorBatch` evaluates all $B \times N$ scalar residuals and $(5n + J)$-dimensional Jacobians in one coalesced `float32` NVIDIA Warp GPU kernel.
@@ -263,7 +251,7 @@ retaining the linear-least-squares offsets $\gamma_j^{(0)}$. The $0.1\text{ m/s}
 * **Restart $b = 0$** optimizes directly from $\theta^{(0)}$.
 * **Restarts $b = 1, \dots, B - 1$** explore nearby basins and nonzero eccentricities by adding zero-mean Gaussian perturbations per planet: $\Delta \ell_P \sim \mathcal{N}(0, 0.015^2)$, $\Delta \ell_K \sim \mathcal{N}(0, 0.10^2)$, $(u, v) \sim \mathcal{N}(0, 0.18^2 I_2)$, and $\Delta \lambda_0 \sim \mathcal{N}(0, 0.15^2)$, seeded deterministically via a SHA-256 hash of the public observations, proposed periods, and $B$.
 
-Note that $\pm 1.5\%$ period perturbations refine local period curvature and eccentricity trade-offs-they are **not** a global period search and will not jump from a wrong daily alias to the true period automatically.
+Note that $\pm 1.5\%$ period perturbations refine local period curvature and eccentricity trade-offs; they are **not** a global period search and will not jump from a wrong daily alias to the true period automatically.
 
 ### 2.5 `float64` Rescoring, Model Comparison, and Physical Orbit Decoding
 
@@ -339,7 +327,7 @@ The harness exposes **six typed JSON tools** (`cunls_stargazer/harness.py`). No 
 
 4. **Step 4 - Compare Saved Models & Check Parsimony (`compare_rv_candidates`):**
    Every fitted candidate stays permanently addressable in an episode-wide ledger (`cunls-fit-1`, `cunls-fit-2`, ...). To keep LLM context compact without losing earlier hypotheses, `compare_rv_candidates` surfaces a summary table containing the best-BIC candidate at **each** planet count $n \in \{0, \dots, 7\}$, displaying $P_p, K_p, e_p$, $\mathrm{BIC}$, $\Delta\mathrm{BIC}$ vs. null, $\mathrm{RMS}$, $\mathrm{RMS}/\operatorname{median}(\sigma_i)$, $\chi^2_\nu$, warnings (`rank_deficient`, `overflow_guard_hit`), and `pycunls` subproblem convergence counts.
-   The ledger also computes an **advisory** `provisional_adequate_fit_id`-the simplest (fewest-planet) saved fit satisfying four public sanity checks:
+   The ledger also computes an **advisory** `provisional_adequate_fit_id` - the simplest (fewest-planet) saved fit satisfying four public sanity checks:
    * $\mathrm{RMS} / \operatorname{median}(\sigma_i) \le 1.5$,
    * zero fit warnings,
    * whitened Jacobian $\operatorname{rank}(J_r) = 5n + J$, and
@@ -351,7 +339,7 @@ The harness exposes **six typed JSON tools** (`cunls_stargazer/harness.py`). No 
    Guided by residual peaks, BIC changes, or native submission feedback, the agent can append a residual peak to an existing period list, test daily aliases ($1 / \lvert 1 \pm 1/P \rvert$), widen `max_period_days` when an orbit exceeds the observing baseline, or drop an extra low-amplitude planet that overfits stellar jitter.
 
 6. **Step 6 - Explicitly Submit a Saved Fit (`submit_planetary_system`):**
-   Submitting requires passing a `fit_id` to `submit_planetary_system`. Before calling Stargazer's native evaluator, a **duplicate-submission guard** checks whether an physically equivalent system (matching planet count and sorted orbits within $10^{-5}$ in $\ln P$, $\ln \max(m\sin i, 10^{-3})$, $h$, $k$, and wrapped $\lambda_0$) was already submitted-preventing wasted submission slots while still counting the issued tool call. Prose responses never auto-submit; the agent must reserve at least one tool call to submit before exhausting its 20-tool budget.
+   Submitting requires passing a `fit_id` to `submit_planetary_system`. Before calling Stargazer's native evaluator, a **duplicate-submission guard** checks whether a physically equivalent system (matching planet count and sorted orbits within $10^{-5}$ in $\ln P$, $\ln \max(m\sin i, 10^{-3})$, $h$, $k$, and wrapped $\lambda_0$) was already submitted, preventing wasted submission slots while still counting the issued tool call. Prose responses never auto-submit; the agent must reserve at least one tool call to submit before exhausting its 20-tool budget.
 
 ### 3.4 Why the `cuNLS-Stargazer` Harness Matters vs. Raw `PythonREPL` or Bare `cuNLS`
 
@@ -376,8 +364,8 @@ Calling `pycunls` alone solves a numerical optimization problem once a residual 
 
 Our reference open-weights evaluation uses [**`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`**](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16), a hybrid Mamba–Attention Mixture-of-Experts model (~30B total parameters, ~3B active per token) supporting native tool calling and a `32K`+ context window:
 
-* **FP8 serving (`--quantization fp8`, recommended):** Requires **~31 GiB** for model weights plus **~6–8 GiB** for a `32,768`-token KV/Mamba cache and in-process `pycunls` solver workspaces-comfortably fitting on a single **48 GB+ GPU** (e.g., RTX 6000 Ada, L40S, A100/H100 80 GB, or RTX PRO 6000 96 GB).
-* **Full BF16 serving (`--dtype bfloat16`):** Requires **~61.3 GiB** for weights plus cache/solver headroom-fitting on a single **80 GB+ GPU**.
+* **FP8 serving (`--quantization fp8`, recommended):** Requires **~31 GiB** for model weights plus **~6–8 GiB** for a `32,768`-token KV/Mamba cache and in-process `pycunls` solver workspaces, comfortably fitting on a single **48 GB+ GPU** (e.g., RTX 6000 Ada, L40S, A100/H100 80 GB, or RTX PRO 6000 96 GB).
+* **Full BF16 serving (`--dtype bfloat16`):** Requires **~61.3 GiB** for weights plus cache/solver headroom, fitting on a single **80 GB+ GPU**.
 * **Co-locating vLLM and `pycunls`:** When serving the LLM and running `pycunls` on the same GPU, set `--gpu-memory-utilization 0.80` (rather than vLLM's `0.90` default) so NVIDIA Warp and `cuNLS` have ample headroom for multi-start Jacobian and Cholesky buffers, or pass `--device <gpu_id>` to place `pycunls` on a separate GPU.
 
 Example single-GPU vLLM launch (OpenAI-compatible endpoint on port `10035` with tool-call parsing enabled):
@@ -423,35 +411,33 @@ Omit `--tasks` (or pass `--tier easy|medium|hard|real|all --runs 3 --seeds 42 43
 
 ### 4.1 Evaluation Metrics: Official vs. Strict Full-System Matching
 
-1. **Official Pass Rate (`native_success`, primary metric):**
-   Percentage of task-runs where at least one permitted submission simultaneously passes `ok_delta_bic`, `ok_rms`, `ok_match`, and `ok_count` ([Paper Section 3.3](https://arxiv.org/html/2604.15664v2#S3.SS3)). Pairwise planet distance (**Equation (2)**) combines single-planet RV-curve discrepancy (after removing an optimal constant offset) with log-period, log-amplitude, and eccentricity errors:
+**1. Official Pass Rate (`native_success`, primary metric).** Percentage of task-runs where at least one permitted submission simultaneously passes `ok_delta_bic`, `ok_rms`, `ok_match`, and `ok_count` ([Paper Section 3.3](https://arxiv.org/html/2604.15664v2#S3.SS3)). Pairwise planet distance (**Equation (2)**) combines single-planet RV-curve discrepancy (after removing an optimal constant offset) with log-period, log-amplitude, and eccentricity errors:
 
-   $$
-   d_{ab} = 4.0\,\frac{\operatorname{RMS}(\mathrm{RV}_a - \mathrm{RV}_b)}{K_a} + \left\lvert \ln\frac{P_b}{P_a} \right\rvert + 0.5\,\left\lvert \ln\frac{K_b}{K_a} \right\rvert + 0.5\,\lvert e_b - e_a \rvert.
-   $$
+$$
+d_{ab} = 4.0\,\frac{\operatorname{RMS}(\mathrm{RV}_a - \mathrm{RV}_b)}{K_a} + \left\lvert \ln\frac{P_b}{P_a} \right\rvert + 0.5\,\left\lvert \ln\frac{K_b}{K_a} \right\rvert + 0.5\,\lvert e_b - e_a \rvert.
+$$
 
-   After optimal Hungarian assignment and rejecting pairs with $d_{ab} > 5$, let $\mathcal{M}$ denote the set of accepted reference–candidate pairs. Stargazer's official matching score (**Equation (3)**) averages over accepted pairs:
+After optimal Hungarian assignment and rejecting pairs with $d_{ab} > 5$, let $\mathcal{M}$ denote the set of accepted reference–candidate pairs. Stargazer's official matching score (**Equation (3)**) averages over accepted pairs:
 
-   $$
-   S_{\mathrm{native}} = \frac{1}{\lvert \mathcal{M} \rvert} \sum_{(a, b) \in \mathcal{M}} \exp(-d_{ab}) - 0.25\,\lvert n_{\mathrm{truth}} - n_{\mathrm{guess}} \rvert \ge 0.8 \qquad (\text{with } S_{\mathrm{native}} = 0 \text{ if } \mathcal{M} = \emptyset).
-   $$
+$$
+S_{\mathrm{native}} = \frac{1}{\lvert \mathcal{M} \rvert} \sum_{(a, b) \in \mathcal{M}} \exp(-d_{ab}) - 0.25\,\lvert n_{\mathrm{truth}} - n_{\mathrm{guess}} \rvert \ge 0.8 \qquad (\text{with } S_{\mathrm{native}} = 0 \text{ if } \mathcal{M} = \emptyset).
+$$
 
-2. **Strict Reference-Normalized Pass Rate (`strict_success`, secondary offline diagnostic):**
-   Because $S_{\mathrm{native}}$ divides by $\lvert \mathcal{M} \rvert$ rather than $n_{\mathrm{truth}}$, a 3-planet submission that accurately recovers 2 planets ($e^{-d} \approx 0.90$) while its 3rd planet misses completely ($d > 5$, rejected from $\mathcal{M}$) still achieves $n_{\mathrm{guess}} = n_{\mathrm{truth}} = 3$ and $S_{\mathrm{native}} = 0.90 \ge 0.8$! In [Appendix B.1, Equation (5)](https://arxiv.org/html/2604.15664v2#A2.SS1), the **Stargazer authors propose** normalizing by $n_{\mathrm{truth}}$ to diagnose partial recovery:
+**2. Strict Reference-Normalized Pass Rate (`strict_success`, secondary offline diagnostic).** Because $S_{\mathrm{native}}$ divides by $\lvert \mathcal{M} \rvert$ rather than $n_{\mathrm{truth}}$, a 3-planet submission that accurately recovers 2 planets ($e^{-d} \approx 0.90$) while its 3rd planet misses completely ($d > 5$, rejected from $\mathcal{M}$) still achieves $n_{\mathrm{guess}} = n_{\mathrm{truth}} = 3$ and $S_{\mathrm{native}} = 0.90 \ge 0.8$. In [Appendix B.1, Equation (5)](https://arxiv.org/html/2604.15664v2#A2.SS1), the **Stargazer authors propose** normalizing by $n_{\mathrm{truth}}$ to diagnose partial recovery:
 
-   $$
-   S_{\mathrm{strict}} = \frac{1}{n_{\mathrm{truth}}} \sum_{(a, b) \in \mathcal{M}} \exp(-d_{ab}) - 0.25\,\lvert n_{\mathrm{truth}} - n_{\mathrm{guess}} \rvert \ge 0.8.
-   $$
+$$
+S_{\mathrm{strict}} = \frac{1}{n_{\mathrm{truth}}} \sum_{(a, b) \in \mathcal{M}} \exp(-d_{ab}) - 0.25\,\lvert n_{\mathrm{truth}} - n_{\mathrm{guess}} \rvert \ge 0.8.
+$$
 
-   We report `strict_success` (requiring `native_success` **and** $S_{\mathrm{strict}} \ge 0.8$ on that same winning submission) alongside the official metric. Whenever $n_{\mathrm{truth}} = 1$ or every true planet is matched ($\lvert \mathcal{M} \rvert = n_{\mathrm{truth}}$), $S_{\mathrm{strict}}$ and $S_{\mathrm{native}}$ are identical.
+We report `strict_success` (requiring `native_success` **and** $S_{\mathrm{strict}} \ge 0.8$ on that same winning submission) alongside the official metric. Whenever $n_{\mathrm{truth}} = 1$ or every true planet is matched ($\lvert \mathcal{M} \rvert = n_{\mathrm{truth}}$), $S_{\mathrm{strict}}$ and $S_{\mathrm{native}}$ are identical.
 
-3. **Natural Completion (`Env Done`) and `Pass@3`:**
-   * `Env Done (%)`: fraction of task-runs terminating cleanly via the native environment rather than hitting an external token, wall-clock, tool-call, or transport limit.
-   * `Pass@3 (%)`: fraction of **distinct tasks** ($20 / 40 / 40 / 20$) solved officially in at least one of the three independent seeded runs.
+**3. Natural Completion (`Env Done`) and `Pass@3`.**
+* `Env Done (%)`: fraction of task-runs terminating cleanly via the native environment rather than hitting an external token, wall-clock, tool-call, or transport limit.
+* `Pass@3 (%)`: fraction of **distinct tasks** ($20 / 40 / 40 / 20$) solved officially in at least one of the three independent seeded runs.
 
 ### 4.2 Experimental Protocol, Model, and Budgets
 
-Every full evaluation covers all **120 tasks × 3 independent runs** (seeds `42`, `43`, `44`) = **360 task-runs** (`60` Easy, `120` Medium, `120` Hard, `60` Real). All planned runs-including any timeouts or transport errors-remain in the denominator.
+Every full evaluation covers all **120 tasks × 3 independent runs** (seeds `42`, `43`, `44`) = **360 task-runs** (`60` Easy, `120` Medium, `120` Hard, `60` Real). All planned runs - including any timeouts or transport errors - remain in the denominator.
 
 | Evaluated Model | Hugging Face Identifier | Serving & Decoding Protocol |
 | --- | --- | --- |
@@ -494,7 +480,7 @@ The table below reports **official pass rates (%)** across all four tiers. **All
 | **Nemotron 30B (Local) · `cuNLS-Stargazer` Harness** | 78.3 | 26.7 | **16.7** | **5.0** | **102/360 (28.3%)** |
 
 **Key findings from Table 1 comparison:**
-* **6.4× overall solve-rate lift on an open-weights 30B model:** Replacing open-ended `PythonREPL` scripting with the `cuNLS-Stargazer` harness lifts local Nemotron 30B from **15.0% → 78.3%** on Easy (+63.3 pp), **5.8% → 26.7%** on Medium (+20.9 pp), **0.0% → 16.7%** on Hard, and **0.0% → 5.0%** on Real-competitive with default proprietary frontier models from Paper Table 1 on Easy (`78.3%` vs. `80.0%` GPT-5.3-codex and `71.7%` Gemini-3.1-Pro) and Medium (`26.7%`).
+* **6.4× overall solve-rate lift on an open-weights 30B model:** Replacing open-ended `PythonREPL` scripting with the `cuNLS-Stargazer` harness lifts local Nemotron 30B from **15.0% → 78.3%** on Easy (+63.3 pp), **5.8% → 26.7%** on Medium (+20.9 pp), **0.0% → 16.7%** on Hard, and **0.0% → 5.0%** on Real - competitive with default proprietary frontier models from Paper Table 1 on Easy (`78.3%` vs. `80.0%` GPT-5.3-codex and `71.7%` Gemini-3.1-Pro) and Medium (`26.7%`).
 * **Eliminating submission collapse:** In Stargazer Default, Nemotron 30B exhausts its context or REPL iterations without ever issuing a valid submission in **325/360 episodes (90.3%)** (`40` total submissions across `7,135` tool calls). Under `cuNLS-Stargazer`, it reaches valid evaluated submissions in **348/360 episodes (96.7%)** (`826` evaluated submissions across `6,418` tool calls), solving **66** episodes on its first submission and recovering **36** additional passes on follow-up submissions after native grading feedback.
 * **Context with skills-assisted frontier agents (Paper Table 2):** While `16.7%` Hard exceeds every unassisted default row in Paper Table 1, [Section 4.3 / Table 2 of the Stargazer paper](https://arxiv.org/html/2604.15664v2#S4.SS3) shows that injecting curated domain-expert `skills.md` prompts boosts Gemini-3.1-Pro to **16.7%** Hard and GPT-5.3-codex to **25.6%** Hard. Both results point to the same conclusion: structured domain scaffolding and reliable multi-start optimization dramatically reduce wasted episodes, though physical model selection on Hard/Real tasks remains far from saturated.
 
@@ -525,7 +511,7 @@ Across all 360 episodes, local Nemotron 30B with `cuNLS-Stargazer` completed wit
 
 ## 5. Trajectory Case Studies: Successes, Failure Modes, and Scientific Limits
 
-Following the case-study format in [Section 4.4 and Appendix E of the Stargazer paper](https://arxiv.org/html/2604.15664v2#S4.SS4), we inspect five concrete **Nemotron 30B** episodes under the `cuNLS-Stargazer` harness-covering ledger-assisted recovery from correlated noise (`seed26_diff5`), the paper's featured incomplete-orbit and resonant tasks (`seed96_diff3` and `seed196_diff10`), a harness domain-boundary defect (`seed22_diff4`), and real archival discovery on HD 69830 (`real_018`). *(Ground-truth orbits shown below were never visible to the agent.)*
+Following the case-study format in [Section 4.4 and Appendix E of the Stargazer paper](https://arxiv.org/html/2604.15664v2#S4.SS4), we inspect five concrete **Nemotron 30B** episodes under the `cuNLS-Stargazer` harness, covering ledger-assisted recovery from correlated noise (`seed26_diff5`), the paper's featured incomplete-orbit and resonant tasks (`seed96_diff3` and `seed196_diff10`), a harness domain-boundary defect (`seed22_diff4`), and real archival discovery on HD 69830 (`real_018`). *(Ground-truth orbits shown below were never visible to the agent.)*
 
 <p align="center">
   <img src="assets/stargazer_case_studies_rv.png" alt="Recorded Nemotron 30B RV Trajectory Fits on seed96_diff3 and seed196_diff10" width="100%">
@@ -540,7 +526,7 @@ Following the case-study format in [Section 4.4 and Appendix E of the Stargazer 
 | Task Profile | `seed26_diff5` (Medium) · **Nemotron 30B (`run0`)** · ✓ **Pass** (Official & Strict; Default 30B: `0/3` pass, `0` submissions) |
 | --- | --- |
 | **Ground Truth** | $N_{\mathrm{truth}} = 1$ planet ($P = 2.806\text{ d}$, $e = 0.376$) · $N = 43$ obs · $\sigma_i = 1.66\text{ m/s}$ (+ jitter & stellar GP) · RMS limit $\le 2.49\text{ m/s}$ |
-| **Core Challenge** | Stellar GP noise and unmodeled jitter create residual periodogram peaks that lower fixed-$\sigma_i$ BIC when extra planets are added. |
+| **Core Challenge** | Stellar GP noise and unmodeled jitter create residual periodogram peaks that lower fixed $\sigma_i$ BIC when extra planets are added. |
 
 | Tool Step | Agent Action | Harness Evidence / Evaluator Outcome |
 | :---: | --- | --- |
@@ -550,7 +536,7 @@ Following the case-study format in [Section 4.4 and Appendix E of the Stargazer 
 | **11** | `submit_planetary_system` (`cunls-fit-4`, 3 planets) | **Fail:** ✓ `bic` · ✓ `rms` · ✗ `match` ($0.363 < 0.8$) · ✗ `count` ($3 \ne 1$). |
 | **12** | Rolls back and submits saved 1-planet **`cunls-fit-2`** | **Pass:** ✓ `bic` · ✓ `rms` ($2.17 \le 2.49$) · ✓ `match` ($S_{\mathrm{native}} = 0.898, S_{\mathrm{strict}} = 0.903$) · ✓ `count` ($1 = 1$). |
 
-> **Takeaway *(12 tools · 48 GPU starts · 2 submissions · 75.5K tokens)*:** Because the white-noise likelihood fixes $\sigma_i$ without a separate jitter or GP variance parameter, unmodeled stellar activity allowed 2- and 3-planet models to beat the true 1-planet model on raw BIC (`217.08` vs. `218.70`). Preserving `cunls-fit-2` in the persistent ledger let Nemotron 30B roll back immediately after one failed submission-a pattern responsible for **36** post-feedback passes across the 360-episode campaign.
+> **Takeaway *(12 tools · 48 GPU starts · 2 submissions · 75.5K tokens)*:** Because the white-noise likelihood fixes $\sigma_i$ without a separate jitter or GP variance parameter, unmodeled stellar activity allowed 2- and 3-planet models to beat the true 1-planet model on raw BIC (`217.08` vs. `218.70`). Preserving `cunls-fit-2` in the persistent ledger let Nemotron 30B roll back immediately after one failed submission, a pattern responsible for **36** post-feedback passes across the 360-episode campaign.
 
 ---
 
@@ -601,7 +587,7 @@ Following the case-study format in [Section 4.4 and Appendix E of the Stargazer 
 | **Step 5 (2-planet fit)** | `cunls-fit-3`: $P = [3.099, \mathbf{0.4937}]\text{ d}$, $\mathrm{BIC} = 318.46$ | Unconstrained $\ell_P$ optimization pushes the second period across $0.5\text{ d}$; its lower BIC (`318.46` vs. `329.98`, $\Delta\mathrm{BIC} > 10$) displaces `cunls-fit-2` as `provisional_adequate_fit_id`. |
 | **Tools 7–20** | Follow-up `fit_rv_candidates` & `submit_planetary_system("cunls-fit-3")` | Reusing `0.4937` in 3-planet proposals fails input validation (`P >= 0.5`), and submitting `cunls-fit-3` (Tool 19 in `run0`, Tools 14 & 18 in `run1`) is rejected by Stargazer's semantic check (`expected P_days > 0.5`), leaving **0 evaluated submissions**. |
 
-> **Takeaway:** Enforcing $P > 0.5\text{ d}$ at input/submission validation without enforcing the same lower bound inside the optimizer-or filtering $P \le 0.5\text{ d}$ solutions out of `provisional_adequate_fit_id`-creates an avoidable boundary trap. Clamping or rejecting $P \le 0.5\text{ d}$ inside candidate post-processing directly eliminates this failure mode.
+> **Takeaway:** Enforcing $P > 0.5\text{ d}$ at input/submission validation without enforcing the same lower bound inside the optimizer - or filtering $P \le 0.5\text{ d}$ solutions out of `provisional_adequate_fit_id` - creates an avoidable boundary trap. Clamping or rejecting $P \le 0.5\text{ d}$ inside candidate post-processing directly eliminates this failure mode.
 
 ---
 
@@ -610,7 +596,7 @@ Following the case-study format in [Section 4.4 and Appendix E of the Stargazer 
 | Task Profile | `real_018` (Archival HD 69830, Lovis et al. 2006) · **Nemotron 30B (`3/3` Runs: `run0, run1, run2`)** · ✓ **Official Pass** / ✗ **Strict Fail** |
 | --- | --- |
 | **Archival System** | $N_{\mathrm{truth}} = 3$ Neptune-mass planets ($P_{\mathrm{lit}} \approx 8.667, 31.56, 197\text{ d}$; $K_{\mathrm{lit}} \approx 3.51, 2.66, 2.20\text{ m/s}$) · $N = 74$ obs · $J = 1$ instrument · $\operatorname{median}(\sigma_i) = 0.77\text{ m/s}$ (RMS limit $\le 1.155\text{ m/s}$) |
-| **Paper Context** | In Paper Table 1, **0/8 frontier models** passed any Real task; in Paper Table 6, the closest submissions on `real_018` (GPT-5.2, Gemini-3.1-Pro, GPT-5.3-codex) found the periods but overestimated amplitudes at $K \approx 6.6\text{–}8.3\text{ m/s}$. |
+| **Paper Context** | In Paper Table 1, **0/8 frontier models** passed any Real task; in Paper Table 6, the closest submissions on `real_018` (GPT-5.2, Gemini-3.1-Pro, GPT-5.3-codex) found the periods but overestimated amplitudes at $K \approx 6.6\text{-}8.3\text{ m/s}$. |
 
 After 12 tool calls and 96 GPU starts using only anonymized data, Nemotron 30B + `cuNLS-Stargazer` submits a 3-planet candidate with accurate periods **and** literature-consistent amplitudes:
 
@@ -619,7 +605,7 @@ After 12 tool calls and 96 GPU starts using only anonymized data, Nemotron 30B +
 | **1** | 8.6674 | 3.513 | 0.100 | `ok_delta_bic` | $\Delta\mathrm{BIC}/N = 18.72 > 0$ | ✓ **Pass** |
 | **2** | 31.5632 | 2.662 | 0.126 | `ok_rms` | $0.921 \le 1.155\text{ m/s}$ | ✓ **Pass** |
 | **3** | 196.6901 | 2.200 | 0.071 | `ok_count` | $n_{\mathrm{guess}} = n_{\mathrm{truth}} = 3$ | ✓ **Pass** |
-| - | - | - | - | `ok_match` *(Official Eq. 3)* | $S_{\mathrm{native}} = 0.869 \ge 0.8$ *(2 pairs: $d = 0.102, 0.181$)* | ✓ **Pass** |
+| - | - | - | - | `ok_match` *(Official Eq. 3)* | $S_{\mathrm{native}} = 0.869 \ge 0.8$ (2 pairs: $d = 0.102, 0.181$) | ✓ **Pass** |
 | - | - | - | - | *Strict Audit (Eq. 5)* | $S_{\mathrm{strict}} = \frac{2}{3}(0.869) = 0.579 < 0.8$ *(outer phase mismatch)* | ✗ **Fail** |
 
 > **Takeaway:** Joint multi-start Keplerian refinement in `cuNLS-Stargazer` resolves the amplitude inflation reported in Paper Table 6 ($K = 3.51, 2.66, 2.20\text{ m/s}$ vs. literature $3.51, 2.66, 2.20\text{ m/s}$) and achieves an official Stargazer pass across all three seeded runs. At the same time, offline verification shows why Equation (5) is an essential scientific audit: the outer $196.7\text{ d}$ planet's phase/curve distance exceeds $d > 5$ relative to the catalog reference, so only two of the three planets are fully phase-aligned.
@@ -628,14 +614,14 @@ After 12 tool calls and 96 GPU starts using only anonymized data, Nemotron 30B +
 
 #### Summary of Behavioral Lessons
 
-1. **Compact 30B + batched GPU optimization rivals much larger models:** Pairing Nemotron 30B (~3B active parameters, thinking off) with `cuNLS-Stargazer` raises valid submissions from **9.7% → 96.7%** and official solves from **4.4% → 28.3%**, showing that reliable multi-start optimization and state bookkeeping-not LLM scale alone-are the primary bottleneck.
-2. **On Easy and Medium, model selection-not curve fitting-drives most misses:** Failed episodes frequently store a passing orbit on the very first fit call, then lose by either chasing tiny BIC gains onto higher-order models or letting unmodeled jitter pull raw BIC far enough down ($\Delta\mathrm{BIC} > 10$) to displace the true simpler candidate (`seed26_diff5`).
+1. **Compact 30B + batched GPU optimization rivals much larger models:** Pairing Nemotron 30B (~3B active parameters, thinking off) with `cuNLS-Stargazer` raises valid submissions from **9.7% → 96.7%** and official solves from **4.4% → 28.3%**, showing that reliable multi-start optimization and state bookkeeping - not LLM scale alone - are the primary bottleneck.
+2. **On Easy and Medium, model selection - not curve fitting - drives most misses:** Failed episodes frequently store a passing orbit on the very first fit call, then lose by either chasing tiny BIC gains onto higher-order models or letting unmodeled jitter pull raw BIC far enough down ($\Delta\mathrm{BIC} > 10$) to displace the true simpler candidate (`seed26_diff5`).
 3. **Post-feedback rollback recovers a third of all passes:** Rolling back to a simpler saved fit when a multi-planet submission fails `ok_match` salvaged **36/102** passes, whereas continuing to add planets or perturb periods at the wrong multiplicity quickly exhausts submission budgets.
-4. **On Hard and Real, physical identifiability and unmodeled physics set the ceiling:** Sub-$\sigma_i$ companions (`seed196_diff10`), sampling aliases, correlated stellar activity, and $N$-body interactions (`real_004`) limit full-system recovery-explaining why Hard (**16.7%**) and Real (**5.0%**, `real_018`) recover dominant planets officially while remaining **0.0%** under the strict full-system audit (Eq. 5).
+4. **On Hard and Real, physical identifiability and unmodeled physics set the ceiling:** Sub-noise ($\sigma_i$) companions (`seed196_diff10`), sampling aliases, correlated stellar activity, and $N$-body interactions (`real_004`) limit full-system recovery, explaining why Hard (**16.7%**) and Real (**5.0%**, `real_018`) recover dominant planets officially while remaining **0.0%** under the strict full-system audit (Eq. 5).
 
 #### Open Questions and Suggestions for the Community
 
 * **Decoupling deeper search from overfitting:** Agents or larger models that explore more hypotheses often uncover deeper in-sample $\chi^2$ minima on jitter or aliases, hurting final accuracy unless paired with calibrated stopping rules.
-* **Joint jitter and stellar-activity modeling on GPU:** Fitting per-instrument jitter ($\sigma_{\mathrm{jit}}$) or lightweight GP correlated-noise kernels inside `cuNLS` would stop stellar noise from mimicking additional planets under fixed-$\sigma_i$ BIC, directly benefiting Medium, Hard, and Real tasks.
-* **Calibrated model selection and submission diversity:** Replacing fixed `within 10 BIC` rules with cross-validated log-likelihood or periodogram false-alarm thresholds-and testing simpler adequate models *before* higher-order variants across the submission budget-can recover missed orbits with zero extra solver cost.
+* **Joint jitter and stellar-activity modeling on GPU:** Fitting per-instrument jitter ($\sigma_{\mathrm{jit}}$) or lightweight GP correlated-noise kernels inside `cuNLS` would stop stellar noise from mimicking additional planets under fixed $\sigma_i$ BIC, directly benefiting Medium, Hard, and Real tasks.
+* **Calibrated model selection and submission diversity:** Replacing fixed `within 10 BIC` rules with cross-validated log-likelihood or periodogram false-alarm thresholds - and testing simpler adequate models *before* higher-order variants across the submission budget - can recover missed orbits with zero extra solver cost.
 * **Advancing Hard and Real archival recovery:** Combining resonant period-ratio search, long-period RV trend terms, and weak $N$-body forward kernels (alongside smooth $P > 0.5\text{ d}$ bounds and final-turn auto-submission safeguards) is key to unlocking strict full-system recovery on Hard and Real systems.
