@@ -138,25 +138,40 @@ __global__ void violation_kernel(bool inequality, const float *values, size_t nu
 }
 
 /**
+ * Whether subproblem p's inner solve failed: a non-finite cost or step. `inner_reason` (null in
+ * real time, where nothing is read back) is the TerminationReason of each subproblem's inner
+ * solve. The multiplier update skips such a subproblem, and the control step fails it.
+ */
+__device__ inline bool InnerSolveFailed(const int *inner_reason, int p) {
+  return inner_reason != nullptr &&
+         (inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteCost) ||
+          inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteStep));
+}
+
+/**
  * One thread per constraint row of a batch: the first-order multiplier update
  * λ <- λ + ρ c of the subproblems that took part in the inner solve, before the
  * control step. `penalty` holds the batch's penalty per subproblem as the inner
  * solve used it (the control step grows it afterwards): λ + ρ c(x) is the
  * multiplier estimate of that subproblem's optimum, and with a grown penalty
  * the update would overshoot, the violation would oscillate with growing
- * amplitude and the penalty run to its cap (cunlsdx/al/penalty.cuh). A row whose
- * value or update is not finite (a failed inner solve: the control step fails the
- * subproblem next) keeps its multiplier, so a warm start never inherits an
- * infinite one; a subproblem that finishes now keeps the updated multipliers.
+ * amplitude and the penalty run to its cap (cunlsdx/al/penalty.cuh). A
+ * subproblem whose inner solve failed (InnerSolveFailed: the control step fails it
+ * next) keeps its multipliers, and so does a row whose value or update is not
+ * finite, so a warm start never inherits a failed iteration's update; a subproblem
+ * that finishes now keeps the updated multipliers.
  */
 __global__ void multiplier_kernel(bool inequality, const float *values, size_t num_rows_total,
                                   int rows, const int *factor_problem, const int *status,
-                                  const float *penalty, float *multipliers) {
+                                  const int *inner_reason, const float *penalty,
+                                  float *multipliers) {
   const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (idx >= num_rows_total) return;
   const int f = static_cast<int>(idx / rows);
   const int p = factor_problem != nullptr ? factor_problem[f] : 0;
-  if (!IsIterating(status[p]) || !isfinite(values[idx])) return;
+  if (!IsIterating(status[p]) || InnerSolveFailed(inner_reason, p) || !isfinite(values[idx])) {
+    return;
+  }
   const float updated =
       ::cunlsdx::al::UpdatedMultiplier(multipliers[idx], penalty[p], values[idx], inequality);
   if (isfinite(updated)) multipliers[idx] = updated;
@@ -164,9 +179,8 @@ __global__ void multiplier_kernel(bool inequality, const float *values, size_t n
 
 /**
  * One thread per subproblem: penalty growth per constraint batch, stopping,
- * and the read-back scalars. `inner_reason` (null in real time, where nothing
- * is read back) is the TerminationReason of each subproblem's inner solve: a
- * non-finite cost or step fails the subproblem, whatever its violation.
+ * and the read-back scalars. A failed inner solve (InnerSolveFailed) fails the
+ * subproblem, whatever its violation.
  *
  * A subproblem is done when it is feasible after an inner solve that ran to
  * convergence: its own full solve (it was kPolishing), or every subproblem's
@@ -185,9 +199,7 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
   float vp = 0.f;
   for (int c = 0; c < num_constraints; ++c) vp = fmaxf(vp, violation[c * num_problems + p]);
   AtomicMaxNonNegative(out + kMaxViolation, vp);
-  if (IsIterating(status[p]) && inner_reason != nullptr &&
-      (inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteCost) ||
-       inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteStep))) {
+  if (IsIterating(status[p]) && InnerSolveFailed(inner_reason, static_cast<int>(p))) {
     status[p] = kFailed;
   }
   if (IsIterating(status[p])) {
@@ -844,6 +856,7 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
       offset += rows;
     }
     // The multipliers, with the penalties the inner solve used; then the control step grows them.
+    const int *inner_reason = real_time ? nullptr : minimizer_.SubproblemTerminationReasons();
     offset = 0;
     for (size_t c = 0; c < constraints_.size(); ++c) {
       const ConstraintBatchState &con = constraints_[c];
@@ -853,7 +866,8 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
           con.batch->Kind() == ConstraintKind::kInequality, values_.data() + offset, rows,
           static_cast<int>(con.batch->ResidualsSize()),
           con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
-          problem_status_.data(), penalty_.data() + c * num_problems_, con.batch->Multipliers());
+          problem_status_.data(), inner_reason, penalty_.data() + c * num_problems_,
+          con.batch->Multipliers());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       offset += rows;
     }
@@ -861,9 +875,8 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
         num_problems_, static_cast<int>(constraints_.size()), options_.constraint_tolerance,
         options_.violation_decrease, options_.penalty_increase, options_.max_penalty, full_solve,
-        !real_time, at_cap_.data(), real_time ? nullptr : minimizer_.SubproblemTerminationReasons(),
-        violation_.data(), prev_violation_.data(), penalty_.data(), problem_status_.data(),
-        d_out_.data());
+        !real_time, at_cap_.data(), inner_reason, violation_.data(), prev_violation_.data(),
+        penalty_.data(), problem_status_.data(), d_out_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     if (real_time) {
       // No read-back: the budget is fixed; penalties go back to the batches on the device.

@@ -48,7 +48,8 @@ __global__ void VectorPlusKernel(const float *x, const float *delta, float *x_pl
                                  size_t bound_values) {
   int tid = threadIdx.x + blockIdx.x * blockDim.x;
   if (tid < num_params) {
-    VectorPlus(x + tid * dim, delta + tid * dim, x_plus_delta + tid * dim, tid, dim, lower, upper,
+    const size_t offset = static_cast<size_t>(tid) * dim;  // num_params * dim can exceed INT_MAX
+    VectorPlus(x + offset, delta + offset, x_plus_delta + offset, tid, dim, lower, upper,
                bound_values);
   }
 }
@@ -71,9 +72,9 @@ Status Launch(const float *x, const float *delta, float *result, size_t num_stat
   if (num_states == 0) return Status::kSuccess;
   if (num_states > static_cast<size_t>(INT_MAX))
     return Status::kInvalidValue;  // grid of int states
-  const int n = static_cast<int>(num_states);
-  const int grid = (n + kStateBlock - 1) / kStateBlock;
-  PlusKernel<Plus, kAmbient, kTangent><<<grid, kStateBlock, 0, stream>>>(x, delta, result, n);
+  const unsigned grid = cunls::kernels::detail::GridSize(num_states, kStateBlock);
+  PlusKernel<Plus, kAmbient, kTangent>
+      <<<grid, kStateBlock, 0, stream>>>(x, delta, result, static_cast<int>(num_states));
   return cunls::kernels::detail::Check(cudaPeekAtLastError());
 }
 
@@ -88,7 +89,8 @@ inline Status PlusVector(const float *x, const float *delta, float *result, size
                          int dim, cudaStream_t stream, const float *lower = nullptr,
                          const float *upper = nullptr, size_t bound_values = 0) {
   if (num_states == 0) return Status::kSuccess;
-  const size_t grid = (num_states + detail::kStateBlock - 1) / detail::kStateBlock;
+  if (num_states > static_cast<size_t>(INT_MAX)) return Status::kInvalidValue;  // int states
+  const unsigned grid = cunls::kernels::detail::GridSize(num_states, detail::kStateBlock);
   detail::VectorPlusKernel<><<<grid, detail::kStateBlock, 0, stream>>>(
       x, delta, result, static_cast<int>(num_states), dim, bound_values > 0 ? lower : nullptr,
       upper, bound_values);

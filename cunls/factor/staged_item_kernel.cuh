@@ -66,8 +66,11 @@ __global__ void __launch_bounds__(32 * StagedLayout<Op, kWithJacobian>::kWarps)
   constexpr int mj = Op::kResiduals * Op::kColumns;
   __shared__ float stage[Layout::kWarps][32 * Layout::kStride];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int first = (blockIdx.x * Layout::kWarps + warp) * 32;
-  if (first >= items.num_items) return;  // whole warp: the shuffles below stay warp-uniform
+  // The warp's first item, compared in 64 bits: the last, rounded-up warp of a launch near
+  // INT_MAX items starts past INT_MAX. Whole warps return, so the shuffles stay warp-uniform.
+  const size_t first_wide = (static_cast<size_t>(blockIdx.x) * Layout::kWarps + warp) * 32;
+  if (first_wide >= static_cast<size_t>(items.num_items)) return;
+  const int first = static_cast<int>(first_wide);
   const int t = first + lane;
   const int count = items.num_items - first < 32 ? items.num_items - first : 32;
   float *s = stage[warp] + lane * Layout::kStride;

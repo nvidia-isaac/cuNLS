@@ -53,16 +53,17 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 // ---------------------------------------------------------------------------
 template <int Mode>
 __global__ void reduce_pass1_kernel(const float *__restrict__ a, const float *__restrict__ b,
-                                    const float *__restrict__ w, int n,
+                                    const float *__restrict__ w, size_t n,
                                     float *__restrict__ partials) {
   __shared__ float smem[kReduceBlockSize / kWarpSize];
 
   int tid = threadIdx.x;
-  int gid = blockIdx.x * kReduceBlockSize + tid;
-  int stride = gridDim.x * kReduceBlockSize;
+  // Wide indices: the grid is capped, so a long input takes many strides past INT_MAX.
+  const size_t gid = static_cast<size_t>(blockIdx.x) * kReduceBlockSize + tid;
+  const size_t stride = static_cast<size_t>(gridDim.x) * kReduceBlockSize;
 
   float sum = 0.0f;
-  for (int i = gid; i < n; i += stride) {
+  for (size_t i = gid; i < n; i += stride) {
     if constexpr (Mode == 0) {
       sum += a[i];
     } else if constexpr (Mode == 1) {
@@ -134,8 +135,7 @@ Status LaunchReduction(cudaStream_t stream, const float *a, const float *b, cons
     return cunls::kernels::detail::Check(cudaMemsetAsync(d_output, 0, sizeof(float), stream));
   }
   const int grid = ComputeGridSize(n);
-  reduce_pass1_kernel<Mode>
-      <<<grid, kReduceBlockSize, 0, stream>>>(a, b, w, static_cast<int>(n), d_partials);
+  reduce_pass1_kernel<Mode><<<grid, kReduceBlockSize, 0, stream>>>(a, b, w, n, d_partials);
   CUNLS_KERNELS_CUDA(cudaPeekAtLastError());
   reduce_pass2_kernel<><<<1, kReduceBlockSize, 0, stream>>>(d_partials, grid, d_output);
   return cunls::kernels::detail::Check(cudaPeekAtLastError());
