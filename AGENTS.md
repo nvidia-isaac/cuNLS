@@ -11,8 +11,8 @@ library code). Each directory under `cunls/` has an `AGENTS.md`
 ## Layout
 
 `cunls/` library · `tests/` C++ tests · `python/` bindings (`src/`), package (`pycunls/`), tests,
-examples · `examples/` CMake examples · `docs/sphinx/` docs · `scripts/` build/test scripts and the
-one `Dockerfile` · `cmake/` modules · `.github/workflows/` CI.
+examples (including `scientific_agents/`) · `examples/` CMake examples · `docs/sphinx/` docs ·
+`scripts/` build/test scripts and the one `Dockerfile` · `cmake/` modules · `.github/workflows/` CI.
 
 ## Build and test (all in Docker; `INSTALL.md` has local builds, Jetson, docs)
 
