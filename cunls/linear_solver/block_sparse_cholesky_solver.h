@@ -20,17 +20,18 @@
 #include <cuda_runtime.h>
 
 #include "cunls/common/types.h"
-#include "cunls/linear_solver/block_sparse_cholesky_analysis.h"
+#include "cunls/linear_solver/sparse_cholesky.h"
 #include "cunls/linear_solver/sparse_linear_solver_base.h"
 
 namespace cunls {
 
 /**
  * @brief Supernodal sparse Cholesky factorization on the GPU, without
- * external dependencies (no cuDSS).
+ * external dependencies (no cuDSS): the cuNLS linear-solver interface over
+ * the sparse Cholesky of cunls/linear_solver/sparse_cholesky.h, which does the work.
  *
  * Initialize() finds the supervariables and their graph on the device, then
- * analyzes the graph on the host (internal::AnalyzeCholesky): a fill-reducing
+ * analyzes the graph on the host (cunls::kernels::AnalyzeSparseCholesky): a fill-reducing
  * ordering, supernodes cut into panels of at most 64 columns, and a level
  * schedule; the map of A's nonzeros into the factor is built on the device.
  * Every Solve() then factors A = L Lᵀ and solves with it, all on the device,
@@ -49,9 +50,9 @@ namespace cunls {
  * Small panels (at most 32 rows: diagonal block plus the rows below it, e.g.
  * the systems of many small independent subproblems) take one warp each
  * instead, in all three steps, with a row per lane in registers, in the levels
- * with at least internal::kCholeskyMinSmallPanelsPerLevel (256) of them (fewer
+ * with at least cunls::kernels::detail::kCholeskyMinSmallPanelsPerLevel (256) of them (fewer
  * stay on CTAs, which finish them with less latency each). The analysis
- * compiles all of this into a list of launches (internal::CholeskyPlan::program),
+ * compiles all of this into a list of launches (cunls::kernels::detail::CholeskyPlan::program),
  * which every solve replays.
  *
  * Meant for the reduced systems of bundle adjustment (Schur complements),
@@ -73,6 +74,10 @@ namespace cunls {
 class BlockSparseCholeskySolver : public SparseLinearSolver {
  public:
   BlockSparseCholeskySolver();
+
+  /** Not copyable or movable: the factorization (cholesky_) points to this solver's plan_. */
+  BlockSparseCholeskySolver(const BlockSparseCholeskySolver &) = delete;
+  BlockSparseCholeskySolver &operator=(const BlockSparseCholeskySolver &) = delete;
 
   using SparseLinearSolver::Initialize;  // the BSR overloads: block storage is not supported
 
@@ -111,38 +116,15 @@ class BlockSparseCholeskySolver : public SparseLinearSolver {
                          dvector<float> &result) override;
 
   /** @brief The analysis of the last Initialize() (host side). */
-  const internal::CholeskyPlan &Plan() const { return plan_; }
+  const cunls::kernels::detail::CholeskyPlan &Plan() const { return plan_.Detail(); }
 
  private:
-  internal::CholeskyPlan plan_;      ///< Host analysis.
-  bool safety_checks_ = true;        ///< Read back the failure flag after each Solve().
-  const int *row_active_ = nullptr;  ///< SetRowActivity(): needed rows, or nullptr for all.
-
-  // Device copies of the plan.
-  dvector<int> perm_;                              ///< Permuted column -> original column.
-  dvector<internal::CholeskyPlan::Panel> panels_;  ///< The panels.
-  dvector<int> below_rows_;                        ///< Below rows of all panels.
-  dvector<internal::CholeskyPlan::Run> runs_;      ///< Update runs of all panels.
-  dvector<int> relmap_;  ///< Target row positions of the runs (built on the device).
-  dvector<internal::CholeskyPlan::Task> tasks_;  ///< The tasks of the program's launches.
-  dvector<int> assembly_dst_;        ///< Per nonzero of A: its factor offset, or -1 (upper).
-  dvector<int64_t> assembly_dst64_;  ///< The same for a factor of more than 2^31 entries.
-  bool wide_assembly_ = false;       ///< assembly_dst64_ is in use (not assembly_dst_).
-  /// Per permuted column: A's diagonal entry in factor_, or -1 (none, or a leaf panel's column,
-  /// which reads it there); empty when every panel is a leaf (nothing to copy).
-  dvector<int64_t> diagonal_slot_;
-
-  // Numeric storage.
-  dvector<float> factor_;    ///< Panels of L (column-major).
-  dvector<float> diagonal_;  ///< Per panel with rows below: L_D, column-major.
-  dvector<float> original_;  ///< Per column of an updated panel: the diagonal entry of A.
-  dvector<float> work_;      ///< Permuted right-hand side, reduced by the forward substitution.
-  dvector<float> solution_;  ///< Permuted L^{-1} b, then the solution.
-  /// Backward substitution: L_bᵀ x per column (zero between solves).
-  dvector<float> accumulator_;
-  dvector<int> counter_;       ///< Backward substitution: finished CTAs per panel (zero between).
-  dvector<int> failure_;       ///< Set by a non-positive or non-finite pivot.
-  pvector<int> failure_host_;  ///< Pinned read-back of failure_.
+  cunls::kernels::SparseCholeskyPlan plan_;  ///< Host analysis.
+  dvector<char> workspace_;                  ///< Device memory of cholesky_ (plan_.WorkspaceBytes).
+  cunls::kernels::SparseCholesky cholesky_;  ///< The factorization bound to workspace_.
+  bool safety_checks_ = true;                ///< Read back the failure flag after each Solve().
+  const int *row_active_ = nullptr;          ///< SetRowActivity(): needed rows, or nullptr for all.
+  pvector<int> failure_host_;                ///< Pinned read-back of cholesky_.Failure().
 };
 
 }  // namespace cunls

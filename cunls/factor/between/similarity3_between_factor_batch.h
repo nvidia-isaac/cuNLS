@@ -34,8 +34,6 @@ class Similarity3BetweenFactorBatch : public SizedFactorBatch<7, 7, 7> {
 
  private:
   const Matrix<4> *pose_deltas_ptr_;
-  /// Scratch: the per-factor error transform whose Log is the residual.
-  mutable DeviceVector<Matrix<4>> errors_;
 };
 
 }  // namespace cunls

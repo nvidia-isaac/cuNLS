@@ -15,16 +15,25 @@
  * limitations under the License.
  */
 
-#include "cunls/linear_solver/block_sparse_cholesky_analysis.h"
+/**
+ * @file sparse_cholesky_analysis.h
+ * @brief Host-side symbolic analysis of the sparse Cholesky factorization: fill-reducing
+ * ordering, supernodes, panels and the level schedule (see AnalyzeCholesky). Plain C++, no CUDA.
+ */
+
+#pragma once
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <utility>
 
+#include "cunls/linear_solver/sparse_cholesky_plan.h"
+
 namespace cunls {
-namespace internal {
-namespace {
+namespace kernels {
+namespace detail {
+namespace analysis {
 
 /** Supervariable graph: consecutive columns with identical patterns, as one vertex. */
 struct Graph {
@@ -35,7 +44,7 @@ struct Graph {
 };
 
 /** A 64-bit mix (splitmix64 finalizer) for order-independent set hashes. */
-uint64_t Mix(uint64_t x) {
+inline uint64_t Mix(uint64_t x) {
   x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
   x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
   return x ^ (x >> 31);
@@ -53,8 +62,8 @@ uint64_t Mix(uint64_t x) {
  * (indistinguishable: they are eliminated together). `local` is scratch of
  * size g.Size() filled with -1, and left so.
  */
-std::vector<int> MinimumDegree(const Graph &g, const std::vector<int> &nodes,
-                               std::vector<int> &local) {
+inline std::vector<int> MinimumDegree(const Graph &g, const std::vector<int> &nodes,
+                                      std::vector<int> &local) {
   const int m = static_cast<int>(nodes.size());
   for (int i = 0; i < m; ++i) local[nodes[i]] = i;
   std::vector<std::vector<int>> vars(m), elems(m);  // Per variable: adjacency.
@@ -410,7 +419,7 @@ struct Symbolic {
   int chain = 0;  ///< Longest etree path counted in panels (sequential steps).
 };
 
-Symbolic Factorize(const Graph &g, std::vector<int> order) {
+inline Symbolic Factorize(const Graph &g, std::vector<int> order) {
   const int nb = g.Size();
   Symbolic s;
   std::vector<int> pos(nb);
@@ -517,19 +526,16 @@ Symbolic Factorize(const Graph &g, std::vector<int> order) {
 }
 
 /** Estimated factorization time [us]: a fixed latency per sequential panel step plus the flops. */
-double EstimatedMicroseconds(const Symbolic &s) {
+inline double EstimatedMicroseconds(const Symbolic &s) {
   constexpr double kStepLatency = 40.0;  // the dependent kernels of a level (measured)
   constexpr double kFlopsPerMicrosecond = 5e6;
   return s.chain * kStepLatency + s.flops / kFlopsPerMicrosecond;
 }
 
-}  // namespace
-
-namespace {
-
 /** The supervariable graph from its CSR adjacency. */
-Graph MakeGraph(const std::vector<int> &supervariable_start,
-                const std::vector<int> &adjacency_offsets, const std::vector<int> &adjacency) {
+inline Graph MakeGraph(const std::vector<int> &supervariable_start,
+                       const std::vector<int> &adjacency_offsets,
+                       const std::vector<int> &adjacency) {
   Graph g;
   g.start = supervariable_start;
   const int nb = static_cast<int>(g.start.size()) - 1;
@@ -549,7 +555,7 @@ Graph MakeGraph(const std::vector<int> &supervariable_start,
  * graph is nearly complete (any ordering then gives a dense factor). Sets the
  * ordering's name in `name`.
  */
-Symbolic ChooseOrdering(const Graph &g, int64_t num_edges, const char **name) {
+inline Symbolic ChooseOrdering(const Graph &g, int64_t num_edges, const char **name) {
   const int nb = g.Size();
   Symbolic best = Factorize(g, Dissection(g, kCholeskyPanelWidth).Order());
   *name = "nested dissection";
@@ -570,7 +576,7 @@ Symbolic ChooseOrdering(const Graph &g, int64_t num_edges, const char **name) {
  * and the panels: supernodes cut into kCholeskyPanelWidth-column pieces.
  * Returns the panel of each (permuted) column.
  */
-std::vector<int> BuildPanels(const Graph &g, const Symbolic &s, CholeskyPlan &plan) {
+inline std::vector<int> BuildPanels(const Graph &g, const Symbolic &s, CholeskyPlan &plan) {
   const int nb = g.Size();
   std::vector<int> first(nb + 1, 0);  // per position: first permuted column
   for (int k = 0; k < nb; ++k) first[k + 1] = first[k] + g.weight[s.order[k]];
@@ -617,7 +623,7 @@ std::vector<int> BuildPanels(const Graph &g, const Symbolic &s, CholeskyPlan &pl
  * (kCholeskyMinSmallPanelsPerLevel), the others a CTA per kCholeskyTileRows below rows. A root
  * panel (no rows below) gets no backward task: its factor task solves it backward.
  */
-void Schedule(const std::vector<int> &col_panel, CholeskyPlan &plan) {
+inline void Schedule(const std::vector<int> &col_panel, CholeskyPlan &plan) {
   using Phase = CholeskyPlan::Phase;
   using Task = CholeskyPlan::Task;
   const int np = static_cast<int>(plan.panels.size());
@@ -695,22 +701,25 @@ void Schedule(const std::vector<int> &col_panel, CholeskyPlan &plan) {
   for (int l = num_levels - 1; l >= 0; --l) emit(Phase::kBackward, levels[l], levels[l].backward);
 }
 
-}  // namespace
+}  // namespace analysis
 
-CholeskyPlan AnalyzeCholesky(int n, const std::vector<int> &supervariable_start,
-                             const std::vector<int> &adjacency_offsets,
-                             const std::vector<int> &adjacency) {
+/** See the declaration comment in sparse_cholesky_plan.h. */
+inline CholeskyPlan AnalyzeCholesky(int n, const std::vector<int> &supervariable_start,
+                                    const std::vector<int> &adjacency_offsets,
+                                    const std::vector<int> &adjacency) {
   CholeskyPlan plan;
   plan.n = n;
   if (n == 0) return plan;
-  const Graph g = MakeGraph(supervariable_start, adjacency_offsets, adjacency);
+  const analysis::Graph g = analysis::MakeGraph(supervariable_start, adjacency_offsets, adjacency);
   plan.num_supervariables = g.Size();
-  const Symbolic s = ChooseOrdering(g, static_cast<int64_t>(adjacency.size()), &plan.ordering);
+  const analysis::Symbolic s =
+      analysis::ChooseOrdering(g, static_cast<int64_t>(adjacency.size()), &plan.ordering);
   plan.flops = s.flops;
   plan.num_supernodes = static_cast<int>(s.supernodes.size());
-  Schedule(BuildPanels(g, s, plan), plan);
+  analysis::Schedule(analysis::BuildPanels(g, s, plan), plan);
   return plan;
 }
 
-}  // namespace internal
+}  // namespace detail
+}  // namespace kernels
 }  // namespace cunls

@@ -37,7 +37,6 @@ class SL4PriorFactorBatch : public SizedFactorBatch<15, 15> {
 
  private:
   const SL4Transform *observations_ptr_;
-  mutable DeviceVector<SL4Transform> transforms_error_;
 };
 
 }  // namespace cunls

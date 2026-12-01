@@ -77,7 +77,6 @@ class Similarity3PriorFactorBatch : public SizedFactorBatch<7, 7> {
 
  private:
   const Matrix<4> *observations_ptr_;
-  mutable DeviceVector<Matrix<4>> transforms_error_;
 };
 
 }  // namespace cunls

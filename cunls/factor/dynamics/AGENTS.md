@@ -23,8 +23,10 @@ Vehicle and body models as multiple-shooting defects between consecutive traject
 
 ## Conventions
 
-- Euler defects with per-factor time steps, analytic Jacobians; each kernel in its factor's own
-  `.cu`; Lie operations, the step defects, rigid-body pose rows and the warp-row writer come
-  from `cunls/math/lie_device.cuh`.
+- Euler defects with per-factor time steps, analytic Jacobians. The kernels are in
+  `dynamics_kernels.cuh` (per-item math in cuNLSDx's `cunlsdx/include/cunlsdx/factor/dynamics.cuh`);
+  each factor's `.cu` here is its cuNLS wrapper. Lie operations come from `cunlsdx/include/cunlsdx/lie/`,
+  the step defects and rigid-body pose rows from `cunlsdx/include/cunlsdx/lie/step_defect.cuh`, the warp-row writer from
+  `cunlsdx/include/cunlsdx/core/memory.cuh`.
 - Not to be confused with `cunls/factor/kinematics/` (articulated robots, joint coordinates).
 - Guide: `docs/sphinx/dynamics.rst`; batched MPC on top: `python/pycunls/mpc.py`.

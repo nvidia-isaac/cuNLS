@@ -17,14 +17,16 @@
 
 #include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "cunls/common/helper.h"
 #include "cunls/minimizer/residual_batch.h"
+#include "cunls/robustifier/robust_loss_kernels.cuh"
 
 namespace cunls {
-
-constexpr int kBlockSize = 256;
 
 namespace {
 
@@ -38,129 +40,6 @@ void MapRobustWorkspace(float *workspace, size_t num_residuals, float **sq_err_o
 }
 
 }  // namespace
-
-// ============================================================================
-// Device helpers
-// ============================================================================
-
-__device__ __forceinline__ float jacobian_scaling_alpha(float sq_norm, const float3 &rho) {
-  if ((sq_norm == 0.0f) || (rho.z <= 0.0f)) return 0.0f;
-  const float D = 1.0f + 2.0f * sq_norm * rho.z / rho.y;
-  return (1.0f - sqrtf(D)) / sq_norm;
-}
-
-__device__ __forceinline__ float residual_scaling(float sq_norm, const float3 &rho) {
-  float sqrt_rho1 = sqrtf(rho.y);
-  if ((sq_norm == 0.0f) || (rho.z <= 0.0f)) return sqrt_rho1;
-  const float D = 1.0f + 2.0f * sq_norm * rho.z / rho.y;
-  return sqrt_rho1 / (1.0f - (1.0f - sqrtf(D)));
-}
-
-// ============================================================================
-// Kernel 1: Cost of the trivial loss
-// ============================================================================
-// No robust loss: residuals and Jacobians stay as they are and the cost is
-// 0.5 * ||r||^2, one thread per factor.
-
-__global__ void trivial_loss_cost_kernel(const float *__restrict__ residuals,
-                                         float *__restrict__ cost, int num_residuals,
-                                         int residual_dim) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= num_residuals) return;
-
-  const float *r = residuals + tid * residual_dim;
-  float sum = 0.0f;
-  for (int i = 0; i < residual_dim; ++i) {
-    float v = r[i];
-    sum += v * v;
-  }
-  cost[tid] = 0.5f * sum;
-}
-
-// ============================================================================
-// Kernel 2: Squared-error (thread-per-factor, for small residual dims)
-// ============================================================================
-// Replaces the old warp-per-factor kernel with one thread per factor.
-// For typical NLS problems (residual dim 1-15), this eliminates 95%+ of
-// wasted warp lanes.
-
-__global__ void square_error_thread_kernel(const float *__restrict__ residuals,
-                                           float *__restrict__ squared_error, int num_residuals,
-                                           int residual_dim) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= num_residuals) return;
-
-  const float *r = residuals + tid * residual_dim;
-  float sum = 0.0f;
-  for (int i = 0; i < residual_dim; ++i) {
-    float v = r[i];
-    sum += v * v;
-  }
-  squared_error[tid] = sum;
-}
-
-// ============================================================================
-// Kernel 3: Scale residuals (thread-per-factor)
-// ============================================================================
-// One thread per factor; each thread computes the scaling factor once,
-// then applies it to all residual_dim elements. Eliminates warp-shuffle
-// overhead and wasted lanes for small residual dims.
-
-__global__ void scale_residuals_thread_kernel(float *__restrict__ residuals,
-                                              const float *__restrict__ squared_error,
-                                              const float3 *__restrict__ rho, int num_residuals,
-                                              int residual_dim) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= num_residuals) return;
-
-  float scaling = residual_scaling(squared_error[tid], rho[tid]);
-  float *r = residuals + tid * residual_dim;
-  for (int i = 0; i < residual_dim; ++i) {
-    r[i] *= scaling;
-  }
-}
-
-// ============================================================================
-// Kernel 4: Scale Jacobians
-// ============================================================================
-// S*J_col = sqrt_rho1*(J_col - alpha*(r'*J_col)*r)
-//
-// One thread per (factor, Jacobian column). The columns of a factor are
-// consecutive threads, so each Jacobian row is read and written coalesced and
-// every lane is busy (a warp per factor left 23 of 32 lanes idle on a 2x9
-// reprojection Jacobian). The residual and the loss coefficients of a factor
-// are shared by its columns' threads (cache hits).
-__global__ void scale_jacobians_kernel(const float *__restrict__ residuals,
-                                       float *__restrict__ jacobians,
-                                       const float *__restrict__ squared_error,
-                                       const float3 *__restrict__ rho_coeffs, int num_residuals,
-                                       int residual_dim, int num_cols) {
-  const long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x;
-  if (i >= static_cast<long long>(num_residuals) * num_cols) return;
-  const int factor = static_cast<int>(i / num_cols);
-  const int col = static_cast<int>(i - static_cast<long long>(factor) * num_cols);
-  const float3 rh = rho_coeffs[factor];
-  const float sqrt_rho1 = sqrtf(rh.y);
-  const float alpha = jacobian_scaling_alpha(squared_error[factor], rh);
-  const float *r = residuals + static_cast<long long>(factor) * residual_dim;
-  float *J = jacobians + static_cast<long long>(factor) * residual_dim * num_cols + col;
-  float dot = 0.0f;
-  for (int row = 0; row < residual_dim; ++row) dot += r[row] * J[row * num_cols];
-  const float scale = sqrt_rho1 * alpha * dot;
-  for (int row = 0; row < residual_dim; ++row) {
-    J[row * num_cols] = sqrt_rho1 * J[row * num_cols] - scale * r[row];
-  }
-}
-
-// ============================================================================
-// Kernel 5: Extract cost
-// ============================================================================
-__global__ void extract_cost_kernel(float *__restrict__ cost, const float3 *__restrict__ rho,
-                                    int num_residuals) {
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  if (tid >= num_residuals) return;
-  cost[tid] = 0.5f * rho[tid].x;
-}
 
 // ============================================================================
 // ResidualBatch implementation
@@ -180,6 +59,13 @@ bool ResidualBatch::Evaluate(cudaStream_t stream, float *workspace, float *resid
   // grid.
   if (items == 0 || factor_batch_->NumActiveFactors() == 0) {
     return true;
+  }
+  // The factor kernels count items in int: a larger evaluation (RANSAC: factors x hypotheses)
+  // must not narrow into a negative count that launches nothing and reports success.
+  if (items > static_cast<size_t>(INT_MAX)) {
+    throw std::invalid_argument("ResidualBatch::Evaluate: item count exceeds INT_MAX (got " +
+                                std::to_string(items) + ", expected <= " + std::to_string(INT_MAX) +
+                                "). Fix: evaluate fewer factors or hypotheses per call.");
   }
 
   assert(residuals != nullptr);
@@ -210,14 +96,11 @@ bool ResidualBatch::ApplyLossToItems(cudaStream_t stream, float *workspace, floa
   assert(residuals != nullptr);
   assert(workspace != nullptr);
 
-  int num_thread_blocks = (num_residuals + kBlockSize - 1) / kBlockSize;
-
   if (loss_function_ == nullptr) {
     // Trivial loss: nothing to scale, only the cost (if asked for).
     if (cost != nullptr) {
-      trivial_loss_cost_kernel<<<num_thread_blocks, kBlockSize, 0, stream>>>(
-          residuals, cost, num_residuals, residual_dim);
-      THROW_ON_CUDA_ERROR(cudaGetLastError());
+      THROW_ON_KERNEL_ERROR(
+          cunls::kernels::loss::TrivialCost(residuals, cost, num_residuals, residual_dim, stream));
     }
     return true;
   }
@@ -225,35 +108,27 @@ bool ResidualBatch::ApplyLossToItems(cudaStream_t stream, float *workspace, floa
   float *sq_err_ptr = nullptr;
   float3 *rho_ptr = nullptr;
   MapRobustWorkspace(workspace, num_residuals, &sq_err_ptr, &rho_ptr);
+  const auto *rho = reinterpret_cast<const cunlsdx::loss::LossValue *>(rho_ptr);
 
-  // Robust loss path: need squared errors for the loss function.
-  square_error_thread_kernel<<<num_thread_blocks, kBlockSize, 0, stream>>>(
-      residuals, sq_err_ptr, num_residuals, residual_dim);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  // Robust loss path (cuNLSDx's sequence): squared norms, the loss, the Triggs-corrected
+  // Jacobians (from the raw residuals), then the scaled residuals and the cost.
+  THROW_ON_KERNEL_ERROR(cunls::kernels::loss::SquaredNorms(residuals, sq_err_ptr, num_residuals,
+                                                           residual_dim, stream));
 
   loss_function_->Evaluate(sq_err_ptr, rho_ptr, num_residuals, stream);
 
   if (jacobians != nullptr) {
     int num_cols = 0;
     for (const auto &d : factor_batch_->StateSizes()) num_cols += d;
-
-    const size_t num_threads = static_cast<size_t>(num_residuals) * num_cols;
-    if (num_threads > 0) {
-      scale_jacobians_kernel<<<static_cast<unsigned>((num_threads + kBlockSize - 1) / kBlockSize),
-                               kBlockSize, 0, stream>>>(residuals, jacobians, sq_err_ptr, rho_ptr,
-                                                        num_residuals, residual_dim, num_cols);
-      THROW_ON_CUDA_ERROR(cudaGetLastError());
-    }
+    THROW_ON_KERNEL_ERROR(cunls::kernels::loss::WeightJacobians(
+        residuals, jacobians, sq_err_ptr, rho, num_residuals, residual_dim, num_cols, stream));
   }
 
-  // Scale residuals
-  scale_residuals_thread_kernel<<<num_thread_blocks, kBlockSize, 0, stream>>>(
-      residuals, sq_err_ptr, rho_ptr, num_residuals, residual_dim);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  THROW_ON_KERNEL_ERROR(cunls::kernels::loss::WeightResiduals(residuals, sq_err_ptr, rho,
+                                                              num_residuals, residual_dim, stream));
 
   if (cost != nullptr) {
-    extract_cost_kernel<<<num_thread_blocks, kBlockSize, 0, stream>>>(cost, rho_ptr, num_residuals);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
+    THROW_ON_KERNEL_ERROR(cunls::kernels::loss::RobustCost(rho, cost, num_residuals, stream));
   }
 
   return true;

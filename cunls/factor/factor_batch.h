@@ -18,6 +18,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -209,7 +210,15 @@ class FactorBatch {
    * @brief Batch whose buffers hold `capacity` factors. The active count starts
    * at 0: call SetNumActiveFactors(n) before evaluating or solving.
    */
-  explicit FactorBatch(size_t capacity) : capacity_(capacity), num_active_factors_(0) {}
+  explicit FactorBatch(size_t capacity) : capacity_(capacity), num_active_factors_(0) {
+    // Factor ids and the kernels' item counts are int.
+    if (capacity > static_cast<size_t>(INT_MAX)) {
+      throw std::invalid_argument("FactorBatch::FactorBatch: capacity exceeds INT_MAX (got " +
+                                  std::to_string(capacity) +
+                                  ", expected <= " + std::to_string(INT_MAX) +
+                                  "). Fix: split the factors into several batches.");
+    }
+  }
 
  private:
   size_t capacity_ = 0;            ///< Factors the buffers hold.

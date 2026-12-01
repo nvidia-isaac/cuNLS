@@ -24,6 +24,7 @@
 
 #include "cunls/common/device_vector.h"
 #include "cunls/common/types.h"
+#include "cunlsdx/factor/articulation.h"
 
 namespace cunls {
 
@@ -118,36 +119,11 @@ struct ArticulationDescription {
 class ArticulationTopology {
  public:
   /**
-   * @brief Plain pointers and sizes for kernels (no ownership); see the
-   * member comments for the array layouts. All arrays are on the device.
+   * @brief Plain pointers and sizes for kernels (no ownership; every array on the device): the
+   * kinematic tree as cuNLSDx reads it (cunlsdx::ArticulationView, cunlsdx/factor/articulation.h,
+   * documents each array's layout), so cuNLS and cuNLSDx kernels share one object.
    */
-  struct DeviceView {
-    int num_joints = 0;              ///< J (== number of links).
-    int num_coords = 0;              ///< C.
-    int num_dofs = 0;                ///< T (tangent size).
-    int ambient = 0;                 ///< floats per instance: C + 12 J + 6 T.
-    int ancestor_words = 0;          ///< W = ceil(T / 32): words of one link's ancestor-DOF bitset.
-    const int *order = nullptr;      ///< J joint indices, parents first.
-    const int *type = nullptr;       ///< J joint types.
-    const int *parent = nullptr;     ///< J parent links (-1: root frame).
-    const int *child = nullptr;      ///< J child links.
-    const int *q_start = nullptr;    ///< J + 1 coordinate offsets.
-    const int *qd_start = nullptr;   ///< J + 1 DOF offsets.
-    const int *dof_dim = nullptr;    ///< 2 J (linear, angular) axis counts.
-    const float *X_p = nullptr;      ///< 12 J: joint_X_p as row-major 3x4.
-    const float *X_c_inv = nullptr;  ///< 12 J: joint_X_c⁻¹ as row-major 3x4.
-    const float *axis = nullptr;     ///< 3 T: unit axis of each DOF (0 for BALL/FREE DOFs).
-    const float *root = nullptr;     ///< 12: root_pose as row-major 3x4.
-    /**
-     * @brief T entries, per DOF: the coordinate holding it for a scalar DOF
-     * (PRISMATIC, REVOLUTE, D6), -1 for BALL and FREE DOFs. The box bound of a
-     * DOF applies to that coordinate.
-     */
-    const int *scalar_coord = nullptr;
-    const int *dof_joint = nullptr;  ///< T: the joint that owns each DOF.
-    const unsigned *ancestors =
-        nullptr;  ///< J W words: bit j of link l is set iff DOF j moves link l.
-  };
+  using DeviceView = cunlsdx::ArticulationView;
 
   /**
    * @brief Validates `description`, sorts the joints parents first and uploads

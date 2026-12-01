@@ -15,128 +15,31 @@
  * limitations under the License.
  */
 
+// Device reductions: compiled wrappers over cuNLSDx (cunls/minimizer/reduce_kernels.cuh) that throw
+// on error.
+
 #include "cunls/common/helper.h"
 #include "cunls/minimizer/device_reduction.h"
+#include "cunls/minimizer/reduce_kernels.cuh"
 
 namespace cunls {
 
-constexpr int kReduceBlockSize = 256;
-constexpr int kWarpSize = 32;
-
-__device__ __forceinline__ float warp_reduce_sum(float val) {
-  for (int offset = kWarpSize / 2; offset > 0; offset >>= 1)
-    val += __shfl_down_sync(0xFFFFFFFF, val, offset);
-  return val;
-}
-
-// ---------------------------------------------------------------------------
-// Pass 1: each block reduces a tile of the input into a single partial sum.
-// Three modes are supported via template parameter:
-//   Mode=0 : sum          input[i]
-//   Mode=1 : dot-product  a[i]*b[i]
-//   Mode=2 : weighted dot a[i]*w[i]*b[i]
-// ---------------------------------------------------------------------------
-template <int Mode>
-__global__ void reduce_pass1_kernel(const float *__restrict__ a, const float *__restrict__ b,
-                                    const float *__restrict__ w, int n,
-                                    float *__restrict__ partials) {
-  __shared__ float smem[kReduceBlockSize / kWarpSize];
-
-  int tid = threadIdx.x;
-  int gid = blockIdx.x * kReduceBlockSize + tid;
-  int stride = gridDim.x * kReduceBlockSize;
-
-  float sum = 0.0f;
-  for (int i = gid; i < n; i += stride) {
-    if constexpr (Mode == 0) {
-      sum += a[i];
-    } else if constexpr (Mode == 1) {
-      sum += a[i] * b[i];
-    } else {
-      sum += a[i] * w[i] * b[i];
-    }
-  }
-
-  sum = warp_reduce_sum(sum);
-
-  int lane = tid & (kWarpSize - 1);
-  int warp_id = tid / kWarpSize;
-  if (lane == 0) smem[warp_id] = sum;
-  __syncthreads();
-
-  constexpr int num_warps = kReduceBlockSize / kWarpSize;
-  if (tid < num_warps) {
-    sum = smem[tid];
-    sum = warp_reduce_sum(sum);
-    if (tid == 0) partials[blockIdx.x] = sum;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Pass 2: reduce the partial sums from pass 1 into a single scalar.
-// Launched with 1 block.
-// ---------------------------------------------------------------------------
-__global__ void reduce_pass2_kernel(const float *__restrict__ partials, int num_partials,
-                                    float *__restrict__ output) {
-  __shared__ float smem[kReduceBlockSize / kWarpSize];
-
-  int tid = threadIdx.x;
-  float sum = 0.0f;
-  for (int i = tid; i < num_partials; i += kReduceBlockSize) sum += partials[i];
-
-  sum = warp_reduce_sum(sum);
-
-  int lane = tid & (kWarpSize - 1);
-  int warp_id = tid / kWarpSize;
-  if (lane == 0) smem[warp_id] = sum;
-  __syncthreads();
-
-  constexpr int num_warps = kReduceBlockSize / kWarpSize;
-  if (tid < num_warps) {
-    sum = smem[tid];
-    sum = warp_reduce_sum(sum);
-    if (tid == 0) *output = sum;
-  }
-}
-
-static int ComputeGridSize(size_t n) {
-  int blocks = static_cast<int>((n + kReduceBlockSize - 1) / kReduceBlockSize);
-  constexpr int kMaxBlocks = 1024;
-  return blocks < kMaxBlocks ? blocks : kMaxBlocks;
-}
-
-size_t ReducePartialCount(size_t n) { return static_cast<size_t>(ComputeGridSize(n)); }
-
-/** Pass 1 in `Mode` (see reduce_pass1_kernel), then pass 2 into d_output. */
-template <int Mode>
-void LaunchReduction(cudaStream_t stream, const float *a, const float *b, const float *w, size_t n,
-                     float *d_output, float *d_partials) {
-  if (n == 0) {
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_output, 0, sizeof(float), stream));
-    return;
-  }
-  const int grid = ComputeGridSize(n);
-  reduce_pass1_kernel<Mode>
-      <<<grid, kReduceBlockSize, 0, stream>>>(a, b, w, static_cast<int>(n), d_partials);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-  reduce_pass2_kernel<<<1, kReduceBlockSize, 0, stream>>>(d_partials, grid, d_output);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
+size_t ReducePartialCount(size_t n) { return cunls::kernels::reduce::PartialCount(n); }
 
 void ReduceSumToDevice(cudaStream_t stream, const float *input, size_t n, float *d_output,
                        float *d_partials) {
-  LaunchReduction<0>(stream, input, nullptr, nullptr, n, d_output, d_partials);
+  THROW_ON_KERNEL_ERROR(cunls::kernels::reduce::Sum(input, n, d_output, d_partials, stream));
 }
 
 void DotProductToDevice(cudaStream_t stream, const float *a, const float *b, size_t n,
                         float *d_output, float *d_partials) {
-  LaunchReduction<1>(stream, a, b, nullptr, n, d_output, d_partials);
+  THROW_ON_KERNEL_ERROR(cunls::kernels::reduce::Dot(a, b, n, d_output, d_partials, stream));
 }
 
 void WeightedDotProductToDevice(cudaStream_t stream, const float *a, const float *w, const float *b,
                                 size_t n, float *d_output, float *d_partials) {
-  // Mode 2 forms a[i] * (its b)[i] * (its w)[i] = a[i] * w[i] * b[i].
-  LaunchReduction<2>(stream, a, w, b, n, d_output, d_partials);
+  THROW_ON_KERNEL_ERROR(
+      cunls::kernels::reduce::WeightedDot(a, w, b, n, d_output, d_partials, stream));
 }
 
 }  // namespace cunls

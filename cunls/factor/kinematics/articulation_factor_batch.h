@@ -22,6 +22,7 @@
 
 #include "cunls/factor/factor_batch.h"
 #include "cunls/state/articulation_topology.h"
+#include "cunlsdx/factor/articulation.h"
 
 namespace cunls {
 
@@ -62,9 +63,20 @@ class ArticulationFactorBatch : public FactorBatch {
                           size_t capacity)
       : FactorBatch(capacity), topology_(topology), residual_size_(residual_size) {}
 
+  /**
+   * @brief The topology as cuNLSDx's ArticulationView (cunlsdx/factor/articulation.h), which the
+   * kinematic kernels read: Topology().View() (ArticulationTopology::DeviceView is that type).
+   */
+  const cunlsdx::ArticulationView &DxView() const { return topology_.View(); }
+
  private:
   const ArticulationTopology &topology_;
   size_t residual_size_;
 };
+
+static_assert(static_cast<int>(ArticulationJointType::kBall) == cunlsdx::kArticulationBall,
+              "joint type codes differ");
+static_assert(static_cast<int>(ArticulationJointType::kFree) == cunlsdx::kArticulationFree,
+              "joint type codes differ");
 
 }  // namespace cunls

@@ -17,45 +17,19 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
+#include "cunls/minimizer/step_control_kernels.cuh"
 
 namespace cunls {
-namespace {
-
-constexpr int kThreads = 256;
-
-/** The rule of the class comment, per active subproblem. */
-__global__ void classify_kernel(size_t num_problems, const float *cost, const float *new_cost,
-                                const float *step_squared, const int *active, float state_tolerance,
-                                float cost_tolerance, int *reject, int *converged) {
-  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems || !active[p]) return;
-  const float quality = new_cost[p] / cost[p];
-  // Written so that a NaN quality (non-finite cost) rejects.
-  const bool lowered = quality < 1.f;
-  reject[p] = !lowered;
-  TerminationReason reason = TerminationReason::NotDetermined;
-  if (step_squared[p] < state_tolerance) {
-    reason = TerminationReason::StateTolerance;
-  } else if (new_cost[p] < cost_tolerance) {
-    reason = TerminationReason::CostTolerance;
-  } else if (!lowered) {
-    reason = TerminationReason::NoCostDecrease;
-  }
-  converged[p] = static_cast<int>(reason);
-}
-
-}  // namespace
 
 GaussNewtonMinimizer::GaussNewtonMinimizer(const MinimizerOptions &options) : Minimizer(options) {}
 
 void GaussNewtonMinimizer::ClassifySteps(cudaStream_t stream, const LinearSystem &,
                                          const dvector<float> &, ProblemPartition &partition) {
   const size_t n = partition.NumProblems();
-  classify_kernel<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+  THROW_ON_KERNEL_ERROR(cunls::kernels::step::GnClassify(
       n, partition.Cost(), partition.NewCost(), partition.StepSquared(), partition.Active(),
       Options().state_tolerance, Options().cost_tolerance, partition.Reject(),
-      partition.Converged());
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+      partition.Converged(), stream));
 }
 
 }  // namespace cunls

@@ -169,7 +169,9 @@ solve is therefore an ordinary least-squares solve. The outer loop:
 1. minimize the AL cost (warm-started, ``inner_iterations`` iterations, with
    a line search);
 2. update the multipliers: :math:`\lambda \leftarrow \lambda + \rho c`,
-   :math:`\mu \leftarrow \max(0, \mu + \rho c)`;
+   :math:`\mu \leftarrow \max(0, \mu + \rho c)`, with the penalty :math:`\rho` the inner solve
+   used (before step 3 grows it: :math:`\lambda + \rho c` estimates the multiplier at that
+   solve's optimum, and a grown penalty would make it overshoot);
 3. multiply the penalty of a constraint batch by ``penalty_increase`` when its
    violation did not drop below ``violation_decrease`` times the previous one
    (up to ``max_penalty``); after an inner solve cut off by its iteration cap,

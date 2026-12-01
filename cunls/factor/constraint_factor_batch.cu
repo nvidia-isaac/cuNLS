@@ -24,63 +24,11 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/factor/constraint_factor_batch.h"
+#include "cunls/factor/wrapper_kernels.cuh"
 
 namespace cunls {
 
 namespace {
-
-/**
- * Factor (measurement) index of evaluation item `item`: factor_ids[item], or
- * item modulo the batch size when factor_ids is null (see FactorBatch::Evaluate).
- */
-__device__ __forceinline__ int FactorMeasurementIndex(int item, const int *factor_ids,
-                                                      int num_factors) {
-  if (factor_ids != nullptr) {
-    return factor_ids[item];
-  }
-  return item < num_factors ? item : item % num_factors;
-}
-
-}  // namespace
-
-namespace {
-
-constexpr int kBlockSize = 256;
-
-unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kBlockSize - 1) / kBlockSize); }
-
-// One thread per constraint row of an item.
-__global__ void AugmentedLagrangianKernel(bool inequality, float scale, const float *multipliers,
-                                          const float *penalties, float *values, float *jacobians,
-                                          int rows, int pitch, size_t num_rows_total,
-                                          const int *factor_ids, int num_factors) {
-  const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (idx >= num_rows_total) return;
-  const int item = static_cast<int>(idx / rows);
-  const int row = static_cast<int>(idx % rows);
-  const int f = FactorMeasurementIndex(item, factor_ids, num_factors);
-  const float rho = penalties[f];
-  const float sqrt_rho = sqrtf(rho);
-  // z = c + λ/ρ; an inactive inequality row (z <= 0) contributes nothing.
-  const float z = scale * values[idx] + multipliers[static_cast<size_t>(f) * rows + row] / rho;
-  const bool active = !inequality || z > 0.f;
-  values[idx] = active ? sqrt_rho * z : 0.f;
-  if (jacobians != nullptr) {
-    const float w = active ? scale * sqrt_rho : 0.f;
-    float *j = jacobians + idx * pitch;
-    for (int c = 0; c < pitch; ++c) j[c] *= w;
-  }
-}
-
-__global__ void ScaleKernel(float scale, float *data, size_t n) {
-  const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (idx < n) data[idx] *= scale;
-}
-
-__global__ void FillKernel(float value, float *data, size_t n) {
-  const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (idx < n) data[idx] = value;
-}
 
 size_t JacobianPitch(const FactorBatch &batch) {
   const auto sizes = batch.StateSizes();
@@ -93,27 +41,21 @@ void ApplyAugmentedLagrangian(ConstraintKind kind, float scale, const float *mul
                               const float *penalties, float *values, float *jacobians, size_t rows,
                               size_t jacobian_pitch, size_t num_items, const int *factor_ids,
                               size_t num_factors, cudaStream_t stream) {
-  const size_t total = num_items * rows;
-  if (total == 0) return;
-  AugmentedLagrangianKernel<<<Blocks(total), kBlockSize, 0, stream>>>(
-      kind == ConstraintKind::kInequality, scale, multipliers, penalties, values, jacobians,
-      static_cast<int>(rows), static_cast<int>(jacobian_pitch), total, factor_ids,
-      static_cast<int>(num_factors));
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  const cunlsdx::FactorItems items{static_cast<int>(num_items),
+                                   static_cast<int>(num_factors),
+                                   factor_ids,
+                                   nullptr,
+                                   values,
+                                   jacobians};
+  THROW_ON_KERNEL_ERROR(cunls::kernels::factor::ApplyAugmentedLagrangian(
+      items, rows, jacobian_pitch, kind == ConstraintKind::kInequality, scale, multipliers,
+      penalties, stream));
 }
 
 void ScaleConstraintRows(float scale, float *values, size_t num_values, float *jacobians,
                          size_t num_jacobian_values, cudaStream_t stream) {
-  if (scale == 1.f) return;
-  if (num_values > 0) {
-    ScaleKernel<<<Blocks(num_values), kBlockSize, 0, stream>>>(scale, values, num_values);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-  if (jacobians != nullptr && num_jacobian_values > 0) {
-    ScaleKernel<<<Blocks(num_jacobian_values), kBlockSize, 0, stream>>>(scale, jacobians,
-                                                                        num_jacobian_values);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
+  THROW_ON_KERNEL_ERROR(cunls::kernels::factor::ScaleConstraintRows(
+      scale, values, num_values, jacobians, num_jacobian_values, stream));
 }
 
 ConstraintFactorBatchBase::ConstraintFactorBatchBase(ConstraintKind kind, float scale)
@@ -151,9 +93,8 @@ void ConstraintFactorBatchBase::SetPenalty(float penalty, cudaStream_t stream) {
                                 std::to_string(penalty));
   }
   if (penalties_.size() == 0) return;
-  FillKernel<<<Blocks(penalties_.size()), kBlockSize, 0, stream>>>(penalty, penalties_.data(),
-                                                                   penalties_.size());
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  THROW_ON_KERNEL_ERROR(
+      cunls::kernels::factor::FillFloats(penalty, penalties_.data(), penalties_.size(), stream));
 }
 
 bool ConstraintFactorBatchBase::Evaluate(float *residuals, float *jacobians,

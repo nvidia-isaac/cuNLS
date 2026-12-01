@@ -15,58 +15,16 @@
  * limitations under the License.
  */
 
-#include <cmath>
+// The mimic-joint factor: the linearization kernels are in
+// cunls/factor/kinematics/kinematics_kernels.cuh, on cuNLSDx's device functions.
+
 #include <stdexcept>
 
 #include "cunls/common/helper.h"
+#include "cunls/factor/kinematics/kinematics_kernels.cuh"
 #include "cunls/factor/kinematics/mimic_joint_factor_batch.h"
 
 namespace cunls {
-
-namespace {
-
-constexpr int kBlockSize = 128;
-constexpr int kGroup = 8;
-
-/** Factor (measurement) index of item t (see FactorBatch::Evaluate). */
-__device__ __forceinline__ int FactorIndex(int t, const int *factor_ids, int num_factors) {
-  if (factor_ids != nullptr) return factor_ids[t];
-  return t < num_factors ? t : t % num_factors;
-}
-
-/** One group of 8 lanes per item; lane l writes columns l, l + 8, ... of the one row. */
-template <bool kJacobian>
-__global__ void __launch_bounds__(kBlockSize)
-    MimicJointKernel(ArticulationTopology::DeviceView v, const int *__restrict__ mimic_dofs,
-                     const int *__restrict__ reference_dofs, const float *__restrict__ coefficients,
-                     float const *const *__restrict__ state_ptrs, float *__restrict__ residuals,
-                     float *__restrict__ jacobians, int num_items,
-                     const int *__restrict__ factor_ids, int num_factors) {
-  const int t =
-      static_cast<int>((blockIdx.x * static_cast<size_t>(kBlockSize) + threadIdx.x) / kGroup);
-  const int lane = threadIdx.x % kGroup;
-  if (t >= num_items) return;
-  const int f = FactorIndex(t, factor_ids, num_factors);
-  const int dm = __ldg(mimic_dofs + f), dr = __ldg(reference_dofs + f);
-  const float a = __ldg(coefficients + 2 * f), b = __ldg(coefficients + 2 * f + 1);
-  // A DOF outside the topology, or of a BALL / FREE joint, has no scalar coordinate: NaN residual.
-  const bool in_range = dm >= 0 && dm < v.num_dofs && dr >= 0 && dr < v.num_dofs;
-  const int cm = in_range ? v.scalar_coord[dm] : -1, cr = in_range ? v.scalar_coord[dr] : -1;
-  const float *x = state_ptrs[t];
-  if (lane == 0) {
-    residuals[t] = (cm < 0 || cr < 0) ? NAN : x[cm] - (a + b * x[cr]);
-  }
-  if constexpr (kJacobian) {
-    float *J = jacobians + static_cast<size_t>(t) * v.num_dofs;
-    // A DOF without a scalar coordinate (out of range, BALL or FREE): NaN residual, zero row.
-    const bool valid = cm >= 0 && cr >= 0;
-    for (int c = lane; c < v.num_dofs; c += kGroup) {
-      J[c] = valid ? (c == dm ? 1.f : 0.f) - (c == dr ? b : 0.f) : 0.f;
-    }
-  }
-}
-
-}  // namespace
 
 MimicJointFactorBatch::MimicJointFactorBatch(const ArticulationTopology &topology,
                                              const int *mimic_dofs, const int *reference_dofs,
@@ -88,17 +46,11 @@ bool MimicJointFactorBatch::Evaluate(float *residuals, float *jacobians,
   const size_t num_factors = NumActiveFactors();
   const size_t n = num_factor_ids == 0 ? num_factors : num_factor_ids;
   if (n == 0 || num_factors == 0) return true;
-  const unsigned blocks = static_cast<unsigned>((n * kGroup + kBlockSize - 1) / kBlockSize);
-  if (jacobians != nullptr) {
-    MimicJointKernel<true><<<blocks, kBlockSize, 0, stream>>>(
-        Topology().View(), mimic_dofs_, reference_dofs_, coefficients_, state_pointers, residuals,
-        jacobians, static_cast<int>(n), factor_ids, static_cast<int>(num_factors));
-  } else {
-    MimicJointKernel<false><<<blocks, kBlockSize, 0, stream>>>(
-        Topology().View(), mimic_dofs_, reference_dofs_, coefficients_, state_pointers, residuals,
-        nullptr, static_cast<int>(n), factor_ids, static_cast<int>(num_factors));
-  }
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  const cunlsdx::FactorItems items{static_cast<int>(n), static_cast<int>(num_factors),
+                                   factor_ids,          state_pointers,
+                                   residuals,           jacobians};
+  THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeMimicJoint(
+      DxView(), items, mimic_dofs_, reference_dofs_, coefficients_, stream));
   return true;
 }
 

@@ -83,9 +83,6 @@ class SE3BetweenFactorBatch : public SizedFactorBatch<6, 6, 6> {
  private:
   /// Pointer to user-managed device memory containing pose deltas.
   const SE3Transform *pose_deltas_ptr_;
-
-  /// Scratch buffer reused for error = Delta * T_left^{-1} * T_right
-  mutable DeviceVector<SE3Transform> errors_;
 };
 
 }  // namespace cunls

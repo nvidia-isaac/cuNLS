@@ -10,6 +10,8 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(CUDAToolkit REQUIRED)
+# cuNLSDx (header-only device primitives), installed with cuNLS.
+find_dependency(cunlsdx CONFIG PATHS "${CMAKE_CURRENT_LIST_DIR}/../cunlsdx" NO_DEFAULT_PATH)
 
 include("${CMAKE_CURRENT_LIST_DIR}/cunlsTargets.cmake")
 

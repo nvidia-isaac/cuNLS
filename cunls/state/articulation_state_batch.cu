@@ -24,8 +24,8 @@
 #include <vector>
 
 #include "cunls/common/helper.h"
-#include "cunls/math/lie_device.cuh"
 #include "cunls/state/articulation_state_batch.h"
+#include "cunlsdx/lie/lie.cuh"
 
 namespace cunls {
 
@@ -146,7 +146,7 @@ __device__ void JointKinematics(const ArticulationTopology::DeviceView &v, int j
                                 const float *parent_pose, const float *q, float *pose,
                                 float *cols) {
   float A[12];
-  lie_device::ComposeSE3(parent_pose, v.X_p + 12 * j, A);
+  cunlsdx::lie::ComposeSE3(parent_pose, v.X_p + 12 * j, A);
   const float RA[9] = {A[0], A[1], A[2], A[4], A[5], A[6], A[8], A[9], A[10]};
   const float pA[3] = {A[3], A[7], A[11]};
   const int d0 = v.qd_start[j];
@@ -172,7 +172,7 @@ __device__ void JointKinematics(const ArticulationTopology::DeviceView &v, int j
       break;
     }
     case kBall: {
-      lie_device::QuatToMatrix<false>(q, Rj);
+      cunlsdx::lie::QuatToMatrix<false>(q, Rj);
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
         const float w[3] = {RA[i], RA[3 + i], RA[6 + i]};  // R_A e_i
@@ -184,7 +184,7 @@ __device__ void JointKinematics(const ArticulationTopology::DeviceView &v, int j
       tj[0] = q[0];
       tj[1] = q[1];
       tj[2] = q[2];
-      lie_device::QuatToMatrix<false>(q + 3, Rj);
+      cunlsdx::lie::QuatToMatrix<false>(q + 3, Rj);
       float p[3];
       Rot(RA, tj, p);
       p[0] += pA[0];
@@ -235,8 +235,8 @@ __device__ void JointKinematics(const ArticulationTopology::DeviceView &v, int j
   }
   float Xj[12], AXj[12];
   MakeTransform(Rj, tj, Xj);
-  lie_device::ComposeSE3(A, Xj, AXj);
-  lie_device::ComposeSE3(AXj, v.X_c_inv + 12 * j, pose);
+  cunlsdx::lie::ComposeSE3(A, Xj, AXj);
+  cunlsdx::lie::ComposeSE3(AXj, v.X_c_inv + 12 * j, pose);
 }
 
 /**

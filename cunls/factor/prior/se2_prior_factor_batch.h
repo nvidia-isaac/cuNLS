@@ -78,9 +78,6 @@ class SE2PriorFactorBatch : public SizedFactorBatch<3, 3> {
  private:
   /// Pointer to user-managed device memory containing target transforms.
   const Matrix<3> *observations_ptr_;
-
-  /// Preallocated memory for transform error T_target^{-1} * T_current.
-  mutable DeviceVector<Matrix<3>> transforms_error_;
 };
 
 }  // namespace cunls

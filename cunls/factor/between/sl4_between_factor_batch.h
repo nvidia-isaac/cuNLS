@@ -33,8 +33,7 @@ class SL4BetweenFactorBatch : public SizedFactorBatch<15, 15, 15> {
                 size_t num_factor_ids = 0) const override;
 
  private:
-  const SL4Transform *pose_deltas_ptr_;        ///< Measurements Delta (user memory).
-  mutable DeviceVector<SL4Transform> errors_;  ///< Scratch: Delta * T_left^{-1} * T_right per item.
+  const SL4Transform *pose_deltas_ptr_;  ///< Measurements Delta (user memory).
 };
 
 }  // namespace cunls

@@ -69,6 +69,21 @@ include_directories(
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}/cccl
   ${PROJECT_SOURCE_DIR})
 
+# cuNLSDx: the device functions cuNLS's kernels are built on (header-only, device code only; its
+# own CMake project, which also builds standalone). Every cuNLS target can include its headers:
+# the public articulation headers do. Installed next to cuNLS unless only the Python wheel is built.
+# The installed cunlsConfig.cmake finds cuNLSDx next to it, so the C++ install always includes it.
+if(BUILD_PYTHON_BINDINGS)
+  set(CUNLSDX_INSTALL OFF)
+else()
+  set(CUNLSDX_INSTALL ON)
+endif()
+add_subdirectory(cunlsdx)
+link_libraries(cunlsdx::cunlsdx)
+# Every pointer cuNLS hands to cuNLSDx is global memory: read-only loads skip the address-space
+# test (see LoadReadOnly in cunlsdx/core/memory.cuh).
+add_compile_definitions(CUNLSDX_INPUTS_IN_GLOBAL_MEMORY)
+
 # Add submodules
 add_subdirectory(cunls)
 
@@ -103,7 +118,7 @@ endforeach()
 add_library(cunls::cunls ALIAS cunls)
 
 target_link_libraries(cunls
-  PUBLIC CUDA::cudart
+  PUBLIC CUDA::cudart cunlsdx::cunlsdx
   PRIVATE ${CUNLS_LIBS}
 )
 
@@ -118,6 +133,7 @@ if(NOT BUILD_SHARED_LIBS)
   if(ENABLE_PROFILING)
     set_property(TARGET cunls PROPERTY INTERFACE_LINK_LIBRARIES
       CUDA::cudart
+      cunlsdx::cunlsdx
       $<LINK_ONLY:CUDA::cusparse>
       $<LINK_ONLY:CUDA::cublas>
       $<LINK_ONLY:CUDA::cusolver>
@@ -127,6 +143,7 @@ if(NOT BUILD_SHARED_LIBS)
   else()
     set_property(TARGET cunls PROPERTY INTERFACE_LINK_LIBRARIES
       CUDA::cudart
+      cunlsdx::cunlsdx
       $<LINK_ONLY:CUDA::cusparse>
       $<LINK_ONLY:CUDA::cublas>
       $<LINK_ONLY:CUDA::cusolver>
@@ -212,6 +229,11 @@ if(BUILD_TESTING)
     tests/factor_manifold_facade_test.cpp
     tests/dense_linear_solver_test.cpp
     tests/block_sparse_cholesky_solver_test.cpp
+    tests/sparse_cholesky_test.cu
+    tests/factor_benchmark_test.cpp
+    tests/factor_benchmark_a_test.cpp
+    tests/factor_benchmark_b_test.cpp
+    tests/factor_benchmark_c_test.cpp
     tests/gauss_newton_test.cpp
     tests/manifold_test.cpp
     tests/lie_math_test.cu

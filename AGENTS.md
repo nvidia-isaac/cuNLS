@@ -10,7 +10,7 @@ library code). Each directory under `cunls/` has an `AGENTS.md`
 
 ## Layout
 
-`cunls/` library · `tests/` C++ tests · `python/` bindings (`src/`), package (`pycunls/`), tests,
+`cunls/` library · `cunlsdx/` header-only device functions for NLS, in modules (Dx style; general purpose; cuNLS's kernels call them; own CMake project, README, tests, examples, benchmarks) · `tests/` C++ tests · `python/` bindings (`src/`), package (`pycunls/`), tests,
 examples · `examples/` CMake examples · `docs/sphinx/` docs · `scripts/` build/test scripts and the
 one `Dockerfile` · `cmake/` modules · `.github/workflows/` CI.
 

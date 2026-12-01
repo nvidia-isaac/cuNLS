@@ -39,6 +39,8 @@
 #include "cunls/state/state_batch.h"
 #include "cunls/state/state_batch_ops.h"
 #include "cunls/state/vector_state_batch.h"
+#include "cunlsdx/al/multipliers.cuh"
+#include "cunlsdx/al/penalty.cuh"
 
 namespace cunls {
 namespace {
@@ -47,13 +49,64 @@ constexpr int kThreads = 256;
 
 unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
 
+// The outer-loop policy of this minimizer: subproblem statuses, inner iteration caps, penalty
+// warm starts and the box active set. The method math (AL rows, violations, multipliers, the
+// penalty rule) is cuNLSDx's (cunlsdx/al/). The positive statuses are finished and frozen
+// (InnerSolve::problem_frozen freezes positive entries).
+
 /**
- * Per-subproblem status. kRunning and kPolishing iterate; the positive ones
- * are finished and frozen (InnerSolve::problem_frozen freezes positive
- * entries). kPolishing: feasible at the last check, so its next inner solve
- * runs to convergence (its own full solve), whatever the other subproblems do.
+ * Status of a subproblem in the outer loop. kRunning and kPolishing iterate; the positive
+ * ones are finished. kPolishing: feasible at the last check, so its next inner solve runs to
+ * convergence (a full solve) before it can be done.
  */
 enum Status : int { kPolishing = -1, kRunning = 0, kDone = 1, kStalled = 2, kFailed = 3 };
+
+/** Whether a subproblem with status `s` still iterates. */
+__device__ inline bool IsIterating(int s) { return s == kRunning || s == kPolishing; }
+
+/**
+ * The status of an iterating subproblem after an outer iteration (see control_kernel).
+ * Done: feasible (violation <= tolerance) after an inner solve that converged on its own: a full
+ * solve (solved_fully), not cut off by its cap. Else stalled if a group stalled. Else, with
+ * `polish`, kPolishing when feasible (its next solve is a full one) and kRunning when not;
+ * without it (real time, where every solve is the same length) the status is kept.
+ */
+__device__ inline int NextStatus(int status, float violation, float tolerance, bool solved_fully,
+                                 bool at_cap, bool stalled, bool polish) {
+  if (violation <= tolerance && solved_fully && !at_cap) return kDone;
+  if (stalled) return kStalled;
+  if (polish) return violation <= tolerance ? kPolishing : kRunning;
+  return status;
+}
+
+/** Iteration cap of the next inner solve: polishing_cap for kPolishing, else running_cap. */
+__device__ inline int InnerIterationCap(int status, int running_cap, int polishing_cap) {
+  return status == kPolishing ? polishing_cap : running_cap;
+}
+
+/**
+ * A penalty carried into the next solve (warm start): divided by `factor`, then clamped to
+ * [floor, ceiling].
+ */
+__device__ inline float DecayedPenalty(float penalty, float factor, float floor, float ceiling) {
+  return fminf(fmaxf(penalty / factor, floor), ceiling);
+}
+
+/** A component projected onto its box [lower, upper]. */
+__device__ inline float ProjectToBox(float x, float lower, float upper) {
+  return fminf(fmaxf(x, lower), upper);
+}
+
+/**
+ * Whether a component is held at a bound: it sits at one (within a relative 1e-6, which
+ * catches float round-off after a projection) and `direction` (the right-hand side, minus the
+ * gradient) points outward. A held component's step is zeroed for the next solve.
+ */
+__device__ inline bool HeldAtBound(float x, float lower, float upper, float direction) {
+  const bool at_lower = x <= lower + 1e-6f * (1.f + fabsf(lower));
+  const bool at_upper = x >= upper - 1e-6f * (1.f + fabsf(upper));
+  return (at_lower && direction <= 0.f) || (at_upper && direction >= 0.f);
+}
 
 /// A violation above this fraction of the previous one is stagnating.
 constexpr float kStagnation = 0.9f;
@@ -81,34 +134,53 @@ __global__ void violation_kernel(bool inequality, const float *values, size_t nu
   if (idx >= num_rows_total) return;
   const int f = static_cast<int>(idx / rows);
   const int p = factor_problem != nullptr ? factor_problem[f] : 0;
-  const float c = values[idx];
-  float v = inequality ? fmaxf(c, 0.f) : fabsf(c);
-  if (isnan(c)) v = INFINITY;
-  AtomicMaxNonNegative(violation + p, v);
+  AtomicMaxNonNegative(violation + p, ::cunlsdx::al::RowViolation(values[idx], inequality));
 }
 
 /**
- * One thread per constraint row of a batch: first-order multiplier update with
- * the factor's current penalty, for subproblems still running after the
- * control step (a finished subproblem keeps the multipliers it finished with).
+ * Whether subproblem p's inner solve failed: a non-finite cost or step. `inner_reason` (null in
+ * real time, where nothing is read back) is the TerminationReason of each subproblem's inner
+ * solve. The multiplier update skips such a subproblem, and the control step fails it.
+ */
+__device__ inline bool InnerSolveFailed(const int *inner_reason, int p) {
+  return inner_reason != nullptr &&
+         (inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteCost) ||
+          inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteStep));
+}
+
+/**
+ * One thread per constraint row of a batch: the first-order multiplier update
+ * λ <- λ + ρ c of the subproblems that took part in the inner solve, before the
+ * control step. `penalty` holds the batch's penalty per subproblem as the inner
+ * solve used it (the control step grows it afterwards): λ + ρ c(x) is the
+ * multiplier estimate of that subproblem's optimum, and with a grown penalty
+ * the update would overshoot, the violation would oscillate with growing
+ * amplitude and the penalty run to its cap (cunlsdx/al/penalty.cuh). A
+ * subproblem whose inner solve failed (InnerSolveFailed: the control step fails it
+ * next) keeps its multipliers, and so does a row whose value or update is not
+ * finite, so a warm start never inherits a failed iteration's update; a subproblem
+ * that finishes now keeps the updated multipliers.
  */
 __global__ void multiplier_kernel(bool inequality, const float *values, size_t num_rows_total,
                                   int rows, const int *factor_problem, const int *status,
-                                  const float *penalties, float *multipliers) {
+                                  const int *inner_reason, const float *penalty,
+                                  float *multipliers) {
   const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (idx >= num_rows_total) return;
   const int f = static_cast<int>(idx / rows);
   const int p = factor_problem != nullptr ? factor_problem[f] : 0;
-  if (status[p] != kRunning && status[p] != kPolishing) return;
-  const float updated = multipliers[idx] + penalties[f] * values[idx];
-  multipliers[idx] = inequality ? fmaxf(updated, 0.f) : updated;
+  if (!IsIterating(status[p]) || InnerSolveFailed(inner_reason, p) || !isfinite(values[idx])) {
+    return;
+  }
+  const float updated =
+      ::cunlsdx::al::UpdatedMultiplier(multipliers[idx], penalty[p], values[idx], inequality);
+  if (isfinite(updated)) multipliers[idx] = updated;
 }
 
 /**
  * One thread per subproblem: penalty growth per constraint batch, stopping,
- * and the read-back scalars. `inner_reason` (null in real time, where nothing
- * is read back) is the TerminationReason of each subproblem's inner solve: a
- * non-finite cost or step fails the subproblem, whatever its violation.
+ * and the read-back scalars. A failed inner solve (InnerSolveFailed) fails the
+ * subproblem, whatever its violation.
  *
  * A subproblem is done when it is feasible after an inner solve that ran to
  * convergence: its own full solve (it was kPolishing), or every subproblem's
@@ -127,47 +199,24 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
   float vp = 0.f;
   for (int c = 0; c < num_constraints; ++c) vp = fmaxf(vp, violation[c * num_problems + p]);
   AtomicMaxNonNegative(out + kMaxViolation, vp);
-  const bool iterating = status[p] == kRunning || status[p] == kPolishing;
-  if (iterating && inner_reason != nullptr &&
-      (inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteCost) ||
-       inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteStep))) {
+  if (IsIterating(status[p]) && InnerSolveFailed(inner_reason, static_cast<int>(p))) {
     status[p] = kFailed;
   }
-  if (status[p] == kRunning || status[p] == kPolishing) {
+  if (IsIterating(status[p])) {
     // The inner solve just run was a full solve for this subproblem.
     const bool solved_fully = full_solve || status[p] == kPolishing;
+    const ::cunlsdx::al::PenaltyRule rule{violation_decrease, penalty_increase, max_penalty,
+                                          kStagnation};
     bool stalled = false;
     for (int c = 0; c < num_constraints; ++c) {
       const size_t k = c * num_problems + p;
-      const float v = violation[k];
-      // Insufficient decrease grows the penalty. After an inner solve cut off by
-      // its cap, only a stagnating violation does: a violation still falling is
-      // limited by the solve, not the penalty, and a larger penalty would only
-      // worsen the conditioning.
-      const bool insufficient = !(v <= violation_decrease * prev_violation[k]);
-      const bool stagnating = !(v <= kStagnation * prev_violation[k]);
-      if (v > tolerance && insufficient && (at_cap[p] == 0 || stagnating)) {
-        if (penalty[k] >= max_penalty) {
-          // At the cap the multiplier updates alone still shrink the
-          // violation linearly; only a stagnating one gives up.
-          stalled = stalled || stagnating;
-        } else {
-          penalty[k] = fminf(penalty[k] * penalty_increase, max_penalty);
-        }
-      }
-      prev_violation[k] = v;
+      penalty[k] = ::cunlsdx::al::UpdatedPenalty(rule, violation[k], prev_violation[k], penalty[k],
+                                                 tolerance, at_cap[p] != 0, &stalled);
+      prev_violation[k] = violation[k];
     }
-    // Done: feasible after an inner solve that converged on its own
-    // (stationary), not one cut off by its iteration cap.
-    if (vp <= tolerance && solved_fully && at_cap[p] == 0) {
-      status[p] = kDone;
-    } else if (stalled) {
-      status[p] = kStalled;
-    } else if (polish) {
-      status[p] = vp <= tolerance ? kPolishing : kRunning;
-    }
+    status[p] = NextStatus(status[p], vp, tolerance, solved_fully, at_cap[p] != 0, stalled, polish);
   }
-  if (status[p] == kRunning || status[p] == kPolishing) {
+  if (IsIterating(status[p])) {
     atomicAdd(out + kNumRunning, 1.f);
     if (status[p] == kPolishing) atomicAdd(out + kNumPolishing, 1.f);
   } else if (status[p] == kDone) {
@@ -187,7 +236,9 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
 __global__ void cap_kernel(size_t num_problems, const int *status, int running_cap,
                            int polishing_cap, int *cap) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p < num_problems) cap[p] = status[p] == kPolishing ? polishing_cap : running_cap;
+  if (p < num_problems) {
+    cap[p] = InnerIterationCap(status[p], running_cap, polishing_cap);
+  }
 }
 
 __global__ void scatter_penalty_kernel(const float *penalty, const int *factor_problem,
@@ -200,7 +251,7 @@ __global__ void scatter_penalty_kernel(const float *penalty, const int *factor_p
 __global__ void decay_penalty_kernel(float *penalty, size_t n, float factor, float floor,
                                      float ceiling) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) penalty[i] = fminf(fmaxf(penalty[i] / factor, floor), ceiling);
+  if (i < n) penalty[i] = DecayedPenalty(penalty[i], factor, floor, ceiling);
 }
 
 void Fill(cudaStream_t stream, dvector<float> &v, float value) {
@@ -231,7 +282,7 @@ __global__ void project_kernel(float *x, const int *column_offsets, const float 
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i >= n || column_offsets[i / dim] < 0) return;
   const long long k = BoundedIndex(i, dim, ambient, offsets);
-  if (k >= 0) x[k] = fminf(fmaxf(x[k], lower[i]), upper[i]);
+  if (k >= 0) x[k] = ProjectToBox(x[k], lower[i], upper[i]);
 }
 
 /**
@@ -250,10 +301,7 @@ __global__ void hold_kernel(const float *x, const int *column_offsets, const flo
   const long long k = BoundedIndex(i, dim, ambient, offsets);
   if (k < 0) return;
   const int row = column + static_cast<int>(i % dim);
-  const float v = x[k], d = direction[row], lo = lower[i], hi = upper[i];
-  const bool at_lower = v <= lo + 1e-6f * (1.f + fabsf(lo));
-  const bool at_upper = v >= hi - 1e-6f * (1.f + fabsf(hi));
-  if ((at_lower && d <= 0.f) || (at_upper && d >= 0.f)) mask[row] = 0.f;
+  if (HeldAtBound(x[k], lower[i], upper[i], direction[row])) mask[row] = 0.f;
 }
 
 /**
@@ -807,27 +855,29 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       offset += rows;
     }
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out_.data(), 0, kNumOut * sizeof(float), stream));
-    control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
-        num_problems_, static_cast<int>(constraints_.size()), options_.constraint_tolerance,
-        options_.violation_decrease, options_.penalty_increase, options_.max_penalty, full_solve,
-        !real_time, at_cap_.data(), real_time ? nullptr : minimizer_.SubproblemTerminationReasons(),
-        violation_.data(), prev_violation_.data(), penalty_.data(), problem_status_.data(),
-        d_out_.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-    // Multiplier updates of the subproblems still running.
+    // The multipliers, with the penalties the inner solve used; then the control step grows them.
+    const int *inner_reason = real_time ? nullptr : minimizer_.SubproblemTerminationReasons();
     offset = 0;
-    for (const ConstraintBatchState &con : constraints_) {
+    for (size_t c = 0; c < constraints_.size(); ++c) {
+      const ConstraintBatchState &con = constraints_[c];
       const size_t rows = con.num_factors * con.batch->ResidualsSize();
       if (rows == 0) continue;
       multiplier_kernel<<<Blocks(rows), kThreads, 0, stream>>>(
           con.batch->Kind() == ConstraintKind::kInequality, values_.data() + offset, rows,
           static_cast<int>(con.batch->ResidualsSize()),
           con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
-          problem_status_.data(), con.batch->Penalties(), con.batch->Multipliers());
+          problem_status_.data(), inner_reason, penalty_.data() + c * num_problems_,
+          con.batch->Multipliers());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       offset += rows;
     }
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out_.data(), 0, kNumOut * sizeof(float), stream));
+    control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
+        num_problems_, static_cast<int>(constraints_.size()), options_.constraint_tolerance,
+        options_.violation_decrease, options_.penalty_increase, options_.max_penalty, full_solve,
+        !real_time, at_cap_.data(), inner_reason, violation_.data(), prev_violation_.data(),
+        penalty_.data(), problem_status_.data(), d_out_.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
     if (real_time) {
       // No read-back: the budget is fixed; penalties go back to the batches on the device.
       if (!last) ScatterPenalties(stream, constraints_, penalty_, num_problems_);
