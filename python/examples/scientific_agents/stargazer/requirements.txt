@@ -1,0 +1,10 @@
+numpy>=1.26
+scipy>=1.11
+astropy>=6.0
+rebound>=4.0
+warp-lang>=1.10
+requests>=2.31
+certifi>=2026.10.19
+certifi>=2026.10.19
+openai>=1.40
+pydantic>=2.7

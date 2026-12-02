@@ -18,6 +18,7 @@ renders of large problems ([gallery](#gallery-large-problems-one-iteration-per-f
 | [`robot_custom_objective.py`](#custom-kinematic-objectives-robot_custom_objectivepy) | A Warp look-at factor, SE(3) clearance and a table halfspace on a robot arm's links (`LinkFrameFactorBatch` views), 512 problems with joint limits | - |
 | [`tartan_vio.py`](#visual-inertial-odometry-with-ransac-on-tartanground) | RGB-D inertial odometry on TartanGround with injected outliers: IMU factor + RANSAC | data, OpenCV, Rerun |
 | [`supermarket_drones.py`](#a-drone-fleet-in-a-supermarket-batched-mpc) | A fleet of quadrotors in a real store with walking shoppers: batched MPC | data, SciPy, Rerun |
+| [`scientific_agents/`](#scientific-agent-harnesses-scientific_agents) | LLM + `pycunls` scientific discovery harnesses ([Stargazer exoplanet RV](scientific_agents/stargazer/README.md)) | task data, OpenAI endpoint |
 
 The C++ counterparts are in [`examples/`](../../examples) at the repository root.
 
@@ -317,6 +318,17 @@ python supermarket_drones.py --env dataset/tartan_ground/Supermarket --spawn \
 The first run fuses the map (about a minute) and caches it as `fused_map.npz` in the
 environment folder (`--map` to choose the file). Guides: [MPC](../../docs/sphinx/mpc.rst),
 [Constraints](../../docs/sphinx/constraints.rst).
+
+## Scientific agent harnesses (`scientific_agents/`)
+
+End-to-end LLM hypothesis-search loops backed by batched `pycunls` GPU solvers, analytic Warp
+Jacobians, and persistent candidate ledgers ([`scientific_agents/README.md`](scientific_agents/README.md)):
+
+- **[Stargazer exoplanet RV inference](scientific_agents/stargazer/README.md)**: discovers planet
+  multiplicity and jointly fits multi-planet Keplerian orbits plus multi-instrument offsets using
+  an analytic `WarpFactorBatch`, `VectorStateBatch`, and `Problem.set_problem_partition`. Raises
+  local Nemotron 30B official solve rates from **4.4% to 28.3% (6.4×)** across 360 episodes
+  (**78.3%** on Easy tasks) with zero execution errors.
 
 ## Gallery: large problems, one iteration per frame
 

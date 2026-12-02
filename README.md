@@ -53,7 +53,10 @@ than Ceres, GTSAM and g2o.<sup>1</sup>
   **C++ (`cunls`)**: shared or static library, x86_64 and Jetson.
 - **Agent-ready**: problems are checked before solving, every result carries a
   `termination_reason` and a `message` with the fix, and `python -m pycunls guide` prints the
-  [agent guide](python/pycunls/AGENT_GUIDE.md) shipped in the wheel.
+  [agent guide](python/pycunls/AGENT_GUIDE.md) shipped in the wheel. End-to-end scientific agent
+  harness examples live in [`scientific_agents`](python/examples/scientific_agents/README.md)
+  (starting with [Stargazer exoplanet RV discovery](python/examples/scientific_agents/stargazer/README.md),
+  lifting local Nemotron 30B solve rates by **6×**, with results close to proprietary models).
 
 ## Features
 
@@ -130,7 +133,9 @@ an **active count** that starts at zero (`set_num_active_states` / `set_num_acti
 ## More
 
 - [Python examples](python/examples/README.md) (fitting, pose graphs, bundle adjustment, RANSAC
-  PnP, visual-inertial odometry, batched MPC of a drone fleet) and
+  PnP, visual-inertial odometry, batched MPC of a drone fleet, and
+  [scientific agent harnesses](python/examples/scientific_agents/README.md) such as
+  [Stargazer](python/examples/scientific_agents/stargazer/README.md)) and
   [C++ examples](examples/README.md).
 - [Documentation](docs/sphinx/index.rst) (build: `python -m sphinx -b html docs/sphinx
   docs/sphinx/_build`), [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) for the
