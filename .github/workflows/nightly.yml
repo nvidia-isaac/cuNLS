@@ -185,6 +185,9 @@ jobs:
             tar czf "release-assets/${NAME}.tar.gz" -C "$dir" .
           done
 
+          # cuNLSDx: header-only sources and docs, one archive for every platform.
+          ./scripts/package_cunlsdx.sh release-assets
+
           for dir in artifacts/pycunls-*; do
             [ -d "$dir" ] || continue
             for whl in "$dir"/*.whl; do

@@ -64,10 +64,13 @@ jobs:
         with:
           name: pypi-manifest
           path: .
+      # cuNLSDx: header-only sources and docs, one archive attached next to the wheels.
+      - run: ./scripts/package_cunlsdx.sh cunlsdx-archive
       - run: bash scripts/release_pycunls.sh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: nvidia-isaac/cuNLS
+          EXTRA_ASSET_DIR: cunlsdx-archive
 
   pypi-prepare:
     if: github.repository == 'nvidia-isaac/cuNLS' && startsWith(github.ref, 'refs/tags/v')

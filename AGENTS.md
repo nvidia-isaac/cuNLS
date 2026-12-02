@@ -78,7 +78,8 @@ CI runs the same four commands, parameterized by `CUDA_VERSION` / `UBUNTU_VERSIO
   build args, not runner labels.
 - Artifacts move through the filesystem within a job; upload / download only across jobs.
   Nightlies publish a dated release (`nightly-YYYY-MM-DD`) with, per matrix entry, one C++
-  tarball (shared + static), a wheel and JUnit XMLs.
+  tarball (shared + static), a wheel and JUnit XMLs, plus one `cunlsdx-<version>.tar.gz`
+  (cuNLSDx sources and docs, `scripts/package_cunlsdx.sh`); tagged releases attach it too.
 - Containers mount the output directory at `/cunls_install` (CTest files embed absolute paths)
   and the source read-only at `/cunls`. Shared and static builds install to `$OUTPUT/shared` and
   `$OUTPUT/static` (one install prefix would overwrite the CMake targets file).
