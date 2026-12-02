@@ -106,87 +106,104 @@ An episode succeeds officially if and only if **all four checks pass simultaneou
 
 ### 2.1 From an Orbital Hypothesis to Whitened Residuals
 
-Suppose the agent proposes a candidate system with $n \in \lbrace 0, \dots, 7\rbrace$ planets on a dataset with $N$ observations across $J \in \lbrace 1, \dots, 6\rbrace$ instruments. We assemble a continuous Euclidean state vector $\theta \in \mathbb{R}^{5n + J}$ containing five regular orbital coordinates $q_p \in \mathbb{R}^5$ per planet and one velocity offset $\gamma_j \in \mathbb{R}$ (in $\mathrm{m/s}$) per instrument:
+Suppose the agent proposes a candidate system with $n \in \lbrace 0, \dots, 7\rbrace$ planets on a dataset with $N$ observations across $J \in \lbrace 1, \dots, 6\rbrace$ instruments. Packing five regular orbital coordinates $q_p \in \mathbb{R}^5$ per planet alongside one velocity zero point $\gamma_j \in \mathbb{R}$ per instrument into a single unconstrained state $\theta \in \mathbb{R}^{5n + J}$ (with reference epoch fixed at $t_0 = t_1$ and reported uncertainties $\sigma_i \gt 0$ held fixed), cuNLS solves the joint weighted nonlinear least-squares problem:
 
 $$
-\theta = (q_1, \dots, q_n, \gamma_1, \dots, \gamma_J)^\top \in \mathbb{R}^d, \qquad d = 5n + J.
+\min_{\theta \in \mathbb{R}^{5n + J}} \quad L(\theta) = \frac{1}{2} \sum_{i=1}^{N} r_i(\theta)^2, \qquad r_i(\theta) = \frac{\gamma_{j(i)} + \sum_{p=1}^{n} V(t_i - t_0; q_p) - y_i}{\sigma_i}.
 $$
+
+<details>
+<summary><strong>Click to expand: State vector layout, forward model definitions, and Stargazer task sizing</strong></summary>
+
+We assemble the continuous Euclidean state vector $\theta \in \mathbb{R}^d$ ($d = 5n + J$) as
+
+<div align="center">
+
+$$\theta = (q_1, \dots, q_n, \gamma_1, \dots, \gamma_J)^\top \in \mathbb{R}^d, \qquad d = 5n + J.$$
+
+</div>
 
 Fixing the reference epoch at the first observation timestamp $t_0 = t_1$, the predicted radial velocity $\widehat{y}_i(\theta)$ and uncertainty-whitened scalar residual $r_i(\theta)$ at observation $i \in \lbrace 1, \dots, N\rbrace$ are
 
-$$
-\widehat{y}_i(\theta) = \gamma_{j(i)} + \sum_{p=1}^{n} V(t_i - t_0; q_p), \qquad r_i(\theta) = \frac{\widehat{y}_i(\theta) - y_i}{\sigma_i},
-$$
+<div align="center">
 
-where $V(\Delta t; q_p)$ is planet $p$'s Keplerian RV contribution at elapsed time $\Delta t = t_i - t_0$, and the reported uncertainties $\sigma_i \gt 0$ are held fixed. cuNLS minimizes the weighted nonlinear least-squares objective:
+$$\widehat{y} _{i}(\theta) = \gamma _{j(i)} + \sum _{p=1}^{n} V(t_i - t_0; q_p), \qquad r_i(\theta) = \frac{\widehat{y} _{i}(\theta) - y_i}{\sigma_i},$$
 
-$$
-\min_{\theta \in \mathbb{R}^{5n + J}} \quad L(\theta) = \frac{1}{2} \sum_{i=1}^{N} r_i(\theta)^2.
-$$
+</div>
+
+where $V(\Delta t; q_p)$ is planet $p$'s Keplerian RV contribution at elapsed time $\Delta t = t_i - t_0$.
 
 **Concrete sizing on Stargazer tasks:**
 * **`seed96_diff3` ($N = 75$ observations, $J = 1$ instrument):** A 1-planet hypothesis has $d = 6$ parameters; a 2-planet hypothesis has $d = 11$. Escalating from 1 to 2 planets requires **jointly optimizing all 11 parameters** - fitting a second 1-planet curve to the raw data or frozen residuals leaves the outer period biased.
 * **`real_001` / 51 Peg ($N = 639$ observations, $J = 6$ instruments):** Even a 1-planet model has $d = 5(1) + 6 = 11$ coupled parameters because all six spectrograph zero points must be solved alongside the orbit.
 * **Maximum supported layout ($n = 7$ planets, $J = 6$ instruments):** $d = 41$ parameters per restart.
 
+</details>
+
 ### 2.2 Nonsingular Orbital Coordinates (Regular at $e = 0$)
 
-Optimizing standard Keplerian elements $(P, K, e, \omega, M_0)$ directly fails near circular orbits ($e \to 0$): the argument of periastron $\omega$ becomes undefined, creating a coordinate singularity and rank-deficient Jacobians precisely where circular warm-starts begin. It also requires positivity constraints on $P, K$ and box bounds $0 \le e \lt 1$.
-
-To make every state unconstrained in $\mathbb{R}^5$ and smooth at $e = 0$, each planet is parameterized by
+Optimizing standard Keplerian elements $(P, K, e, \omega, M_0)$ directly fails near circular orbits ($e \to 0$), where the argument of periastron $\omega$ becomes undefined and Jacobians lose rank right where circular warm-starts begin. Instead, each planet is parameterized by unconstrained log-scales $(\ell_P, \ell_K)$, bounded Poincaré disk coordinates $(u, v) \mapsto (h, k) = (e\cos\omega, e\sin\omega)$ inside $e \lt e_{\max} = 0.8$, and mean longitude $\lambda_0 = \omega + M_0$, yielding a smooth radial-velocity law everywhere including $e = 0$:
 
 $$
-q_p = (\ell_P, \ell_K, u, v, \lambda_0)^\top \in \mathbb{R}^5,
+q_p = (\ell_P, \ell_K, u, v, \lambda_0)^\top \in \mathbb{R}^5 \quad \Longrightarrow \quad V(\Delta t; q_p) = K \left(\frac{C}{D} + h\right),
 $$
 
-defined as follows:
+where $F = E + \omega$ solves the nonsingular eccentric-longitude Kepler equation $F - h \sin F + k \cos F = \lambda(\Delta t)$ without ever referencing $\omega$ separately, and $D = 1 - h\cos F - k\sin F \gt 0.2$.
+
+<details>
+<summary><strong>Click to expand: Coordinate transformations, eccentric-longitude Kepler equation, and RV scalars (Steps 1-4)</strong></summary>
 
 **1. Guarded log-period and log-semi-amplitude.** With $\tilde{\ell}_P = \mathrm{clip}(\ell_P, -20, 20)$ and $\tilde{\ell}_K = \mathrm{clip}(\ell_K, -20, 20)$ acting as numerical `float32`/`float64` overflow guards,
 
-$$
-P = \exp(\tilde{\ell}_P) \quad\text{[days]}, \qquad K = \exp(\tilde{\ell}_K) \quad\text{[m/s]}.
-$$
+<div align="center">
+
+$$P = \exp(\tilde{\ell}_P) \quad\text{[days]}, \qquad K = \exp(\tilde{\ell}_K) \quad\text{[m/s]}.$$
+
+</div>
 
 Any solution touching $\vert \ell_P \vert \ge 20$ or $\vert \ell_K \vert \ge 20$ is flagged with an `overflow_guard_hit` warning rather than treated as a clean fit.
 
 **2. Smooth disk map for the eccentricity vector.** Let $z = (u, v)^\top \in \mathbb{R}^2$ and $\rho = \sqrt{u^2 + v^2}$. We map $\mathbb{R}^2$ smoothly onto the open disk of radius $e_{\max} = 0.8$ via
 
-$$
-\begin{pmatrix} h \cr k \end{pmatrix} = g(\rho) \begin{pmatrix} u \cr v \end{pmatrix}, \qquad g(\rho) = e_{\max}\thinspace\frac{\tanh \rho}{\rho}, \qquad e_{\max} = 0.8,
-$$
+<div align="center">
+
+$$(h, k)^\top = g(\rho)\thinspace (u, v)^\top, \qquad g(\rho) = e_{\max}\thinspace\frac{\tanh \rho}{\rho}, \qquad e_{\max} = 0.8,$$
+
+</div>
 
 where $(h, k) = (e \cos \omega, e \sin \omega)$ are the Poincaré eccentricity components and $e = \sqrt{h^2 + k^2} = e_{\max} \tanh \rho \lt 0.8$. Near the origin ($\rho \lt 10^{-4}$ in `float32`, $\rho \lt 10^{-5}$ in `float64`), $g(\rho)$ is evaluated via its analytic Taylor series $e_{\max}\bigl(1 - \frac{\rho^2}{3} + \frac{2\rho^4}{15}\bigr)$, giving a well-conditioned identity Jacobian $e_{\max} I_2$ right at circular orbits ($u = v = 0$). Capping eccentricity at $e_{\max} = 0.8$ keeps Kepler's equation uniformly well-conditioned on GPU hardware, at the deliberate cost of excluding extreme $e \ge 0.8$ orbits.
 
 **3. Eccentric-longitude Kepler equation.** Here $\lambda_0 = \omega + M_0$ (in radians) is the **mean longitude** at epoch $t_0$. At elapsed time $\Delta t = t - t_0$, the mean longitude is
 
-$$
-\lambda(\Delta t) = \lambda_0 + \frac{2\pi\thinspace\Delta t}{P}.
-$$
+<div align="center">
+
+$$\lambda(\Delta t) = \lambda_0 + \frac{2\pi\thinspace\Delta t}{P}.$$
+
+</div>
 
 Defining the **eccentric longitude** $F = E + \omega$, the trigonometric identity $h \sin F - k \cos F = e \cos\omega \sin(E + \omega) - e \sin\omega \cos(E + \omega) = e \sin E$ transforms Kepler's equation $E - e \sin E = M$ into the nonsingular implicit equation
 
-$$
-F - h \sin F + k \cos F = \lambda(\Delta t),
-$$
+<div align="center">
+
+$$F - h \sin F + k \cos F = \lambda(\Delta t),$$
+
+</div>
 
 which never references $\omega$ separately. After wrapping $\tilde{\lambda} = \mathrm{rem}(\lambda(\Delta t), 2\pi) \in [-\pi, \pi]$, the unique root $F \in [\tilde{\lambda} - e, \tilde{\lambda} + e]$ is found via safeguarded Newton–bisection (falling back to midpoint bisection whenever a Newton step leaves the bracket; up to 40 iterations to tolerance $2 \times 10^{-7}$ in `float32` on GPU, and 64 iterations to $2 \times 10^{-14}$ in `float64` on CPU).
 
 **4. Singularity-free Keplerian RV evaluation.** Writing $c = \cos F$, $s = \sin F$, and introducing the auxiliary scalars
 
-$$
-\begin{aligned}
-b &= \sqrt{1 - h^2 - k^2}, & \beta &= \frac{1}{1 + b}, & a_1 &= 1 - \beta k^2, & a_2 &= \beta h k, \\
-C &= a_1 c + a_2 s - h, & D &= 1 - h c - k s,
-\end{aligned}
-$$
+<div align="center">
 
-standard elliptic-motion identities express $\cos(\nu + \omega) = C / D$, so planet $p$'s radial velocity is simply
+$$b = \sqrt{1 - h^2 - k^2}, \qquad \beta = \frac{1}{1 + b}, \qquad a_1 = 1 - \beta k^2, \qquad a_2 = \beta h k,$$
 
-$$
-V(\Delta t; q_p) = K \left(\frac{C}{D} + h\right).
-$$
+$$C = a_1 c + a_2 s - h, \qquad D = 1 - h c - k s,$$
 
-At circular orbits ($h = k = 0$), $\beta = \frac{1}{2}$, $a_1 = 1$, $a_2 = 0$, $D = 1$, $F = \lambda$, and $V$ reduces smoothly to $K \cos \lambda(\Delta t)$. Because $e \lt 0.8$, the denominator satisfies $D \ge 1 - e \gt 0.2$ everywhere, preventing division-by-zero instabilities in both forward evaluation and differentiation.
+</div>
+
+standard elliptic-motion identities express $\cos(\nu + \omega) = C / D$, so planet $p$'s radial velocity is simply $V(\Delta t; q_p) = K (C / D + h)$. At circular orbits ($h = k = 0$), $\beta = \frac{1}{2}$, $a_1 = 1$, $a_2 = 0$, $D = 1$, $F = \lambda$, and $V$ reduces smoothly to $K \cos \lambda(\Delta t)$. Because $e \lt 0.8$, the denominator satisfies $D \ge 1 - e \gt 0.2$ everywhere, preventing division-by-zero instabilities in both forward evaluation and differentiation.
+
+</details>
 
 ### 2.3 Analytic CUDA Jacobians and Partitioned GPU Optimization
 
@@ -196,96 +213,127 @@ At circular orbits ($h = k = 0$), $\beta = \frac{1}{2}$, $a_1 = 1$, $a_2 = 0$, $
 
 **Figure 1.** Numerical pipeline inside a single `fit_rv_candidates` call: weighted linear circular warm-start and multi-start perturbation (Stage A), regular nonsingular coordinates (Stage B), batched partitioned Levenberg–Marquardt optimization in `pycunls` on the GPU (Stage C), and exact `float64` rescoring with automatic residual peak extraction (Stage D).
 
-Rather than relying on finite differences over an iterative root-finder, the CUDA factor kernel differentiates the implicit Kepler equation analytically in closed form:
+Rather than relying on finite differences over an iterative root-finder, a single `pycunls.warp.WarpFactorBatch` kernel differentiates the implicit Kepler equation analytically in closed form across all $B \times N$ observation-restart pairs simultaneously. Packing all $B \in [1, 64]$ starting vectors into one `VectorStateBatch` and calling `Problem.set_problem_partition(B, [problem_ids])` decomposes the GPU solve into $B$ **independent Levenberg–Marquardt subproblems**:
+
+$$
+L_{\mathrm{batch}}\bigl(\theta^{(1)}, \dots, \theta^{(B)}\bigr) = \sum_{b=1}^{B} L\bigl(\theta^{(b)}\bigr), \qquad \bigl(J_b^\top J_b + \lambda_b D_b\bigr)\delta_b = -J_b^\top r_b,
+$$
+
+so each restart $b$ maintains its own trust-region damping $\lambda_b$, step acceptance, and `TerminationReason` without cross-talk from ill-conditioned starts.
+
+<details>
+<summary><strong>Click to expand: Closed-form analytic CUDA Jacobians and partitioned solver configuration</strong></summary>
 
 **1. Eccentricity disk Jacobian.** With $z = (u, v)^\top$, the $2 \times 2$ derivative of $(h, k)$ with respect to $(u, v)$ is
 
-$$
-\begin{aligned}
-\frac{\partial(h, k)}{\partial(u, v)} &= g(\rho)\thinspace I_2 + g_{\mathrm{rad}}(\rho)\thinspace z z^\top, \\
-g_{\mathrm{rad}}(\rho) &= \frac{g'(\rho)}{\rho} = e_{\max}\thinspace\frac{\rho(1 - \tanh^2\rho) - \tanh\rho}{\rho^3},
-\end{aligned}
-$$
+<div align="center">
+
+$$\frac{\partial(h, k)}{\partial(u, v)} = g(\rho)\thinspace I_2 + g_{\mathrm{rad}}(\rho)\thinspace z z^\top, \qquad g_{\mathrm{rad}}(\rho) = \frac{g'(\rho)}{\rho} = e_{\max}\thinspace\frac{\rho(1 - \tanh^2\rho) - \tanh\rho}{\rho^3},$$
+
+</div>
 
 using the smooth Taylor expansion $g_{\mathrm{rad}}(\rho) \approx e_{\max}\bigl(-\frac{2}{3} + \frac{8\rho^2}{15}\bigr)$ near $\rho = 0$.
 
 **2. Implicit differentiation of eccentric longitude $F$.** Differentiating $F - h \sin F + k \cos F = \lambda(\Delta t)$ yields
 
-$$
-dF = \frac{d\lambda + s\thinspace dh - c\thinspace dk}{D}, \qquad d\lambda = d\lambda_0 - \mathbf{1}[\vert \ell_P \vert \lt 20]\thinspace\frac{2\pi\thinspace\Delta t}{P}\thinspace d\ell_P.
-$$
+<div align="center">
+
+$$dF = \frac{d\lambda + s\thinspace dh - c\thinspace dk}{D}, \qquad d\lambda = d\lambda_0 - \mathbf{1}[\vert \ell_P \vert \lt 20]\thinspace\frac{2\pi\thinspace\Delta t}{P}\thinspace d\ell_P.$$
+
+</div>
 
 **3. Chain rule for $V(\Delta t; q_p)$ and whitened residuals.** Propagating differentials through $\beta, a_1, a_2, C,$ and $D$ gives
 
-$$
-\begin{aligned}
-d\beta &= \frac{\beta^2}{b}(h\thinspace dh + k\thinspace dk), \qquad da_1 = -k^2\thinspace d\beta - 2\beta k\thinspace dk, \qquad da_2 = h k\thinspace d\beta + \beta(k\thinspace dh + h\thinspace dk), \\
-dC &= c\thinspace da_1 + s\thinspace da_2 + (-a_1 s + a_2 c)\thinspace dF - dh, \qquad dD = -c\thinspace dh - s\thinspace dk + (h s - k c)\thinspace dF, \\
-dV &= \mathbf{1}[\vert \ell_K \vert \lt 20]\thinspace V\thinspace d\ell_K + K\left(\frac{D\thinspace dC - C\thinspace dD}{D^2} + dh\right).
-\end{aligned}
-$$
+<div align="center">
+
+$$d\beta = \frac{\beta^2}{b}(h\thinspace dh + k\thinspace dk), \qquad da_1 = -k^2\thinspace d\beta - 2\beta k\thinspace dk, \qquad da_2 = h k\thinspace d\beta + \beta(k\thinspace dh + h\thinspace dk),$$
+
+$$dC = c\thinspace da_1 + s\thinspace da_2 + (-a_1 s + a_2 c)\thinspace dF - dh, \qquad dD = -c\thinspace dh - s\thinspace dk + (h s - k c)\thinspace dF,$$
+
+$$dV = \mathbf{1}[\vert \ell_K \vert \lt 20]\thinspace V\thinspace d\ell_K + K\left(\frac{D\thinspace dC - C\thinspace dD}{D^2} + dh\right).$$
+
+</div>
 
 Dividing by $\sigma_i$ produces the exact whitened residual gradient $\frac{\partial r_i}{\partial q_p} = \frac{1}{\sigma_i}\frac{\partial V(t_i - t_0; q_p)}{\partial q_p}$, while the instrument-offset derivatives are simply $\frac{\partial r_i}{\partial \gamma_j} = \frac{1}{\sigma_i}\mathbf{1}[j(i) = j]$.
 
-**How `pycunls` executes $B$ multi-start restarts in one GPU solve:**
-For a fixed candidate period list of length $n$ and restart count $B \in [1, 64]$, all $B$ starting vectors $\lbrace \theta^{(b)}\rbrace_{b=1}^{B} \subset \mathbb{R}^{5n + J}$ are packed into a single `StateBatch` (`pycunls.VectorStateBatch(states_gpu, B, dim=5*n + J)`). A single `pycunls.warp.WarpFactorBatch` evaluates all $B \times N$ scalar residuals and $(5n + J)$-dimensional Jacobians in one coalesced `float32` NVIDIA Warp GPU kernel.
+**Partitioned `pycunls` batch execution:** For a fixed candidate period list of length $n$ and restart count $B \in [1, 64]$, all $B$ starting vectors $\lbrace \theta^{(b)}\rbrace_{b=1}^{B} \subset \mathbb{R}^{5n + J}$ are packed into `pycunls.VectorStateBatch(states_gpu, B, dim=5*n + J)` and solved via `pycunls.LevenbergMarquardtMinimizer` (`max_num_iterations = 80`, `state_tolerance = 1e-6`, `cost_tolerance = 1e-8`). When an agent requests multiple candidate models with *different* planet counts in one tool call, each candidate runs its own $B$-restart GPU batch.
 
-Crucially, `Problem.set_problem_partition(B, [problem_ids])` decomposes the batch objective
-
-$$
-L_{\mathrm{batch}}\bigl(\theta^{(1)}, \dots, \theta^{(B)}\bigr) = \sum_{b=1}^{B} L\bigl(\theta^{(b)}\bigr)
-$$
-
-into $B$ **independent subproblems** inside `pycunls.LevenbergMarquardtMinimizer`. Each restart $b$ maintains its own damped normal system $(J_b^\top J_b + \lambda_b D_b)\delta_b = -J_b^\top r_b$, its own step acceptance/rejection logic, and its own per-subproblem `TerminationReason` (`max_num_iterations = 80`, `state_tolerance = 1e-6`, `cost_tolerance = 1e-8`). Thus, an ill-conditioned trial start that hits high damping never slows down or corrupts well-behaved starts in the same GPU batch. (When an agent requests multiple candidate models with *different* planet counts in one tool call, each candidate runs its own $B$-restart GPU batch.)
+</details>
 
 ### 2.4 Linear Circular Initialization and Multi-Start Perturbations
 
-Given a candidate period vector $(P_1, \dots, P_n)$, we first solve an exact weighted linear least-squares problem for circular-orbit harmonic amplitudes $(A_p, B_p)$ and instrument zero points $(\gamma_1, \dots, \gamma_J)$:
+Given a candidate period vector $(P_1, \dots, P_n)$, we first solve a weighted linear least-squares problem ($w_i = 1/\sigma_i$) for circular harmonic amplitudes $(A_p, B_p)$ and instrument offsets $\gamma_j^{(0)}$ to construct a deterministic circular warm-start $\theta^{(0)}$, then generate $B - 1$ perturbed starts around $\theta^{(0)}$ to explore local period curvature and eccentric basins:
 
 $$
-y_i \approx \sum_{p=1}^{n} \bigl(A_p \cos \phi_{ip} + B_p \sin \phi_{ip}\bigr) + \gamma_{j(i)}, \qquad \phi_{ip} = \frac{2\pi(t_i - t_0)}{P_p},
+q_p^{(0)} = \left(\ln P_p, \thinspace \ln \max\left(\sqrt{A_p^2 + B_p^2}, 0.1\right), \thinspace 0, \thinspace 0, \thinspace \mathrm{atan2}(-B_p, A_p)\right)^\top.
 $$
 
-weighted by $w_i = 1/\sigma_i$. Using $A_p \cos \phi + B_p \sin \phi = \sqrt{A_p^2 + B_p^2}\cos(\phi + \lambda_{0,p})$ with $\lambda_{0,p} = \mathrm{atan2}(-B_p, A_p)$, the baseline circular state $\theta^{(0)}$ sets
+Note that $\pm 1.5$% period perturbations refine local period curvature and eccentricity trade-offs; they are **not** a global period search and will not jump from a wrong daily alias to the true period automatically.
 
-$$
-\begin{aligned}
-\ell_{P,p}^{(0)} &= \ln P_p, \qquad \ell_{K,p}^{(0)} = \ln \max\left(\sqrt{A_p^2 + B_p^2}, 0.1\right), \\
-u_p^{(0)} &= 0, \qquad v_p^{(0)} = 0, \qquad \lambda_{0,p}^{(0)} = \mathrm{atan2}(-B_p, A_p),
-\end{aligned}
-$$
+<details>
+<summary><strong>Click to expand: Harmonic linear regression model and multi-start perturbation distributions</strong></summary>
+
+At fixed candidate periods $(P_1, \dots, P_n)$, the circular-orbit model is linear in $(A_p, B_p)$ and $(\gamma_1, \dots, \gamma_J)$:
+
+<div align="center">
+
+$$y_i \approx \sum_{p=1}^{n} \bigl(A_p \cos \phi_{ip} + B_p \sin \phi_{ip}\bigr) + \gamma_{j(i)}, \qquad \phi_{ip} = \frac{2\pi(t_i - t_0)}{P_p}.$$
+
+</div>
+
+Using $A_p \cos \phi + B_p \sin \phi = \sqrt{A_p^2 + B_p^2}\cos(\phi + \lambda_{0,p})$ with $\lambda_{0,p} = \mathrm{atan2}(-B_p, A_p)$, the baseline circular state $\theta^{(0)}$ sets
+
+<div align="center">
+
+$$\ell_{P,p}^{(0)} = \ln P_p, \qquad \ell_{K,p}^{(0)} = \ln \max\left(\sqrt{A_p^2 + B_p^2}, 0.1\right), \qquad u_p^{(0)} = 0, \qquad v_p^{(0)} = 0, \qquad \lambda_{0,p}^{(0)} = \mathrm{atan2}(-B_p, A_p),$$
+
+</div>
 
 retaining the linear-least-squares offsets $\gamma_j^{(0)}$. The $0.1\text{ m/s}$ amplitude floor prevents $\ln K_p^{(0)}$ from diverging if a proposed period initially has near-zero harmonic projection.
 
 * **Restart $b = 0$** optimizes directly from $\theta^{(0)}$.
 * **Restarts $b = 1, \dots, B - 1$** explore nearby basins and nonzero eccentricities by adding zero-mean Gaussian perturbations per planet: $\Delta \ell_P \sim \mathcal{N}(0, 0.015^2)$, $\Delta \ell_K \sim \mathcal{N}(0, 0.10^2)$, $(u, v) \sim \mathcal{N}(0, 0.18^2 I_2)$, and $\Delta \lambda_0 \sim \mathcal{N}(0, 0.15^2)$, seeded deterministically via a SHA-256 hash of the public observations, proposed periods, and $B$.
 
-Note that $\pm 1.5$% period perturbations refine local period curvature and eccentricity trade-offs; they are **not** a global period search and will not jump from a wrong daily alias to the true period automatically.
+</details>
 
 ### 2.5 `float64` Rescoring, Model Comparison, and Physical Orbit Decoding
 
-GPU optimization runs in `float32` for throughput, after which every returned restart $\theta^{(b)}$ is rescored in `float64` on the CPU using the exact reference evaluator (`cunls_stargazer/kepler.py`):
+GPU optimization runs in `float32` for throughput, after which every returned restart $\theta^{(b)}$ is rescored in `float64` on the CPU (`cunls_stargazer/kepler.py`). The best in-domain restart is saved under a persistent identifier (`cunls-fit-k`) by exact Gaussian **Bayesian Information Criterion (BIC)** and decoded into Stargazer's physical `submit_action` schema upon submission:
 
 $$
-\begin{aligned}
-\chi^2 &= \sum_{i=1}^{N} r_i^2, \qquad -2 \ln \widehat{\mathcal{L}} = \chi^2 + \sum_{i=1}^{N} \ln(2\pi \sigma_i^2), \\
-\mathrm{BIC} &= -2 \ln \widehat{\mathcal{L}} + (5n + J)\ln N,
-\end{aligned}
+\mathrm{BIC} = \chi^2 + \sum_{i=1}^{N} \ln(2\pi \sigma_i^2) + (5n + J)\ln N, \qquad \chi^2 = \sum_{i=1}^{N} r_i^2.
 $$
 
-alongside the unweighted residual $\mathrm{RMS} = \sqrt{\frac{1}{N}\sum_{i=1}^{N}(y_i - \widehat{y}_i)^2}$ and the numerical rank of the whitened $(N \times d)$ Jacobian $J_r$ (emitting `rank_deficient` if $\mathrm{rank}(J_r) \lt 5n + J$). The zero-planet null baseline (`public-null-0`) uses the exact closed-form weighted instrument means:
+<details>
+<summary><strong>Click to expand: Log-likelihood, closed-form null baseline, rank diagnostics, and mass decoding</strong></summary>
 
-$$
-\widehat{\gamma}_j^{\mathrm{null}} = \frac{\sum_{i : j(i) = j} y_i / \sigma_i^2}{\sum_{i : j(i) = j} 1 / \sigma_i^2}.
-$$
+From the `float64` whitened residuals $r_i$, we evaluate the Gaussian log-likelihood and BIC:
 
-The restart achieving the minimum `float64` BIC is saved under a persistent identifier (`cunls-fit-k`). When the agent later submits `cunls-fit-k`, each planet's fitted state $q_p$ is decoded to Stargazer's physical `submit_action` schema via the standard small-planet mass relation ($m_p \ll M_\star$):
+<div align="center">
 
-$$
-\frac{m \sin i}{M_{\mathrm{Jup}}} = \frac{K}{28.4329\thinspace\mathrm{m/s}} \sqrt{1 - e^2} \left(\frac{M_\star}{M_\odot}\right)^{2/3} \left(\frac{P}{365.25\thinspace\mathrm{d}}\right)^{1/3},
-$$
+$$\chi^2 = \sum_{i=1}^{N} r_i^2, \qquad -2 \ln \widehat{\mathcal{L}} = \chi^2 + \sum_{i=1}^{N} \ln(2\pi \sigma_i^2), \qquad \mathrm{BIC} = -2 \ln \widehat{\mathcal{L}} + (5n + J)\ln N,$$
+
+</div>
+
+alongside the unweighted residual $\mathrm{RMS} = \sqrt{\frac{1}{N}\sum_{i=1}^{N}(y_i - \widehat{y}_i)^2}$ and the numerical rank of the whitened $(N \times d)$ Jacobian $J_r$ (emitting `rank_deficient` if $\mathrm{rank}(J_r) \lt 5n + J$, or `period_below_native_floor` if any planet lands at $P \le 0.5\text{ d}$). The zero-planet null baseline (`public-null-0`) uses the exact closed-form weighted instrument means:
+
+<div align="center">
+
+$$\widehat{\gamma} _{j}^{\mathrm{null}} = \frac{\sum _{i : j(i) = j} y_i / \sigma_i^2}{\sum _{i : j(i) = j} 1 / \sigma_i^2}.$$
+
+</div>
+
+When the agent later submits `cunls-fit-k`, each planet's fitted state $q_p$ is decoded to Stargazer's physical `submit_action` schema via the standard small-planet mass relation ($m_p \ll M_\star$):
+
+<div align="center">
+
+$$\frac{m \sin i}{M_{\mathrm{Jup}}} = \frac{K}{28.4329\thinspace\mathrm{m/s}} \sqrt{1 - e^2} \left(\frac{M_\star}{M_\odot}\right)^{2/3} \left(\frac{P}{365.25\thinspace\mathrm{d}}\right)^{1/3},$$
+
+</div>
 
 with $\omega = \mathrm{atan2}(k, h) \bmod 2\pi$, mean longitude $\ell = \lambda_0 \bmod 2\pi$ referenced to $t_0 = t_1$, and $\Omega = i_{\mathrm{inc}} = 0$ (matching Stargazer's `rv_only` convention $\ell = \omega + M_0$ at $t_{\mathrm{ref}} = t_1$).
+
+</details>
 
 ---
 
