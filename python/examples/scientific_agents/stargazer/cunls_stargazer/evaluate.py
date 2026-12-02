@@ -7,28 +7,32 @@ Connects any OpenAI-compatible chat-completions server (such as a local vLLM ins
 ``nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16``) to the Stargazer benchmark environment and
 the in-process ``pycunls`` GPU orbital fitter.
 
-Example (single task smoke validation)::
+Example (360-episode full benchmark suite)::
 
     python -m cunls_stargazer.evaluate \\
         --stargazer-root /path/to/Stargazer \\
         --base-url http://127.0.0.1:10035/v1 \\
         --model nemotron3.5-lightning \\
-        --tasks seed96_diff3 seed26_diff5 \\
-        --runs 1 --seeds 42 \\
-        --output ./outputs/stargazer_smoke
+        --tier all --runs 3 --seeds 42 43 44 \\
+        --output ./outputs/stargazer_full
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 from datetime import datetime, timezone
+import hashlib
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.parse
 
 import numpy as np
 from openai.types.chat import ChatCompletion
@@ -36,6 +40,7 @@ import requests
 
 from cunls_stargazer.gpu_solver import RVSolverPool, verify_gpu_solver
 from cunls_stargazer.harness import (
+    HARNESS_NAME,
     SYSTEM_PROMPT,
     SafeSubmissionFeedback,
     StargazerHarness,
@@ -51,6 +56,7 @@ TIER_BUDGETS: Dict[str, Tuple[int, int, int]] = {
     "real": (900_000, 10, 1_500),
 }
 MAX_ISSUED_TOOLS = 20
+_DUMMY_API_KEYS = {"", "empty", "none", "token-local", "dummy", "local"}
 
 
 def _utc_now() -> str:
@@ -73,6 +79,44 @@ def _infer_tier(task_id: str, raw_json: Dict[str, Any]) -> str:
     if diff <= 6:
         return "medium"
     return "hard"
+
+
+def _is_loopback_host(hostname: Optional[str]) -> bool:
+    if not hostname:
+        return False
+    lowered = hostname.strip().lower()
+    if lowered == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_endpoint_security(base_url: str, api_key: str) -> None:
+    """Require HTTPS for real credentials or remote hosts; allow HTTP only on loopback with a dummy/empty key."""
+    parsed = urllib.parse.urlsplit(base_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            f"OpenAICompatibleClient: invalid base_url {base_url!r} (expected http(s)://host[:port]/...). "
+            "Fix: pass a valid HTTPS endpoint or loopback HTTP URL."
+        )
+    key_norm = (api_key or "").strip().lower()
+    is_dummy_key = key_norm in _DUMMY_API_KEYS
+    if scheme == "https":
+        return
+    if _is_loopback_host(parsed.hostname) and is_dummy_key:
+        return
+    raise ValueError(
+        f"OpenAICompatibleClient: refusing to use cleartext HTTP for {base_url!r} with a non-dummy API key "
+        "or remote host. Fix: use an https:// base URL for real credentials, or use loopback http://127.0.0.1 "
+        "with --api-key token-local (or empty)."
+    )
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{token}' is not allowed in tool arguments.")
 
 
 def discover_tasks(stargazer_root: Path) -> List[Dict[str, Any]]:
@@ -115,8 +159,15 @@ class EpisodeBudgetExceeded(RuntimeError):
     """Raised when an episode reaches its tool, token, or wall-clock limit."""
 
 
+class EpisodeAccountingError(RuntimeError):
+    """Raised when a chat provider omits or returns invalid token usage counters."""
+
+
 class OpenAICompatibleClient:
-    """Thin chat-completions client with Stargazer message trimming and strict token accounting."""
+    """Thin chat-completions client with Stargazer message trimming and strict token/deadline enforcement."""
+
+    CONNECT_TIMEOUT_SECONDS = 10.0
+    READ_INACTIVITY_TIMEOUT_SECONDS = 180.0
 
     def __init__(
         self,
@@ -132,6 +183,7 @@ class OpenAICompatibleClient:
         max_tokens: int = 8192,
         enable_thinking: bool = False,
     ) -> None:
+        _validate_endpoint_security(base_url, api_key)
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.api_key = api_key
@@ -149,15 +201,95 @@ class OpenAICompatibleClient:
         self.session = requests.Session()
         self.session.trust_env = False
 
-    def create(self, messages: List[Dict[str, Any]], tool_schemas: List[Dict[str, Any]]) -> ChatCompletion:
+    def _post_json_with_deadline(self, payload: Dict[str, Any], effective_deadline: float) -> Dict[str, Any]:
+        """Execute one non-redirected POST bounded by both inactivity timeouts and ``effective_deadline``."""
+        remaining = effective_deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise EpisodeBudgetExceeded("max_execution_time")
+
+        headers: Dict[str, str] = {}
+        if self.api_key and self.api_key.strip():
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        connect_timeout = min(self.CONNECT_TIMEOUT_SECONDS, remaining)
+        read_timeout = min(self.READ_INACTIVITY_TIMEOUT_SECONDS, remaining)
+
+        response: Optional[requests.Response] = None
+        deadline_tripped = threading.Event()
+
+        def _abort_on_deadline() -> None:
+            deadline_tripped.set()
+            if response is not None:
+                try:
+                    raw_obj = getattr(response, "raw", None)
+                    fp = getattr(raw_obj, "_fp", None)
+                    if fp is not None and hasattr(fp, "close"):
+                        fp.close()
+                except Exception:
+                    pass
+                try:
+                    response.close()
+                except Exception:
+                    pass
+
+        timer = threading.Timer(remaining, _abort_on_deadline)
+        timer.daemon = True
+        timer.start()
+        try:
+            response = self.session.post(
+                self.url,
+                json=payload,
+                headers=headers,
+                allow_redirects=False,
+                stream=True,
+                timeout=(connect_timeout, read_timeout),
+            )
+            if deadline_tripped.is_set() or time.monotonic() >= effective_deadline:
+                raise EpisodeBudgetExceeded("max_execution_time")
+            if 300 <= response.status_code < 400:
+                location = response.headers.get("Location", "<unspecified>")
+                raise RuntimeError(
+                    f"OpenAICompatibleClient.create: unexpected HTTP {response.status_code} redirect "
+                    f"to {location!r}; redirects are disabled to keep episode messages on the configured origin."
+                )
+            response.raise_for_status()
+
+            chunks: List[bytes] = []
+            for chunk in response.iter_content(chunk_size=65536):
+                if deadline_tripped.is_set() or time.monotonic() >= effective_deadline:
+                    raise EpisodeBudgetExceeded("max_execution_time")
+                if chunk:
+                    chunks.append(chunk)
+            if deadline_tripped.is_set() or time.monotonic() >= effective_deadline:
+                raise EpisodeBudgetExceeded("max_execution_time")
+            return json.loads(b"".join(chunks).decode("utf-8"))
+        except Exception as exc:
+            if deadline_tripped.is_set() or time.monotonic() >= effective_deadline:
+                raise EpisodeBudgetExceeded("max_execution_time") from exc
+            raise
+        finally:
+            timer.cancel()
+            if response is not None:
+                response.close()
+
+    def create(
+        self,
+        messages: List[Dict[str, Any]],
+        tool_schemas: List[Dict[str, Any]],
+        request_deadline: Optional[float] = None,
+    ) -> ChatCompletion:
         from stargazer.agents.tabular_agent import TabularRvAgent
 
         if self.issued_tools >= self.max_tools:
             raise EpisodeBudgetExceeded("max_tool_calls")
         if sum(self.usage.values()) >= self.token_limit - 1000:
             raise EpisodeBudgetExceeded("token_budget")
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0.0:
+        effective_deadline = (
+            min(self.deadline, float(request_deadline))
+            if request_deadline is not None
+            else self.deadline
+        )
+        if effective_deadline - time.monotonic() <= 0.0:
             raise EpisodeBudgetExceeded("max_execution_time")
 
         trimmed = TabularRvAgent._trim_message_history(None, copy.deepcopy(messages))
@@ -173,17 +305,30 @@ class OpenAICompatibleClient:
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
         }
         self.calls += 1
-        response = self.session.post(
-            self.url,
-            json=payload,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            timeout=(min(10.0, remaining), min(180.0, remaining)),
-        )
-        response.raise_for_status()
-        raw = response.json()
-        usage = raw.get("usage") or {}
-        self.usage["prompt_tokens"] += int(usage.get("prompt_tokens", 0) or 0)
-        self.usage["completion_tokens"] += int(usage.get("completion_tokens", 0) or 0)
+        raw = self._post_json_with_deadline(payload, effective_deadline)
+
+        usage = raw.get("usage")
+        if not isinstance(usage, dict):
+            raise EpisodeAccountingError(
+                "OpenAICompatibleClient.create: provider response omitted required 'usage' token counters."
+            )
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
+        if (
+            type(prompt_tokens) is not int
+            or type(completion_tokens) is not int
+            or prompt_tokens < 0
+            or completion_tokens < 0
+        ):
+            raise EpisodeAccountingError(
+                "OpenAICompatibleClient.create: invalid token usage counters "
+                f"(got prompt_tokens={prompt_tokens!r}, completion_tokens={completion_tokens!r})."
+            )
+        self.usage["prompt_tokens"] += prompt_tokens
+        self.usage["completion_tokens"] += completion_tokens
+
+        if sum(self.usage.values()) > self.token_limit:
+            raise EpisodeBudgetExceeded("token_budget")
 
         parsed = ChatCompletion.model_validate(raw)
         msg = parsed.choices[0].message
@@ -191,11 +336,7 @@ class OpenAICompatibleClient:
         allowed = self.max_tools - self.issued_tools
         if len(calls) > allowed:
             msg.tool_calls = calls[:allowed]
-        self.issued_tools += len(msg.tool_calls or [])
         return parsed
-
-
-import copy  # noqa: E402
 
 
 def build_initial_messages(
@@ -209,7 +350,7 @@ def build_initial_messages(
     """Construct the initial system and user messages for an episode."""
     system = (
         f"{SYSTEM_PROMPT} Episode limits: {max_tools} issued tools, "
-        f"{tokens} cumulative provider tokens checked between requests, "
+        f"{tokens} cumulative provider tokens, "
         f"{seconds} seconds, {submissions} native submissions."
     )
     summary = {
@@ -226,6 +367,42 @@ def build_initial_messages(
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
+def _build_episode_fingerprint(
+    *,
+    case: str,
+    tier: str,
+    task_sha256: str,
+    run_idx: int,
+    seed: int,
+    model: str,
+    adequacy_guidance: bool,
+    temperature: float = 0.1,
+    top_p: float = 0.95,
+    max_tokens: int = 8192,
+    enable_thinking: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    spec: Dict[str, Any] = {
+        "harness": HARNESS_NAME,
+        "model": model,
+        "run": int(run_idx),
+        "seed": int(seed),
+        "task_id": case,
+        "tier": tier,
+        "task_sha256": task_sha256,
+        "tier_budget": list(TIER_BUDGETS[tier]),
+        "max_issued_tools": MAX_ISSUED_TOOLS,
+        "adequacy_guidance": bool(adequacy_guidance),
+        "decoding": {
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "max_tokens": int(max_tokens),
+            "enable_thinking": bool(enable_thinking),
+        },
+    }
+    digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()
+    return digest, spec
+
+
 def run_episode(
     task_meta: Dict[str, Any],
     run_idx: int,
@@ -238,41 +415,106 @@ def run_episode(
     adequacy_guidance: bool = True,
 ) -> Dict[str, Any]:
     """Execute a single Stargazer episode and record public traces + offline verification."""
-    from stargazer.bank import TaskBank
-    from stargazer.env import RvEnv
-
-    case = task_meta["task_id"]
-    tier = task_meta["tier"]
-    task_file: Path = task_meta["task_file"]
+    case = str(task_meta["task_id"])
+    tier = str(task_meta["tier"])
+    task_file = Path(task_meta["task_file"])
     ep_dir = output_dir / "episodes" / f"run{run_idx}" / case
-    ep_dir.mkdir(parents=True, exist_ok=True)
-    if (ep_dir / "result.json").exists():
-        return json.loads((ep_dir / "result.json").read_text(encoding="utf-8"))
+    result_path = ep_dir / "result.json"
 
-    tokens, submissions, seconds = TIER_BUDGETS[tier]
-    task = TaskBank(str(task_file.parent)).load_task(case)
-    environment = RvEnv(task=task, submission_mode="params_and_model", max_steps=submissions)
+    try:
+        task_sha256 = hashlib.sha256(task_file.read_bytes()).hexdigest()
+    except OSError:
+        task_sha256 = "unreadable"
 
-    feedback = SafeSubmissionFeedback()
-    harness = StargazerHarness(
-        environment,
-        solver_pool=solver_pool,
-        audit_path=ep_dir / "gpu_calls.jsonl",
-        submission_executor=feedback,
+    fingerprint, config_spec = _build_episode_fingerprint(
+        case=case,
+        tier=tier,
+        task_sha256=task_sha256,
+        run_idx=run_idx,
+        seed=seed,
+        model=model,
         adequacy_guidance=adequacy_guidance,
     )
-    public_obs = public_observation(harness.observation)
-    _write_json(ep_dir / "public_observation.json", public_obs)
 
+    if result_path.exists():
+        existing = json.loads(result_path.read_text(encoding="utf-8"))
+        if existing.get("config_fingerprint") != fingerprint:
+            raise ValueError(
+                f"run_episode: existing episode result at {result_path} does not match the requested "
+                "run configuration (model, seed, task contents, or harness options differ). "
+                "Fix: pass a new --output directory or remove stale episode directories before re-running."
+            )
+        if existing.get("error") is None and existing.get("stop_reason") not in {
+            "runtime_failure",
+            "setup_failure",
+            "usage_accounting_error",
+        }:
+            return existing
+        for stale_name in ("result.json", "tool_events.jsonl", "gpu_calls.jsonl", "trace.json", "private_verification.json"):
+            stale_file = ep_dir / stale_name
+            if stale_file.exists():
+                stale_file.unlink()
+
+    ep_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    client = OpenAICompatibleClient(
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
-        seed=seed,
-        deadline=started + seconds,
-        token_limit=tokens,
-    )
+    tokens, submissions, seconds = TIER_BUDGETS[tier]
+
+    try:
+        from stargazer.bank import TaskBank
+        from stargazer.env import RvEnv
+
+        if task_sha256 == "unreadable":
+            raise FileNotFoundError(f"Task file {task_file} could not be read.")
+        task = TaskBank(str(task_file.parent)).load_task(case)
+        environment = RvEnv(task=task, submission_mode="params_and_model", max_steps=submissions)
+
+        feedback = SafeSubmissionFeedback()
+        harness = StargazerHarness(
+            environment,
+            solver_pool=solver_pool,
+            audit_path=ep_dir / "gpu_calls.jsonl",
+            submission_executor=feedback,
+            adequacy_guidance=adequacy_guidance,
+        )
+        public_obs = public_observation(harness.observation)
+        _write_json(ep_dir / "public_observation.json", public_obs)
+        client = OpenAICompatibleClient(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            seed=seed,
+            deadline=started + seconds,
+            token_limit=tokens,
+        )
+    except Exception as exc:
+        setup_result = {
+            "harness": HARNESS_NAME,
+            "config_fingerprint": fingerprint,
+            "config_spec": config_spec,
+            "model": model,
+            "run": run_idx,
+            "seed": seed,
+            "task_id": case,
+            "tier": tier,
+            "native_success": False,
+            "strict_success": False,
+            "native_env_done": False,
+            "submission_count": 0,
+            "issued_tools": 0,
+            "model_calls": 0,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+            "gpu_fit_calls": 0,
+            "gpu_optimizer_starts": 0,
+            "duplicate_blocks": 0,
+            "invalid_actions": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+            "stop_reason": "setup_failure",
+            "wall_seconds": time.monotonic() - started,
+            "utc": _utc_now(),
+        }
+        _write_json(result_path, setup_result)
+        return setup_result
+
     tool_schemas = tools()
     messages = build_initial_messages(public_obs, harness, tokens, submissions, seconds)
 
@@ -287,8 +529,15 @@ def run_episode(
                 stop_reason = "token_budget"
                 break
             response = client.create(messages, tool_schemas)
+            if sum(client.usage.values()) > tokens:
+                stop_reason = "token_budget"
+                break
+            if time.monotonic() >= client.deadline:
+                stop_reason = "max_execution_time"
+                break
+
             msg = response.choices[0].message
-            calls = msg.tool_calls or []
+            calls = list(msg.tool_calls or [])[: MAX_ISSUED_TOOLS - client.issued_tools]
 
             assistant_entry: Dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
             if calls:
@@ -306,15 +555,28 @@ def run_episode(
 
             text_only_turns = 0
             for call in calls:
+                if time.monotonic() >= client.deadline:
+                    stop_reason = "max_execution_time"
+                    break
+                if client.issued_tools >= MAX_ISSUED_TOOLS:
+                    stop_reason = "max_tool_calls"
+                    break
+
+                client.issued_tools += 1
                 harness.last_arguments = None
                 harness.budget = {
                     "remaining_issued_tools": MAX_ISSUED_TOOLS - client.issued_tools,
                     "remaining_tokens": max(0, tokens - sum(client.usage.values())),
                 }
                 try:
-                    raw_args = json.loads(call.function.arguments) if call.function.arguments else {}
+                    raw_args = (
+                        json.loads(call.function.arguments, parse_constant=_reject_nonfinite_json_constant)
+                        if call.function.arguments
+                        else {}
+                    )
                     tool_result = harness.step(call.function.name, raw_args)
                 except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    harness.last_arguments = None
                     tool_result = {"error": f"{type(exc).__name__}: {exc}"}
                 invalid_actions += int(bool(tool_result.get("error")))
 
@@ -340,8 +602,13 @@ def run_episode(
                     )
                 if harness.done:
                     break
+            if stop_reason is not None:
+                break
     except EpisodeBudgetExceeded as exc:
         stop_reason = str(exc)
+    except EpisodeAccountingError as exc:
+        stop_reason = "usage_accounting_error"
+        error_msg = f"{type(exc).__name__}: {exc}"
     except Exception as exc:
         stop_reason = "runtime_failure"
         error_msg = f"{type(exc).__name__}: {exc}"
@@ -360,7 +627,7 @@ def run_episode(
             "messages": messages,
             "tools": tool_schemas,
             "public_history": harness.history,
-            "fits": {k: { fk: fv for fk, fv in v.items() if fk != "state" } for k, v in harness.fitter.fits.items()},
+            "fits": {k: {fk: fv for fk, fv in v.items() if fk != "state"} for k, v in harness.fitter.fits.items()},
             "selection_events": harness.selection_events,
             "final_evidence": harness.review(),
             "stop_reason": stop_reason,
@@ -382,7 +649,9 @@ def run_episode(
     )
 
     result = {
-        "harness": "cunls-stargazer",
+        "harness": HARNESS_NAME,
+        "config_fingerprint": fingerprint,
+        "config_spec": config_spec,
         "model": model,
         "run": run_idx,
         "seed": seed,
@@ -404,7 +673,7 @@ def run_episode(
         "wall_seconds": time.monotonic() - started,
         "utc": _utc_now(),
     }
-    _write_json(ep_dir / "result.json", result)
+    _write_json(result_path, result)
     return result
 
 
@@ -489,6 +758,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     if len(args.seeds) < args.runs:
         parser.error(f"--seeds must supply at least --runs ({args.runs}) values.")
+    _validate_endpoint_security(args.base_url, args.api_key)
 
     sg_root = args.stargazer_root.resolve()
     sys.path.insert(0, str(sg_root))

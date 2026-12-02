@@ -237,7 +237,42 @@ class RVBatchSolver:
         t_arr = np.asarray(times, dtype=np.float64)
         y_arr = np.asarray(y, dtype=np.float32)
         s_arr = np.asarray(sigma, dtype=np.float32)
-        inst_arr = np.asarray(instruments, dtype=np.int32)
+        raw_inst = np.asarray(instruments)
+        if raw_inst.dtype.kind not in ("i", "u"):
+            raise ValueError(
+                f"RVBatchSolver.__init__: instruments must contain integer indices (got dtype {raw_inst.dtype}). "
+                "Fix: pass 1D integer indices in [0, n_instruments)."
+            )
+        inst_arr = raw_inst.astype(np.int32, copy=False)
+        if (
+            t_arr.ndim != 1
+            or t_arr.size < 1
+            or y_arr.shape != t_arr.shape
+            or s_arr.shape != t_arr.shape
+            or inst_arr.shape != t_arr.shape
+        ):
+            raise ValueError(
+                "RVBatchSolver.__init__: observation arrays must be nonempty 1D arrays with matching shapes "
+                f"(got times={t_arr.shape}, y={y_arr.shape}, sigma={s_arr.shape}, instruments={inst_arr.shape}). "
+                "Fix: pass matching 1D arrays with at least one observation."
+            )
+        if (
+            not np.isfinite(t_arr).all()
+            or not np.isfinite(y_arr).all()
+            or not np.isfinite(s_arr).all()
+            or (s_arr <= 0.0).any()
+            or not np.isfinite(float(epoch))
+        ):
+            raise ValueError(
+                "RVBatchSolver.__init__: times, y, sigma, and epoch must be finite with sigma > 0. "
+                "Fix: filter non-finite observations and ensure strictly positive uncertainties."
+            )
+        if (raw_inst < 0).any() or (raw_inst >= n_instruments).any():
+            raise ValueError(
+                f"RVBatchSolver.__init__: instrument index out of range [0, {n_instruments}) "
+                f"(got min={int(raw_inst.min())}, max={int(raw_inst.max())}). "
+                "Fix: remap instrument indices into [0, n_instruments)."
+            )
         self.n_obs = int(len(t_arr))
         self.n_planets = int(n_planets)
         self.n_instruments = int(n_instruments)

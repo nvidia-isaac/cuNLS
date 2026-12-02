@@ -367,7 +367,7 @@ Calling `pycunls` alone solves a numerical optimization problem once a residual 
 | **Missing secondary signals in residuals** | Fast joint $(5n + J)$ re-optimization | Automatic top-4 residual periodogram peaks returned with every `fit_rv_candidates` call |
 
 **Known implementation boundaries of the evaluated harness:**
-* **Proposal bound vs. unconstrained optimization:** `fit_rv_candidates` requires proposed `periods_days >= 0.5`, whereas $\ell_P$ is unconstrained inside $[-20, 20]$ during optimization. If a noisy fit drifts below $0.5\text{ d}$ (e.g., $P = 0.491\text{ d}$), reusing that period in a subsequent `fit_rv_candidates` call triggers input validation errors (documented on `seed22_diff4` in Section 5.4).
+* **Proposal bound vs. unconstrained optimization:** `fit_rv_candidates` requires proposed `periods_days >= 0.5`, whereas $\ell_P$ is unconstrained inside $[-20, 20]$ during optimization. In the recorded 360-episode campaign, a noisy fit drifting below $0.5\text{ d}$ (e.g., $P = 0.4937\text{ d}$ on `seed22_diff4` in Section 5.4) could win BIC ranking; `PublicRVFitter.fit` and `review` now tag $P \le 0.5\text{ d}$ restarts with `period_below_native_floor` and exclude them from best-restart and `provisional_adequate_fit_id` selection.
 * **Keplerian white-noise likelihood & $e \lt 0.8$ cap:** The fitter models independent Gaussian errors $\sigma_i$ and non-interacting Keplerians with $e \lt 0.8$; it does not fit free jitter terms, GP stellar-activity kernels, linear RV trends, or $N$-body interactions.
 
 ### 3.5 Running Tests and Benchmark Evaluations
@@ -405,7 +405,7 @@ pip install -r python/examples/scientific_agents/stargazer/requirements.txt
 # 1. Run unit, analytic Warp Jacobian, and partitioned GPU solver tests
 pytest python/examples/scientific_agents/stargazer/tests/test_stargazer.py -v
 
-# 2. Run Stargazer episodes against any OpenAI-compatible vLLM / NIM endpoint
+# 2. Quick smoke check on 2 representative tasks (1 seed)
 PYTHONPATH=python/examples/scientific_agents/stargazer python -m cunls_stargazer.evaluate \
     --stargazer-root /path/to/Stargazer \
     --base-url http://127.0.0.1:10035/v1 \
@@ -413,9 +413,15 @@ PYTHONPATH=python/examples/scientific_agents/stargazer python -m cunls_stargazer
     --tasks seed96_diff3 seed26_diff5 \
     --runs 1 --seeds 42 \
     --output ./outputs/stargazer_smoke
-```
 
-Omit `--tasks` (or pass `--tier easy|medium|hard|real|all --runs 3 --seeds 42 43 44`) to run the complete 360-episode benchmark suite.
+# 3. Complete 360-episode benchmark suite (all 120 tasks x 3 seeds)
+PYTHONPATH=python/examples/scientific_agents/stargazer python -m cunls_stargazer.evaluate \
+    --stargazer-root /path/to/Stargazer \
+    --base-url http://127.0.0.1:10035/v1 \
+    --model nemotron3.5-lightning \
+    --tier all --runs 3 --seeds 42 43 44 \
+    --output ./outputs/stargazer_full
+```
 
 ---
 
@@ -449,7 +455,7 @@ We report `strict_success` (requiring `native_success` **and** $S_{\mathrm{stric
 
 ### 4.2 Experimental Protocol, Model, and Budgets
 
-Every full evaluation covers all **120 tasks × 3 independent runs** (seeds `42`, `43`, `44`) = **360 task-runs** (`60` Easy, `120` Medium, `120` Hard, `60` Real). All planned runs - including any timeouts or transport errors - remain in the denominator.
+Every full evaluation covers all **120 tasks × 3 independent runs** (seeds `42`, `43`, `44`) = **360 task-runs** (`60` Easy, `120` Medium, `120` Hard, `60` Real). All planned runs - including any setup, token-accounting, wall-clock timeout, or transport errors - are recorded as failed rows and remain in the denominator. Cumulative prompt and completion tokens are metered strictly on every response: if a response pushes cumulative usage past the tier token cap (or if wall-clock time expires), the over-budget turn is dropped before any tool call or submission in that response executes, and missing provider `usage` counters abort the episode as an accounting error.
 
 | Evaluated Model | Hugging Face Identifier | Serving & Decoding Protocol |
 | --- | --- | --- |
@@ -599,7 +605,7 @@ Following the case-study format in [Section 4.4 and Appendix E of the Stargazer 
 | **Step 5 (2-planet fit)** | `cunls-fit-3`: $P = [3.099, \mathbf{0.4937}]\text{ d}$, $\mathrm{BIC} = 318.46$ | Unconstrained $\ell_P$ optimization pushes the second period across $0.5\text{ d}$; its lower BIC (`318.46` vs. `329.98`, $\Delta\mathrm{BIC} \gt 10$) displaces `cunls-fit-2` as `provisional_adequate_fit_id`. |
 | **Tools 7–20** | Follow-up `fit_rv_candidates` & `submit_planetary_system("cunls-fit-3")` | Reusing `0.4937` in 3-planet proposals fails input validation (`P >= 0.5`), and submitting `cunls-fit-3` (Tool 19 in `run0`, Tools 14 & 18 in `run1`) is rejected by Stargazer's semantic check (`expected P_days > 0.5`), leaving **0 evaluated submissions**. |
 
-> **Takeaway:** Enforcing $P \gt 0.5\text{ d}$ at input/submission validation without enforcing the same lower bound inside the optimizer - or filtering $P \le 0.5\text{ d}$ solutions out of `provisional_adequate_fit_id` - creates an avoidable boundary trap. Clamping or rejecting $P \le 0.5\text{ d}$ inside candidate post-processing directly eliminates this failure mode.
+> **Takeaway:** Enforcing $P \gt 0.5\text{ d}$ at input/submission validation without enforcing the same lower bound inside candidate ranking created an avoidable boundary trap in the recorded campaign. In the shipped harness (`cunls_stargazer/harness.py`), restarts with any planet $P \le 0.5\text{ d}$ are tagged with `period_below_native_floor` and excluded from best-restart and `provisional_adequate_fit_id` selection whenever an in-domain restart exists.
 
 ---
 
@@ -627,7 +633,7 @@ After 12 tool calls and 96 GPU starts using only anonymized data, Nemotron 30B +
 #### Summary of Behavioral Lessons
 
 1. **Compact 30B + batched GPU optimization rivals much larger models:** Pairing Nemotron 30B (~3B active parameters, thinking off) with `cuNLS-Stargazer` raises valid submissions from **9.7% → 96.7%** and official solves from **4.4% → 28.3%**, showing that reliable multi-start optimization and state bookkeeping - not LLM scale alone - are the primary bottleneck.
-2. **On Easy and Medium, model selection - not curve fitting - drives most misses:** Failed episodes frequently store a passing orbit on the very first fit call, then lose by either chasing tiny BIC gains onto higher-order models or letting unmodeled jitter pull raw BIC far enough down ($\Delta\mathrm{BIC} \gt 10$) to displace the true simpler candidate (`seed26_diff5`).
+2. **On Easy and Medium, model selection - not curve fitting - drives most misses:** Failed episodes frequently store a passing orbit on the very first fit call, then lose by either chasing small raw-BIC gains onto higher-order models (`218.70` to `217.08`, $\Delta\mathrm{BIC} = 1.62$, on `seed26_diff5`) or letting unmodeled noise/aliases pull BIC down by $\Delta\mathrm{BIC} \gt 10$ (`329.98` to `318.46` on `seed22_diff4`), displacing the true simpler candidate.
 3. **Post-feedback rollback recovers a third of all passes:** Rolling back to a simpler saved fit when a multi-planet submission fails `ok_match` salvaged **36/102** passes, whereas continuing to add planets or perturb periods at the wrong multiplicity quickly exhausts submission budgets.
 4. **On Hard and Real, physical identifiability and unmodeled physics set the ceiling:** Sub-noise ($\sigma_i$) companions (`seed196_diff10`), sampling aliases, correlated stellar activity, and $N$-body interactions (`real_004`) limit full-system recovery, explaining why Hard (**16.7%**) and Real (**5.0%**, `real_018`) recover dominant planets officially while remaining **0.0%** under the strict full-system audit (Eq. 5).
 

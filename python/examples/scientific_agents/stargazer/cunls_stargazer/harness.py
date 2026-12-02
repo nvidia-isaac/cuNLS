@@ -31,6 +31,25 @@ from cunls_stargazer.kepler import (
 )
 
 HARNESS_NAME = "cunls-stargazer"
+NATIVE_MIN_PERIOD_DAYS = 0.5
+NATIVE_JITTER_FLOOR_MS = 0.1
+
+_PUBLIC_SUCCESS_DETAIL_KEYS = (
+    "ok_delta_bic",
+    "ok_rms",
+    "ok_match",
+    "ok_count",
+    "delta_bic_per_point",
+    "rms_ms",
+    "median_sigma_ms",
+    "min_delta_bic_per_point",
+    "max_rms_ms",
+    "min_match_score",
+    "require_count_match",
+)
+_PUBLIC_COMPONENT_KEYS = ("likelihood", "delta_bic", "neg_rms")
+_PUBLIC_RESIDUAL_KEYS = ("rms", "mae")
+_PUBLIC_SEMANTIC_KEYS = ("ok", "t_ref_days", "errors", "warnings")
 
 SYSTEM_PROMPT = (
     "Infer the planetary system from the public radial-velocity observations using the tools. "
@@ -50,6 +69,25 @@ SYSTEM_PROMPT = (
 )
 
 
+def _ensure_finite_json(value: Any) -> None:
+    """Reject NaN/Infinity anywhere in decoded tool arguments so JSON logs stay valid."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Tool arguments must contain only finite JSON numbers.")
+    elif isinstance(value, list):
+        for item in value:
+            _ensure_finite_json(item)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError("Tool argument object keys must be strings.")
+            _ensure_finite_json(v)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{token}' is not allowed in tool arguments.")
+
+
 def normalize_arguments(name: str, arguments: Any) -> Dict[str, Any]:
     """Decode nested JSON containers without inferring missing numbers or executing code."""
     def unwrap(value: Any) -> Any:
@@ -57,7 +95,7 @@ def normalize_arguments(name: str, arguments: Any) -> Dict[str, Any]:
             if not isinstance(value, str):
                 break
             try:
-                value = json.loads(value)
+                value = json.loads(value, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 raise ValueError(
                     "Use complete JSON arrays/objects with all numbers written out; "
@@ -83,6 +121,7 @@ def normalize_arguments(name: str, arguments: Any) -> Dict[str, Any]:
         for candidate in result["candidates"]:
             if isinstance(candidate, dict) and "periods_days" in candidate:
                 candidate["periods_days"] = unwrap(candidate["periods_days"])
+    _ensure_finite_json(result)
     return result
 
 
@@ -118,16 +157,57 @@ def public_observation(observation: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_native_domain_valid(planets: List[Dict[str, Any]]) -> bool:
+    """Return True if all decoded planet periods satisfy Stargazer's strict P_days > 0.5 bound."""
+    return all(float(p.get("P_days", 0.0)) > NATIVE_MIN_PERIOD_DAYS for p in planets)
+
+
 def public_feedback(feedback: Dict[str, Any]) -> Dict[str, Any]:
-    """Strip truth-side matching assignments and planet-count offsets from evaluator feedback."""
-    result = copy.deepcopy(feedback)
-    if "matching" in result:
-        result["matching"] = {k: v for k, v in (result["matching"] or {}).items() if k == "score"}
-    if "success_details" in result and isinstance(result["success_details"], dict):
-        result["success_details"].pop("count_term", None)
-    if "components" in result and isinstance(result["components"], dict):
-        result["components"].pop("count", None)
-    return result
+    """Construct model-facing submission feedback from an explicit public-safe allowlist.
+
+    Truth-side matching assignments, per-reference ``comparison`` pairs, raw ``reward``, and
+    count-penalized scores (``matching.score``, ``components.match``, ``components.count``,
+    ``success_details.count_term``, ``success_details.match_score``) are excluded so even a
+    0-planet submission cannot infer the hidden planet count.
+    """
+    if not isinstance(feedback, dict):
+        return {"rejected": True, "errors": ["Malformed evaluator feedback."]}
+
+    out: Dict[str, Any] = {}
+    for flag in ("done", "success", "rejected"):
+        if flag in feedback and isinstance(feedback[flag], bool):
+            out[flag] = feedback[flag]
+
+    if isinstance(feedback.get("success_details"), dict):
+        sd = feedback["success_details"]
+        out["success_details"] = {
+            k: copy.deepcopy(sd[k]) for k in _PUBLIC_SUCCESS_DETAIL_KEYS if k in sd
+        }
+
+    if isinstance(feedback.get("semantic_check"), dict):
+        sc = feedback["semantic_check"]
+        out["semantic_check"] = {
+            k: copy.deepcopy(sc[k]) for k in _PUBLIC_SEMANTIC_KEYS if k in sc
+        }
+
+    if isinstance(feedback.get("components"), dict):
+        comp = feedback["components"]
+        out["components"] = {
+            k: copy.deepcopy(comp[k]) for k in _PUBLIC_COMPONENT_KEYS if k in comp
+        }
+
+    if isinstance(feedback.get("residuals"), dict):
+        res = feedback["residuals"]
+        out["residuals"] = {
+            k: copy.deepcopy(res[k]) for k in _PUBLIC_RESIDUAL_KEYS if k in res
+        }
+
+    if isinstance(feedback.get("errors"), list):
+        out["errors"] = [str(e) for e in feedback["errors"][:16]]
+    if isinstance(feedback.get("hint"), str):
+        out["hint"] = feedback["hint"]
+
+    return out
 
 
 def equivalent_candidates(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
@@ -153,6 +233,9 @@ def equivalent_candidates(first: Dict[str, Any], second: Dict[str, Any]) -> bool
 class SafeSubmissionFeedback:
     """Sanitize native Stargazer submission responses while preserving raw logs for offline audit."""
 
+    _SEMANTIC_PREFIX = "Plan rejected by semantic validator:\n"
+    _FORMAT_PREFIX = "Plan rejected:"
+
     def __init__(self, executor: Optional[Callable[..., Any]] = None) -> None:
         if executor is None:
             from stargazer.agents.tools.submit_action_tool import execute_submit_action
@@ -164,22 +247,43 @@ class SafeSubmissionFeedback:
         text, obs, reward, done, info = self.original(*args, **kwargs)
         info = info or {}
         if info:
-            self.private_history.append(copy.deepcopy(info))
-        try:
-            text = json.dumps(public_feedback(json.loads(text)), allow_nan=False)
-        except json.JSONDecodeError:
-            pass
-        safe_info = {k: copy.deepcopy(info[k]) for k in ("success", "success_details") if k in info}
-        if "success_details" in safe_info:
-            safe_info["success_details"].pop("count_term", None)
-        if info.get("metrics"):
-            metrics = public_feedback(info["metrics"])
-            safe_info["metrics"] = {
-                k: metrics[k]
-                for k in ("components", "residuals", "matching", "submission")
-                if k in metrics
+            audit_entry = copy.deepcopy(info)
+            audit_entry.setdefault("reward", float(reward))
+            self.private_history.append(audit_entry)
+
+        stripped = text.lstrip() if isinstance(text, str) else ""
+        if stripped.startswith("{"):
+            try:
+                sanitized = public_feedback(json.loads(stripped))
+            except json.JSONDecodeError:
+                sanitized = {"rejected": True, "errors": ["Malformed JSON submission response."]}
+        elif isinstance(text, str) and text.startswith(self._SEMANTIC_PREFIX):
+            suffix = text[len(self._SEMANTIC_PREFIX) :].lstrip()
+            try:
+                parsed_err = json.loads(suffix)
+                sanitized = public_feedback({"rejected": True, **(parsed_err if isinstance(parsed_err, dict) else {})})
+            except json.JSONDecodeError:
+                sanitized = {"rejected": True, "errors": ["Plan rejected by semantic validator."]}
+        elif isinstance(text, str) and text.startswith(self._FORMAT_PREFIX):
+            first_line = text.splitlines()[0][:240]
+            sanitized = {"rejected": True, "errors": [first_line]}
+        else:
+            sanitized = {
+                "done": bool(done),
+                "rejected": not bool(info.get("success", False)),
+                "errors": ["Evaluator returned non-structured response."],
             }
-        return text, obs, reward, done, safe_info
+
+        safe_text = json.dumps(sanitized, allow_nan=False)
+        safe_info = public_feedback(
+            {
+                "done": bool(done),
+                "success": info.get("success"),
+                "success_details": info.get("success_details"),
+                **(info.get("metrics") if isinstance(info.get("metrics"), dict) else {}),
+            }
+        )
+        return safe_text, obs, reward, done, safe_info
 
 
 class PublicRVFitter:
@@ -262,9 +366,16 @@ class PublicRVFitter:
             )
             for p in states
         ]
-        best_idx = min(range(len(states)), key=lambda i: reports[i]["bic"])
+        decoded_restarts = [decode_planets(p, n_planets, self.star_mass) for p in states]
+        for idx_r, pls in enumerate(decoded_restarts):
+            if not _is_native_domain_valid(pls) and "period_below_native_floor" not in reports[idx_r]["warnings"]:
+                reports[idx_r]["warnings"].append("period_below_native_floor")
+
+        eligible = [i for i, pls in enumerate(decoded_restarts) if _is_native_domain_valid(pls)]
+        pool_indices = eligible if eligible else list(range(len(states)))
+        best_idx = min(pool_indices, key=lambda i: reports[i]["bic"])
         best_state = states[best_idx]
-        planets = decode_planets(best_state, n_planets, self.star_mass)
+        planets = decoded_restarts[best_idx]
         reasons = numerical.get("restart_termination_reasons", [])
 
         fit_id = f"cunls-fit-{len(self.fits)}"
@@ -497,13 +608,20 @@ class StargazerHarness:
     def review(self, requested: Optional[List[str]] = None) -> Dict[str, Any]:
         """Build a compact summary of the best BIC fit per planet count plus any requested IDs."""
         f = self.fitter
+
+        def _fit_eligible(candidate_fit: Dict[str, Any]) -> bool:
+            return (
+                _is_native_domain_valid(candidate_fit.get("planets", []))
+                and "period_below_native_floor" not in candidate_fit.get("warnings", [])
+            )
+
         keep = set(requested or [])
         for n_planets in range(8):
             bucket = [v for v in f.fits.values() if v["n_planets"] == n_planets]
             if bucket:
-                keep.add(min(bucket, key=lambda v: v["bic"])["fit_id"])
+                keep.add(min(bucket, key=lambda v: (not _fit_eligible(v), v["bic"]))["fit_id"])
 
-        best = min(f.fits.values(), key=lambda v: v["bic"])
+        best = min(f.fits.values(), key=lambda v: (not _fit_eligible(v), v["bic"]))
         null_fit = f.fits["public-null-0"]
         median_sigma = float(np.median(f.sigma))
 
@@ -542,7 +660,8 @@ class StargazerHarness:
             adequate = [
                 v
                 for v in f.fits.values()
-                if v["rms_ms"] / median_sigma <= 1.5
+                if _fit_eligible(v)
+                and v["rms_ms"] / median_sigma <= 1.5
                 and not v.get("warnings")
                 and v.get("rank", 0) >= v["parameters_counted"]
                 and v["bic"] <= best["bic"] + 10.0
@@ -557,6 +676,7 @@ class StargazerHarness:
 
     def step(self, name: str, arguments: Any) -> Dict[str, Any]:
         """Execute one typed tool call and return a JSON-serializable response."""
+        self.last_arguments = None
         args = normalize_arguments(name, arguments)
         self.last_arguments = copy.deepcopy(args)
         if self.done:
@@ -581,7 +701,13 @@ class StargazerHarness:
             for candidate in candidates:
                 validate_candidate(candidate)
             fitted = [self.fitter.fit(**candidate) for candidate in candidates]
-            best_new = min(fitted, key=lambda v: v["bic"])
+            best_new = min(
+                fitted,
+                key=lambda v: (
+                    not _is_native_domain_valid(v.get("planets", [])),
+                    v["bic"],
+                ),
+            )
             residual = self.fitter.periodogram(best_new["fit_id"])
             residual["peaks"] = residual["peaks"][:4]
             return {
@@ -620,14 +746,20 @@ class StargazerHarness:
                     "evidence": self.review([fit["fit_id"]]),
                 }
 
-            payload = {"planets": [{k: v for k, v in p.items() if k != "K_ms"} for p in fit["planets"]]}
-            text, obs, reward, done, info = self.submission_executor(
+            # Fixed-uncertainty fit sets sigma_jitter = 0.0 m/s (with per-instrument offsets
+            # already modeled); supply NATIVE_JITTER_FLOOR_MS (0.1 m/s) explicitly so Stargazer's
+            # formatter does not estimate spurious jitter from multi-instrument offsets.
+            payload = {
+                "planets": [{k: v for k, v in p.items() if k != "K_ms"} for p in fit["planets"]],
+                "noise_jitter_ms": float(max(NATIVE_JITTER_FLOOR_MS, 0.0)),
+            }
+            text, obs, _reward, done, info = self.submission_executor(
                 payload, self.environment, self.observation, 7
             )
             self.observation = obs
             self.done = bool(done)
             if info:
-                self.history.append({"reward": reward, "done": done, **info})
+                self.history.append({"done": bool(done), **info})
             parsed = json.loads(text) if text.lstrip().startswith("{") else {"message": text}
             if "success" in parsed:
                 self.tested.append(copy.deepcopy(fit))

@@ -40,13 +40,16 @@ def eccentric_disk(u: float, v: float) -> Tuple[np.ndarray, np.ndarray]:
         r2 = radius * radius
         factor = ECC_MAX * (1.0 - r2 / 3.0 + 2.0 * r2 * r2 / 15.0)
         derivative = ECC_MAX * (-2.0 / 3.0 + 8.0 * r2 / 15.0)
-    else:
-        t = math.tanh(radius)
-        factor = ECC_MAX * t / radius
-        derivative = ECC_MAX * (radius * (1.0 - t * t) - t) / (radius ** 3)
-    z = np.array([u, v], dtype=float)
-    jac = factor * np.eye(2) + derivative * np.outer(z, z)
-    return factor * z, jac
+        z = np.array([u, v], dtype=float)
+        jac = factor * np.eye(2) + derivative * np.outer(z, z)
+        return factor * z, jac
+
+    t = math.tanh(radius)
+    factor = ECC_MAX * t / radius
+    radial_deriv = ECC_MAX * (1.0 - t * t)
+    unit = np.array([u / radius, v / radius], dtype=float)
+    jac = factor * np.eye(2) + (radial_deriv - factor) * np.outer(unit, unit)
+    return (ECC_MAX * t) * unit, jac
 
 
 def eccentric_longitude(longitude: np.ndarray, h: float, k: float) -> np.ndarray:
@@ -316,15 +319,39 @@ def period_peaks(
             "expected 0 < min_period < max_period)."
         )
 
-    frequency, power = LombScargle(t_arr, y_arr, s_arr).autopower(
-        minimum_frequency=1.0 / upper,
-        maximum_frequency=1.0 / float(min_period),
-        samples_per_peak=8,
-    )
-    local_max = np.flatnonzero((power >= np.roll(power, 1)) & (power >= np.roll(power, -1)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        frequency, power = LombScargle(t_arr, y_arr, s_arr).autopower(
+            minimum_frequency=1.0 / upper,
+            maximum_frequency=1.0 / float(min_period),
+            samples_per_peak=8,
+        )
+    valid = (frequency > 0.0) & np.isfinite(frequency) & np.isfinite(power)
+    frequency = frequency[valid]
+    power = power[valid]
+    if frequency.size == 0:
+        return []
+
+    periods = 1.0 / frequency
+    in_bounds = (periods >= float(min_period)) & (periods <= upper)
+    periods = periods[in_bounds]
+    power = power[in_bounds]
+    if power.size == 0:
+        return []
+
+    if power.size == 1:
+        local_max = np.array([0], dtype=int)
+    else:
+        left_ok = np.empty(power.size, dtype=bool)
+        right_ok = np.empty(power.size, dtype=bool)
+        left_ok[0] = True
+        left_ok[1:] = power[1:] >= power[:-1]
+        right_ok[-1] = True
+        right_ok[:-1] = power[:-1] >= power[1:]
+        local_max = np.flatnonzero(left_ok & right_ok)
+
     peaks: List[Dict[str, float]] = []
     for idx in local_max[np.argsort(power[local_max])[::-1]]:
-        period = float(1.0 / frequency[idx])
+        period = float(periods[idx])
         if any(abs(math.log(period / prev["period_days"])) < 0.03 for prev in peaks):
             continue
         peaks.append({"period_days": period, "power": float(power[idx])})
