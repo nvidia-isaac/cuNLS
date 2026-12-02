@@ -16,8 +16,10 @@
  */
 
 // Tests of the one-call per-item functions an engine composes: the vector and SO(2) factors,
-// loss::WeightItem, manifold::SL4Plus, and the pointer forms of normal::ScatterItem. Self-contained
-// (no test framework): each test prints its name and PASS / FAIL; the exit code counts failures.
+// loss::ApplyLoss, manifold::SL4Plus, the pointer forms of normal::AccumulateItem, and the
+// failure signals (NaN outputs) of lie::SL4Log and the IMU kernel.
+// Self-contained (no test framework): each test prints its name and PASS / FAIL; the exit code
+// counts failures.
 
 #include <cuda_runtime.h>
 
@@ -27,7 +29,9 @@
 #include <vector>
 
 #include "cunlsdx/factor/between.cuh"
+#include "cunlsdx/factor/imu.cuh"
 #include "cunlsdx/factor/prior.cuh"
+#include "cunlsdx/lie/sl4.cuh"
 #include "cunlsdx/loss/robust_loss.cuh"
 #include "cunlsdx/manifold/plus.cuh"
 #include "cunlsdx/normal/assembly.cuh"
@@ -66,40 +70,40 @@ __global__ void Kernel(float *out) {
   const float X[4] = {cosf(0.3f), -sinf(0.3f), sinf(0.3f), cosf(0.3f)};
   const float Z[4] = {cosf(0.1f), -sinf(0.1f), sinf(0.1f), cosf(0.1f)};
   factor::SO2PriorLinearize(X, Z, out + 16, out + 17);
-  // WeightItem: Huber with delta 1 on r = (3, 4) (|r| = 5, beyond the knee) and J = [1 0; 0 1].
+  // ApplyLoss: Huber with delta 1 on r = (3, 4) (|r| = 5, beyond the knee) and J = [1 0; 0 1].
   float r[2] = {3.f, 4.f}, J[4] = {1.f, 0.f, 0.f, 1.f};
-  const loss::LossValue v = loss::WeightItem(loss::Huber{1.f}, r, J, 2, 2);
-  out[20] = v.rho;
+  const loss::LossValue v = loss::ApplyLoss(loss::Huber{1.f}, r, J, 2, 2);
+  out[20] = v.value;
   out[21] = r[0];
   out[22] = r[1];
   for (int k = 0; k < 4; ++k) out[23 + k] = J[k];
   // Trivial leaves the item unchanged.
   float r2[2] = {3.f, 4.f}, J2[4] = {1.f, 2.f, 3.f, 4.f};
-  const loss::LossValue v2 = loss::WeightItem(loss::Trivial{}, r2, J2, 2, 2);
-  out[27] = v2.rho;
+  const loss::LossValue v2 = loss::ApplyLoss(loss::Trivial{}, r2, J2, 2, 2);
+  out[27] = v2.value;
   out[28] = r2[0] + r2[1] + J2[0] + J2[1] + J2[2] + J2[3];
-  // SL4Plus equals ExpSL4 then SL4Multiply.
+  // SL4Plus equals SL4Exp then SL4Multiply.
   float S[16] = {}, delta[15], A[16], B[16], E[16];
   for (int k = 0; k < 4; ++k) S[k * 5] = 1.f;
   S[1] = 0.2f;
   for (int k = 0; k < 15; ++k) delta[k] = 0.01f * (k + 1);
   manifold::SL4Plus(S, delta, A);
-  lie::ExpSL4(delta, E);
+  lie::SL4Exp(delta, E);
   manifold::SL4Multiply(S, E, B);
   float diff = 0.f;  // squared norm of the difference (a NaN propagates)
   for (int k = 0; k < 16; ++k) diff += (A[k] - B[k]) * (A[k] - B[k]);
   out[29] = diff;
-  // ScatterItem on pointers equals the items form.
+  // AccumulateItem on pointers equals the items form.
   const int dims[1] = {2}, columns[1] = {0};
   float H1[4] = {}, g1[2] = {}, H2[4] = {}, g2[2] = {};
   const float Jp[6] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f}, rp[3] = {1.f, -1.f, 2.f};
-  normal::ScatterItem<false>(Jp, rp, 3, 1, dims, normal::DenseStorage{columns, H1, 2, g1});
+  normal::AccumulateItem<false>(Jp, rp, 3, 1, dims, normal::DenseStorage{columns, H1, 2, g1});
   FactorItems items;
   items.num_items = 1;
   items.num_factors = 1;
   items.jacobians = const_cast<float *>(Jp);
   items.residuals = const_cast<float *>(rp);
-  normal::ScatterItem<false>(items, 0, 3, 1, dims, normal::DenseStorage{columns, H2, 2, g2});
+  normal::AccumulateItem<false>(items, 0, 3, 1, dims, normal::DenseStorage{columns, H2, 2, g2});
   float sdiff = 0.f;  // squared norm of the difference (a NaN propagates)
   for (int k = 0; k < 4; ++k) sdiff += (H1[k] - H2[k]) * (H1[k] - H2[k]);
   for (int k = 0; k < 2; ++k) sdiff += (g1[k] - g2[k]) * (g1[k] - g2[k]);
@@ -137,6 +141,21 @@ __global__ void LocalMemoryKernel(float *out) {
   out[1] = jdiag;
 }
 
+/** SL4Log of a valid element (round trip) and of one with eigenvalues -1 (no real log). */
+__global__ void Sl4LogKernel(float *out) {
+  const float xi[15] = {0.1f, -0.2f, 0.05f, 0.3f,  0.f,  0.1f, -0.1f, 0.2f,
+                        0.f,  0.05f, 0.1f,  -0.3f, 0.2f, 0.1f, -0.05f};
+  float T[16], back[15];
+  cunlsdx::lie::SL4Exp(xi, T);
+  out[0] = cunlsdx::lie::SL4Log(T, back) ? 1.f : 0.f;
+  float err = 0.f;
+  for (int i = 0; i < 15; ++i) err = fmaxf(err, fabsf(back[i] - xi[i]));
+  out[1] = err;
+  const float negative[16] = {-1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};  // det 1
+  out[2] = cunlsdx::lie::SL4Log(negative, back) ? 1.f : 0.f;
+  out[3] = isnan(back[0]) ? 1.f : 0.f;
+}
+
 }  // namespace
 
 int main() {
@@ -163,6 +182,33 @@ int main() {
   std::vector<float> lm(2);
   CHECK_CUDA(cudaMemcpy(lm.data(), d_out, 2 * sizeof(float), cudaMemcpyDeviceToHost));
   Report("factors_take_inputs_in_local_memory", lm[0] < 1e-10f && Near(lm[1], 6.f));
+  Sl4LogKernel<<<1, 1>>>(d_out);
+  std::vector<float> sl(4);
+  CHECK_CUDA(cudaMemcpy(sl.data(), d_out, 4 * sizeof(float), cudaMemcpyDeviceToHost));
+  Report("sl4_log_round_trip", sl[0] == 1.f && sl[1] < 1e-4f);
+  Report("sl4_log_failure_is_nan", sl[2] == 0.f && sl[3] == 1.f);
+  {
+    // An invalid group_size (3) writes NaN to every output instead of corrupted rows.
+    constexpr int kItems = 2;
+    namespace imu = cunlsdx::factor::imu;
+    float *residuals, *jacobians;
+    CHECK_CUDA(cudaMalloc(&residuals, kItems * imu::kRows * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&jacobians, kItems * imu::kRows * imu::kColumns * sizeof(float)));
+    CHECK_CUDA(cudaMemset(residuals, 0, kItems * imu::kRows * sizeof(float)));
+    CHECK_CUDA(cudaMemset(jacobians, 0, kItems * imu::kRows * imu::kColumns * sizeof(float)));
+    imu::ImuKernel<true><<<1, imu::kBlockSize, imu::SharedFloats(true, 32) * sizeof(float)>>>(
+        nullptr, nullptr, cunlsdx::factor::ImuParameters{}, nullptr, residuals, jacobians, kItems,
+        nullptr, kItems, /*group_size=*/3);
+    std::vector<float> r(kItems * imu::kRows), j(kItems * imu::kRows * imu::kColumns);
+    CHECK_CUDA(cudaMemcpy(r.data(), residuals, r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(j.data(), jacobians, j.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    bool all_nan = true;
+    for (float v : r) all_nan = all_nan && std::isnan(v);
+    for (float v : j) all_nan = all_nan && std::isnan(v);
+    Report("imu_invalid_group_size_writes_nan", all_nan);
+    CHECK_CUDA(cudaFree(residuals));
+    CHECK_CUDA(cudaFree(jacobians));
+  }
   CHECK_CUDA(cudaFree(d_out));
   std::printf("%d failure(s)\n", g_failures);
   return g_failures == 0 ? 0 : 1;

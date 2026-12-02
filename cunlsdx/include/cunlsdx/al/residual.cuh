@@ -17,8 +17,14 @@
 
 /**
  * @file residual.cuh
- * @brief The augmented-Lagrangian residual of a constraint row: √ρ (c + λ/ρ), an
- * inactive inequality row zeroed. Device code only: compiles with NVRTC.
+ * @brief Augmented Lagrangian (AL), inner solve: constraint rows turned into least-squares
+ * residuals. Device code only: compiles with NVRTC.
+ *
+ * A constraint row with value c, multiplier λ and penalty ρ becomes the residual √ρ (c + λ/ρ):
+ * minimizing ½ Σ of its square is the AL subproblem of the row (up to a constant). An inequality
+ * row (c <= 0) whose c + λ/ρ <= 0 is inactive: its residual and Jacobian row become zero.
+ * `constraint_scale` multiplies c first (1 for c itself, -1 to turn c >= 0 into -c <= 0).
+ * After the inner solve, al/outer.cuh updates λ and ρ.
  */
 
 #pragma once
@@ -29,53 +35,76 @@ namespace cunlsdx {
 namespace al {
 
 /**
- * Augmented-Lagrangian row `idx` (item idx / rows, row idx % rows) of a constraint c with
- * multiplier λ and penalty ρ of the item's factor: z = scale c + λ/ρ, written over c as
- * √ρ z, its Jacobian row scaled by scale √ρ; an inequality row with z <= 0 is inactive and
- * becomes zero (with its Jacobian row). items.residuals holds c (rows per item),
- * items.jacobians the rows' Jacobians (pitch columns each) or null; `multipliers` has rows
- * floats per factor, `penalties` one per factor.
+ * @brief Turns one item's constraint rows into AL residuals, in place, on the calling thread:
+ * values[i] (c_i) becomes √ρ (constraint_scale · c_i + λ_i/ρ), and Jacobian row i is multiplied
+ * by constraint_scale · √ρ. An inequality row with constraint_scale · c_i + λ_i/ρ <= 0 is
+ * inactive: its residual and Jacobian row become zero.
+ *
+ * Call it in the inner solve's linearization, after computing the constraint values and their
+ * Jacobian, and before the item's cost and normal-equation terms.
+ *
+ * @param values [in,out] num_rows floats: in, the constraint values c; out, the AL residuals.
+ * @param jacobian [in,out] num_rows x num_columns floats, row-major: in, ∂c/∂x; out, the
+ *        residuals' Jacobian. nullptr when only residuals are needed.
+ * @param num_rows [in] Constraint rows of the item.
+ * @param num_columns [in] Jacobian columns (the item's tangent size); unused when jacobian is
+ *        nullptr.
+ * @param multipliers [in] num_rows floats: the rows' multipliers λ.
+ * @param penalty [in] The item's penalty ρ (> 0).
+ * @param constraint_scale [in] Multiplies c first: 1 keeps c, -1 turns c >= 0 into -c <= 0.
+ * @param is_inequality [in] The rows are c <= 0 (else c = 0).
  */
-__device__ __forceinline__ void AugmentedLagrangianRow(const FactorItems &items, int rows,
-                                                       int pitch, bool inequality, float scale,
-                                                       const float *multipliers,
-                                                       const float *penalties, size_t idx) {
-  float *values = items.residuals;
-  float *jacobians = items.jacobians;
-  const int item = static_cast<int>(idx / rows);
-  const int row = static_cast<int>(idx % rows);
-  const int f = items.Factor(item);
-  const float rho = penalties[f];
-  const float sqrt_rho = sqrtf(rho);
-  // z = c + λ/ρ; an inactive inequality row (z <= 0) contributes nothing.
-  const float z = scale * values[idx] + multipliers[static_cast<size_t>(f) * rows + row] / rho;
-  const bool active = !inequality || z > 0.f;
-  values[idx] = active ? sqrt_rho * z : 0.f;
-  if (jacobians != nullptr) {
-    const float w = active ? scale * sqrt_rho : 0.f;
-    float *j = jacobians + idx * pitch;
-    for (int c = 0; c < pitch; ++c) j[c] *= w;
+__device__ inline void AugmentedLagrangianItem(float *values, float *jacobian, int num_rows,
+                                               int num_columns, const float *multipliers,
+                                               float penalty, float constraint_scale,
+                                               bool is_inequality) {
+  const float sqrt_penalty = sqrtf(penalty);
+  for (int row = 0; row < num_rows; ++row) {
+    const float shifted = constraint_scale * values[row] + multipliers[row] / penalty;
+    const bool active = !is_inequality || shifted > 0.f;
+    values[row] = active ? sqrt_penalty * shifted : 0.f;
+    if (jacobian != nullptr) {
+      const float row_scale = active ? constraint_scale * sqrt_penalty : 0.f;
+      for (int k = 0; k < num_columns; ++k) jacobian[row * num_columns + k] *= row_scale;
+    }
   }
 }
 
 /**
- * The augmented-Lagrangian residual of one item, in place: its m constraint values c become
- * √ρ z with z = scale c + λ/ρ (λ: the item's m multipliers, ρ its penalty), and its Jacobian
- * (m x cols, row-major, or null) is scaled by scale √ρ; an inequality row (c <= 0) with z <= 0 is
- * inactive and becomes zero, with its Jacobian row. The per-row math of AugmentedLagrangianRow.
+ * @brief AugmentedLagrangianItem for one row of a FactorItems batch, a thread per row, in place.
+ *
+ * Row `row_index` of the batch is row row_index % rows_per_item of item row_index /
+ * rows_per_item. The multipliers and the penalty belong to the item's factor (items.Factor).
+ *
+ * @param items [in,out] The batch (core/items.h): items.residuals holds the constraint values
+ *        c (rows_per_item per item) and becomes the AL residuals; items.jacobians (or nullptr)
+ *        holds their rows, jacobian_columns floats each, scaled in place.
+ * @param rows_per_item [in] Constraint rows per item.
+ * @param jacobian_columns [in] Floats per Jacobian row.
+ * @param is_inequality [in] The rows are c <= 0 (else c = 0).
+ * @param constraint_scale [in] Multiplies c first (1, or -1 to flip c >= 0 into -c <= 0).
+ * @param multipliers [in] rows_per_item floats per factor: the multipliers λ.
+ * @param penalties [in] One float per factor: the penalty ρ (> 0).
+ * @param row_index [in] The row this thread handles, in [0, items.num_items · rows_per_item).
  */
-__device__ inline void AugmentedLagrangianItem(float *c, float *J, int m, int cols,
-                                               const float *lambda, float rho, float scale,
-                                               bool inequality) {
-  const float sqrt_rho = sqrtf(rho);
-  for (int i = 0; i < m; ++i) {
-    const float z = scale * c[i] + lambda[i] / rho;
-    const bool active = !inequality || z > 0.f;
-    c[i] = active ? sqrt_rho * z : 0.f;
-    if (J != nullptr) {
-      const float w = active ? scale * sqrt_rho : 0.f;
-      for (int k = 0; k < cols; ++k) J[i * cols + k] *= w;
-    }
+__device__ __forceinline__ void AugmentedLagrangianRow(const FactorItems &items, int rows_per_item,
+                                                       int jacobian_columns, bool is_inequality,
+                                                       float constraint_scale,
+                                                       const float *multipliers,
+                                                       const float *penalties, size_t row_index) {
+  const int item = static_cast<int>(row_index / rows_per_item);
+  const int row = static_cast<int>(row_index % rows_per_item);
+  const int factor = items.Factor(item);
+  const float penalty = penalties[factor];
+  const float sqrt_penalty = sqrtf(penalty);
+  const float multiplier = multipliers[static_cast<size_t>(factor) * rows_per_item + row];
+  const float shifted = constraint_scale * items.residuals[row_index] + multiplier / penalty;
+  const bool active = !is_inequality || shifted > 0.f;
+  items.residuals[row_index] = active ? sqrt_penalty * shifted : 0.f;
+  if (items.jacobians != nullptr) {
+    const float row_scale = active ? constraint_scale * sqrt_penalty : 0.f;
+    float *jacobian_row = items.jacobians + row_index * jacobian_columns;
+    for (int k = 0; k < jacobian_columns; ++k) jacobian_row[k] *= row_scale;
   }
 }
 

@@ -632,7 +632,8 @@ the transformed source point from the plane through :math:`p` with normal
 --------------------------------------------------------------------------------
 
 Symmetric point-to-plane ICP factor.  Both frames contribute normals;
-:math:`N = n_p + n_q`.
+:math:`N = n_p + n_q`; :math:`r = N^\top (T^{-1} p - T q)`, zero at
+:math:`p = T^2 q` (the registration result is :math:`T^2`).
 
 **Constructor**
 
@@ -2310,8 +2311,12 @@ Header: :code:`cunls/factor/symmetric_point_to_plane_factor_batch.h`
 Symmetric point-to-plane: both frames contribute normals; :math:`N = n_p + n_q`.
 
 .. math::
-   r = N^\top \bigl( T p - T^{-1} q \bigr)
-     = \bigl( (R p + t) - R^\top(q - t) \bigr)^\top N
+   r = N^\top \bigl( T^{-1} p - T q \bigr)
+     = \bigl( R^\top(p - t) - (R q + t) \bigr)^\top N
+
+:math:`T` is the half transform: the residual is zero at :math:`p = T^2 q`, so
+:math:`T^2` maps the source frame to the target frame, the same direction as
+the point-to-point and point-to-plane factors (zero at :math:`p = T q`).
 
 .. list-table::
    :header-rows: 1
@@ -2324,7 +2329,7 @@ Symmetric point-to-plane: both frames contribute normals; :math:`N = n_p + n_q`.
      - Manifold
    * - (see above)
      - 1
-     - :math:`\mathrm{d}(T p,\, T^{-1} q)` w.r.t. :math:`T`
+     - :math:`\mathrm{d}(T^{-1} p,\, T q)` w.r.t. :math:`T`
      - :math:`1 \times 6`
      - SE(3)
 

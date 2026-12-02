@@ -26,8 +26,26 @@
 #include "cunls/minimizer/minimizer.h"
 #include "cunls/minimizer/problem_partition.h"
 #include "cunls/state/state_batch_ops.h"
+#include "cunlsdx/step/control.cuh"
 
 namespace cunls {
+// Termination() holds TerminationReason codes, written by cuNLSDx's step control
+// (cunlsdx/step/control.cuh): the two enumerations have the same values.
+static_assert(
+    static_cast<int>(TerminationReason::NotDetermined) == cunlsdx::step::kNotDetermined &&
+        static_cast<int>(TerminationReason::NoFreeStates) == cunlsdx::step::kNoFreeStates &&
+        static_cast<int>(TerminationReason::CostTolerance) == cunlsdx::step::kCostTolerance &&
+        static_cast<int>(TerminationReason::StateTolerance) == cunlsdx::step::kStateTolerance &&
+        static_cast<int>(TerminationReason::RelativeReductionTolerance) ==
+            cunlsdx::step::kRelativeReductionTolerance &&
+        static_cast<int>(TerminationReason::NoCostDecrease) == cunlsdx::step::kNoCostDecrease &&
+        static_cast<int>(TerminationReason::MaxIterations) == cunlsdx::step::kMaxIterations &&
+        static_cast<int>(TerminationReason::MaxRejectedSteps) == cunlsdx::step::kMaxRejectedSteps &&
+        static_cast<int>(TerminationReason::NonFiniteStep) == cunlsdx::step::kNonFiniteStep &&
+        static_cast<int>(TerminationReason::NonFiniteCost) == cunlsdx::step::kNonFiniteCost &&
+        kNumTerminationReasons == 10,
+    "termination codes differ from cuNLSDx");
+
 namespace {
 
 constexpr int kThreads = 256;
@@ -216,9 +234,26 @@ __device__ void AddBlockToTotals(size_t num_problems, bool counted, float cost, 
   }
 }
 
-__global__ void init_control_kernel(const float *cost, size_t num_problems, float cost_tolerance,
-                                    const int *frozen, int *active, int *rejected, int *accept,
-                                    int *outcome, int *termination, float *out) {
+/** A subproblem's step-control state in the partition's arrays (cuNLSDx step::State). */
+struct StateArrays {
+  float *cost;
+  int *active, *rejected, *outcome, *termination, *iterations;
+
+  __device__ cunlsdx::step::State Load(size_t p) const {
+    return {cost[p], active[p], rejected[p], outcome[p], termination[p], iterations[p]};
+  }
+  __device__ void Store(size_t p, const cunlsdx::step::State &s) const {
+    cost[p] = s.cost;
+    active[p] = s.active;
+    rejected[p] = s.consecutive_rejections;
+    outcome[p] = s.outcome;
+    termination[p] = s.termination;
+    iterations[p] = s.iterations;
+  }
+};
+
+__global__ void init_control_kernel(StateArrays states, size_t num_problems, float cost_tolerance,
+                                    const int *frozen, int *accept, float *out) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   // Every thread reaches the one AddBlockToTotals below (it synchronizes the
   // block and shuffles the full warp): no early return.
@@ -227,20 +262,12 @@ __global__ void init_control_kernel(const float *cost, size_t num_problems, floa
   if (p < num_problems) {
     // A frozen subproblem (InnerSolve::problem_frozen) is never active: it takes
     // no step and keeps its states.
-    const bool is_frozen = frozen != nullptr && frozen[p] > 0;
-    const int is_active = cost[p] >= cost_tolerance && !is_frozen && isfinite(cost[p]);
-    active[p] = is_active;
-    TerminationReason reason = TerminationReason::NotDetermined;
-    if (!is_active && !is_frozen) {
-      reason =
-          isfinite(cost[p]) ? TerminationReason::CostTolerance : TerminationReason::NonFiniteCost;
-    }
-    termination[p] = static_cast<int>(reason);
-    rejected[p] = 0;
+    const cunlsdx::step::State s =
+        cunlsdx::step::Begin(states.cost[p], cost_tolerance, frozen != nullptr && frozen[p] > 0);
+    states.Store(p, s);
     accept[p] = 0;
-    outcome[p] = kStepInactive;
-    my_cost = cost[p];
-    my_active = is_active;
+    my_cost = s.cost;
+    my_active = s.active;
   }
   AddBlockToTotals(num_problems, p < num_problems, my_cost, my_active, out);
 }
@@ -262,65 +289,30 @@ __global__ void line_search_kernel(size_t num_problems, const float *cost, const
 
 /**
  * The decision shared by every minimizer, per subproblem, from the
- * minimizer's classification (reject, converged); see ProblemPartition::StepControl.
+ * minimizer's classification (reject, converged): cuNLSDx's step::Advance.
  */
-__global__ void step_control_kernel(StepControlParams params, size_t num_problems, float *cost,
-                                    const float *new_cost, const float *step_squared,
-                                    const int *reject, const int *converged, const int *shortened,
-                                    int *active, int *rejected, int *accept, int *outcome,
-                                    int *termination, float *out) {
+__global__ void step_control_kernel(StepControlParams params, size_t num_problems,
+                                    StateArrays states, const float *new_cost,
+                                    const float *step_squared, const int *reject,
+                                    const int *converged, const int *shortened, int *accept,
+                                    float *out) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   // Every thread reaches the one AddBlockToTotals below (it synchronizes the
   // block and shuffles the full warp): no early return.
   float my_cost = 0.f;
   int my_active = 0;
   if (p < num_problems) {
-    int take = 0;
-    int result = kStepInactive;
-    if (active[p]) {
-      const float current = cost[p], updated = new_cost[p];
-      // A non-finite step (a failed linear solve) or a step to a non-finite
-      // cost is rejected, never taken. The step is checked on its own: factors
-      // may give an invalid state (e.g. a NaN point) a finite, even zero, cost.
-      const bool finite = isfinite(updated) && isfinite(step_squared[p]);
-      const bool is_rejected = reject[p] != 0 || !finite;
-      if (params.line_search && finite && updated < current && (shortened[p] || is_rejected)) {
-        // Line search: a (possibly shortened) step that decreases the cost is
-        // taken (see MinimizerOptions::max_line_search_steps).
-        take = 1;
-        rejected[p] = 0;
-        result = kStepLineSearched;
-      } else if (converged[p] != 0 && finite) {
-        take = updated <= current;
-        active[p] = 0;
-        termination[p] = converged[p];
-        result = kStepConverged;
-      } else if (is_rejected) {
-        rejected[p] += 1;
-        if (params.max_consecutive_rejected_steps > 0 &&
-            rejected[p] >= params.max_consecutive_rejected_steps) {
-          active[p] = 0;
-          termination[p] = static_cast<int>(finite ? TerminationReason::MaxRejectedSteps
-                                                   : TerminationReason::NonFiniteStep);
-        }
-        result = kStepRejected;
-      } else {
-        take = 1;
-        rejected[p] = 0;
-        result = kStepTaken;
-      }
-      if (take) cost[p] = updated;
-      // Its own iteration cap (InnerSolve::problem_iteration_cap) ends its part of the call.
-      if (active[p] && params.iteration_cap != nullptr &&
-          params.iterations_done >= params.iteration_cap[p]) {
-        active[p] = 0;
-        termination[p] = static_cast<int>(TerminationReason::MaxIterations);
-      }
-    }
+    cunlsdx::step::State s = states.Load(p);
+    const cunlsdx::step::Policy policy{
+        params.max_consecutive_rejected_steps,
+        params.iteration_cap != nullptr ? params.iteration_cap[p] : 0, params.line_search};
+    const cunlsdx::step::StepDecision d{0.f, reject[p] != 0, converged[p]};
+    const bool take =
+        cunlsdx::step::Advance(d, new_cost[p], step_squared[p], shortened[p] != 0, policy, s);
+    states.Store(p, s);
     accept[p] = take;
-    outcome[p] = result;
-    my_cost = cost[p];
-    my_active = active[p];
+    my_cost = s.cost;
+    my_active = s.active;
     if (num_problems == 1) out[2] = static_cast<float>(take);
   }
   AddBlockToTotals(num_problems, p < num_problems, my_cost, my_active, out);
@@ -342,12 +334,14 @@ __global__ void active_rows_kernel(size_t num_rows, const int *row_problem, cons
 }
 
 /** Still-active subproblems hit the iteration cap; counts per reason. */
-__global__ void finish_termination_kernel(size_t num_problems, const int *active, int *termination,
+__global__ void finish_termination_kernel(size_t num_problems, StateArrays states,
                                           unsigned int *counts) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (p >= num_problems) return;
-  if (active[p]) termination[p] = static_cast<int>(TerminationReason::MaxIterations);
-  atomicAdd(counts + termination[p], 1u);
+  cunlsdx::step::State s = states.Load(p);
+  cunlsdx::step::Finish(s);
+  states.Store(p, s);
+  atomicAdd(counts + s.termination, 1u);
 }
 
 /**
@@ -430,7 +424,7 @@ void ProblemPartition::Build(cudaStream_t stream, const Problem &problem,
   num_rows_ = num_rows;
   for (auto *v : {&cost_, &new_cost_, &step_squared_, &step_scale_}) v->resize(num_problems_);
   for (auto *v : {&active_, &rejected_, &reject_, &converged_, &outcome_, &accept_, &shortened_,
-                  &termination_}) {
+                  &termination_, &iterations_}) {
     v->resize(num_problems_);
   }
   // The reductions of one subproblem (SumFactorCosts, SumRows) allocate nothing in a solve.
@@ -590,8 +584,9 @@ void ProblemPartition::InitStepControl(cudaStream_t stream, float cost_tolerance
                                        float *d_out) {
   if (num_problems_ > 1) THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out, 0, 2 * sizeof(float), stream));
   init_control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
-      cost_.data(), num_problems_, cost_tolerance, frozen, active_.data(), rejected_.data(),
-      accept_.data(), outcome_.data(), termination_.data(), d_out);
+      {cost_.data(), active_.data(), rejected_.data(), outcome_.data(), termination_.data(),
+       iterations_.data()},
+      num_problems_, cost_tolerance, frozen, accept_.data(), d_out);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
@@ -599,9 +594,11 @@ void ProblemPartition::StepControl(cudaStream_t stream, const StepControlParams 
                                    float *d_out) {
   if (num_problems_ > 1) THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out, 0, 2 * sizeof(float), stream));
   step_control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
-      params, num_problems_, cost_.data(), new_cost_.data(), step_squared_.data(), reject_.data(),
-      converged_.data(), shortened_.data(), active_.data(), rejected_.data(), accept_.data(),
-      outcome_.data(), termination_.data(), d_out);
+      params, num_problems_,
+      {cost_.data(), active_.data(), rejected_.data(), outcome_.data(), termination_.data(),
+       iterations_.data()},
+      new_cost_.data(), step_squared_.data(), reject_.data(), converged_.data(), shortened_.data(),
+      accept_.data(), d_out);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
@@ -624,7 +621,10 @@ void ProblemPartition::FinishTermination(cudaStream_t stream, unsigned int *d_co
   THROW_ON_CUDA_ERROR(
       cudaMemsetAsync(d_counts, 0, kNumTerminationReasons * sizeof(unsigned int), stream));
   finish_termination_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
-      num_problems_, active_.data(), termination_.data(), d_counts);
+      num_problems_,
+      {cost_.data(), active_.data(), rejected_.data(), outcome_.data(), termination_.data(),
+       iterations_.data()},
+      d_counts);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 

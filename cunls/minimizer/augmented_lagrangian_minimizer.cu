@@ -39,8 +39,8 @@
 #include "cunls/state/state_batch.h"
 #include "cunls/state/state_batch_ops.h"
 #include "cunls/state/vector_state_batch.h"
-#include "cunlsdx/al/multipliers.cuh"
-#include "cunlsdx/al/penalty.cuh"
+#include "cunlsdx/al/outer.cuh"
+#include "cunlsdx/manifold/bounds.cuh"
 
 namespace cunls {
 namespace {
@@ -92,22 +92,6 @@ __device__ inline float DecayedPenalty(float penalty, float factor, float floor,
   return fminf(fmaxf(penalty / factor, floor), ceiling);
 }
 
-/** A component projected onto its box [lower, upper]. */
-__device__ inline float ProjectToBox(float x, float lower, float upper) {
-  return fminf(fmaxf(x, lower), upper);
-}
-
-/**
- * Whether a component is held at a bound: it sits at one (within a relative 1e-6, which
- * catches float round-off after a projection) and `direction` (the right-hand side, minus the
- * gradient) points outward. A held component's step is zeroed for the next solve.
- */
-__device__ inline bool HeldAtBound(float x, float lower, float upper, float direction) {
-  const bool at_lower = x <= lower + 1e-6f * (1.f + fabsf(lower));
-  const bool at_upper = x >= upper - 1e-6f * (1.f + fabsf(upper));
-  return (at_lower && direction <= 0.f) || (at_upper && direction >= 0.f);
-}
-
 /// A violation above this fraction of the previous one is stagnating.
 constexpr float kStagnation = 0.9f;
 
@@ -127,16 +111,6 @@ __device__ void AtomicMaxNonNegative(float *address, float v) {
   atomicMax(reinterpret_cast<int *>(address), __float_as_int(v));
 }
 
-/** One thread per constraint row of a batch: the row's violation goes into violation[problem]. */
-__global__ void violation_kernel(bool inequality, const float *values, size_t num_rows_total,
-                                 int rows, const int *factor_problem, float *violation) {
-  const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (idx >= num_rows_total) return;
-  const int f = static_cast<int>(idx / rows);
-  const int p = factor_problem != nullptr ? factor_problem[f] : 0;
-  AtomicMaxNonNegative(violation + p, ::cunlsdx::al::RowViolation(values[idx], inequality));
-}
-
 /**
  * Whether subproblem p's inner solve failed: a non-finite cost or step. `inner_reason` (null in
  * real time, where nothing is read back) is the TerminationReason of each subproblem's inner
@@ -149,32 +123,23 @@ __device__ inline bool InnerSolveFailed(const int *inner_reason, int p) {
 }
 
 /**
- * One thread per constraint row of a batch: the first-order multiplier update
- * λ <- λ + ρ c of the subproblems that took part in the inner solve, before the
- * control step. `penalty` holds the batch's penalty per subproblem as the inner
- * solve used it (the control step grows it afterwards): λ + ρ c(x) is the
- * multiplier estimate of that subproblem's optimum, and with a grown penalty
- * the update would overshoot, the violation would oscillate with growing
- * amplitude and the penalty run to its cap (cunlsdx/al/penalty.cuh). A
- * subproblem whose inner solve failed (InnerSolveFailed: the control step fails it
- * next) keeps its multipliers, and so does a row whose value or update is not
- * finite, so a warm start never inherits a failed iteration's update; a subproblem
- * that finishes now keeps the updated multipliers.
+ * One thread per constraint row of a batch, after an inner solve: cuNLSDx's al::UpdateRow. The
+ * row's violation goes into violation[problem]; its multiplier is updated (λ + ρ c, with
+ * `penalty`: the batch's penalty per subproblem as the inner solve used it, before the control
+ * step grows it) for the subproblems that took part in the inner solve and did not fail
+ * (InnerSolveFailed: the control step fails them next), so a warm start never inherits a failed
+ * iteration's update; a subproblem that finishes now keeps the updated multipliers.
  */
-__global__ void multiplier_kernel(bool inequality, const float *values, size_t num_rows_total,
-                                  int rows, const int *factor_problem, const int *status,
-                                  const int *inner_reason, const float *penalty,
-                                  float *multipliers) {
+__global__ void row_kernel(bool inequality, const float *values, size_t num_rows_total, int rows,
+                           const int *factor_problem, const int *status, const int *inner_reason,
+                           const float *penalty, float *multipliers, float *violation) {
   const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (idx >= num_rows_total) return;
   const int f = static_cast<int>(idx / rows);
   const int p = factor_problem != nullptr ? factor_problem[f] : 0;
-  if (!IsIterating(status[p]) || InnerSolveFailed(inner_reason, p) || !isfinite(values[idx])) {
-    return;
-  }
-  const float updated =
-      ::cunlsdx::al::UpdatedMultiplier(multipliers[idx], penalty[p], values[idx], inequality);
-  if (isfinite(updated)) multipliers[idx] = updated;
+  const bool update = IsIterating(status[p]) && !InnerSolveFailed(inner_reason, p);
+  AtomicMaxNonNegative(violation + p, ::cunlsdx::al::UpdateRow(values[idx], inequality, penalty[p],
+                                                               update, multipliers[idx]));
 }
 
 /**
@@ -210,9 +175,8 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
     bool stalled = false;
     for (int c = 0; c < num_constraints; ++c) {
       const size_t k = c * num_problems + p;
-      penalty[k] = ::cunlsdx::al::UpdatedPenalty(rule, violation[k], prev_violation[k], penalty[k],
-                                                 tolerance, at_cap[p] != 0, &stalled);
-      prev_violation[k] = violation[k];
+      ::cunlsdx::al::UpdateGroup(rule, violation[k], tolerance, at_cap[p] != 0, prev_violation[k],
+                                 penalty[k], stalled);
     }
     status[p] = NextStatus(status[p], vp, tolerance, solved_fully, at_cap[p] != 0, stalled, polish);
   }
@@ -282,7 +246,7 @@ __global__ void project_kernel(float *x, const int *column_offsets, const float 
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i >= n || column_offsets[i / dim] < 0) return;
   const long long k = BoundedIndex(i, dim, ambient, offsets);
-  if (k >= 0) x[k] = ProjectToBox(x[k], lower[i], upper[i]);
+  if (k >= 0) x[k] = ::cunlsdx::manifold::ProjectToBox(x[k], lower[i], upper[i]);
 }
 
 /**
@@ -301,7 +265,9 @@ __global__ void hold_kernel(const float *x, const int *column_offsets, const flo
   const long long k = BoundedIndex(i, dim, ambient, offsets);
   if (k < 0) return;
   const int row = column + static_cast<int>(i % dim);
-  if (HeldAtBound(x[k], lower[i], upper[i], direction[row])) mask[row] = 0.f;
+  if (::cunlsdx::manifold::HeldAtBound(x[k], lower[i], upper[i], direction[row])) {
+    mask[row] = 0.f;
+  }
 }
 
 /**
@@ -834,10 +800,12 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
                inner.num_iterations, cap, inner.final_cost);
     if (!track) continue;
 
-    // Constraint values and violations at the new states.
+    // Constraint values at the new states; then per row the violation and the multiplier, with
+    // the penalties the inner solve used (al::UpdateRow); the control step grows them after.
     if (num_slots > 0) {
       THROW_ON_CUDA_ERROR(cudaMemsetAsync(violation_.data(), 0, num_slots * sizeof(float), stream));
     }
+    const int *inner_reason = real_time ? nullptr : minimizer_.SubproblemTerminationReasons();
     size_t offset = 0;
     for (size_t c = 0; c < constraints_.size(); ++c) {
       const ConstraintBatchState &con = constraints_[c];
@@ -847,27 +815,12 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
                                          problem.DeviceStatePointers(con.residual_batch), stream)) {
         throw std::runtime_error("AugmentedLagrangianMinimizer: constraint evaluation failed");
       }
-      violation_kernel<<<Blocks(rows), kThreads, 0, stream>>>(
-          con.batch->Kind() == ConstraintKind::kInequality, values_.data() + offset, rows,
-          static_cast<int>(con.batch->ResidualsSize()),
-          con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
-          violation_.data() + c * num_problems_);
-      THROW_ON_CUDA_ERROR(cudaGetLastError());
-      offset += rows;
-    }
-    // The multipliers, with the penalties the inner solve used; then the control step grows them.
-    const int *inner_reason = real_time ? nullptr : minimizer_.SubproblemTerminationReasons();
-    offset = 0;
-    for (size_t c = 0; c < constraints_.size(); ++c) {
-      const ConstraintBatchState &con = constraints_[c];
-      const size_t rows = con.num_factors * con.batch->ResidualsSize();
-      if (rows == 0) continue;
-      multiplier_kernel<<<Blocks(rows), kThreads, 0, stream>>>(
+      row_kernel<<<Blocks(rows), kThreads, 0, stream>>>(
           con.batch->Kind() == ConstraintKind::kInequality, values_.data() + offset, rows,
           static_cast<int>(con.batch->ResidualsSize()),
           con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
           problem_status_.data(), inner_reason, penalty_.data() + c * num_problems_,
-          con.batch->Multipliers());
+          con.batch->Multipliers(), violation_.data() + c * num_problems_);
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       offset += rows;
     }

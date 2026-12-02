@@ -27,8 +27,7 @@
 #include <vector>
 
 #include "bench_util.h"
-#include "cunlsdx/al/multipliers.cuh"
-#include "cunlsdx/al/penalty.cuh"
+#include "cunlsdx/al/outer.cuh"
 #include "cunlsdx/core/memory.cuh"
 #include "cunlsdx/lie/lie.cuh"
 #include "cunlsdx/loss/robust_loss.cuh"
@@ -52,16 +51,16 @@ constexpr unsigned kBlocks = (kN + kThreads - 1) / kThreads;
     __VA_ARGS__                                                         \
   }
 
-ELEMENT_KERNEL(ExpSO3Kernel, { lie::ExpSO3(in + 3 * t, out + 9 * t, 3); })
-ELEMENT_KERNEL(LogSO3Kernel, { lie::LogSO3(in + 9 * t, 3, out + 3 * t); })
-ELEMENT_KERNEL(ExpSE2Kernel, { lie::ExpSE2(in + 3 * t, out + 9 * t); })
-ELEMENT_KERNEL(LogSE2Kernel, { lie::LogSE2(in + 9 * t, out + 3 * t); })
-ELEMENT_KERNEL(ExpSE3Kernel, { lie::ExpSE3(in + 6 * t, out + 16 * t, 4); })
-ELEMENT_KERNEL(LogSE3Kernel, { lie::LogSE3(in + 16 * t, 4, out + 6 * t); })
+ELEMENT_KERNEL(ExpSO3Kernel, { lie::SO3Exp(in + 3 * t, out + 9 * t, 3); })
+ELEMENT_KERNEL(LogSO3Kernel, { lie::SO3Log(in + 9 * t, 3, out + 3 * t); })
+ELEMENT_KERNEL(ExpSE2Kernel, { lie::SE2Exp(in + 3 * t, out + 9 * t); })
+ELEMENT_KERNEL(LogSE2Kernel, { lie::SE2Log(in + 9 * t, out + 3 * t); })
+ELEMENT_KERNEL(ExpSE3Kernel, { lie::SE3Exp(in + 6 * t, out + 16 * t, 4); })
+ELEMENT_KERNEL(LogSE3Kernel, { lie::SE3Log(in + 16 * t, 4, out + 6 * t); })
 // The same, written the recommended way: the map into registers, then 16-byte vector stores.
 ELEMENT_KERNEL(ExpSE3RegistersKernel, {
   float T[16];
-  lie::ExpSE3(in + 6 * t, T, 4);
+  lie::SE3Exp(in + 6 * t, T, 4);
   Store16(out + 16 * t, T);
 })
 // 9-float outputs cannot use 16-byte stores: stage the warp's rows in shared memory, then store
@@ -70,14 +69,14 @@ __global__ void ExpSO3WarpRowsKernel(const float *in, const float *, float *out)
   __shared__ float stage[kThreads / 32][32 * 9];
   const int t = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x % 32;
   float R[9];
-  lie::ExpSO3(in + 3 * t, R, 3);
+  lie::SO3Exp(in + 3 * t, R, 3);
   WriteWarpRows<9, 9>(stage[threadIdx.x / 32], lane, R, 9, 32, out + 9 * (t - lane), 9);
 }
 __global__ void ExpSE2WarpRowsKernel(const float *in, const float *, float *out) {
   __shared__ float stage[kThreads / 32][32 * 9];
   const int t = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x % 32;
   float T[9];
-  lie::ExpSE2(in + 3 * t, T);
+  lie::SE2Exp(in + 3 * t, T);
   WriteWarpRows<9, 9>(stage[threadIdx.x / 32], lane, T, 9, 32, out + 9 * (t - lane), 9);
 }
 ELEMENT_KERNEL(SE3PlusRegistersKernel, {
@@ -100,23 +99,24 @@ ELEMENT_KERNEL(VectorPlusKernel, {
 })
 ELEMENT_KERNEL(CauchyKernel, {
   const loss::LossValue v = loss::Cauchy{1.f, 1.f}(in[t]);
-  out[3 * t] = v.rho;
-  out[3 * t + 1] = v.first;
-  out[3 * t + 2] = v.second;
+  out[3 * t] = v.value;
+  out[3 * t + 1] = v.derivative;
+  out[3 * t + 2] = v.second_derivative;
 })
 // AL multiplier pass: read c, λ (and ρ per 64 rows), write λ; the violation into a max.
 ELEMENT_KERNEL(MultiplierKernel, {
   const float c = in[t];
-  out[t] = al::UpdatedMultiplier(in2[t], in2[kN + t / 64], c, t % 2 == 0);
+  out[t] = al::NextMultiplier(in2[t], in2[kN + t / 64], c, t % 2 == 0);
   const float v = al::RowViolation(c, t % 2 == 0);
   if (v > 1e30f) out[kN] = v;
 })
 // LM step classification per subproblem: read cost, new cost, |δ|², δᵀDδ, δᵀHδ, λ; write ρ.
 ELEMENT_KERNEL(ClassifyKernel, {
   const step::StepTolerances tol{1e-10f, 1e-10f, 1e-8f, 1e-3f};
-  const step::StepDecision d = step::ClassifyLmStep(in[t], in[kN + t], in[2 * kN + t], in2[t],
-                                                    in2[kN + t], in2[2 * kN + t], tol);
-  out[t] = d.quality + d.reject + d.converged;
+  const step::StepDecision d = step::ClassifyLmStepByCost(
+      in[t], {in[kN + t], 0.f, in[2 * kN + t], in2[t], in2[kN + t], 0.f, 0.f}, in2[2 * kN + t],
+      tol);
+  out[t] = d.gain_ratio + d.rejected + d.convergence;
 })
 // AL penalty update per constraint group: read violation, previous violation, penalty; write
 // penalty and whether it stalled.
@@ -124,7 +124,7 @@ ELEMENT_KERNEL(PenaltyKernel, {
   const al::PenaltyRule rule{0.25f, 10.f, 1e8f, 0.9f};
   bool stalled = false;
   const float v = in[t];
-  out[t] = al::UpdatedPenalty(rule, v, in[kN + t], in2[t], 1e-6f, false, &stalled);
+  out[t] = al::NextPenalty(rule, v, in[kN + t], in2[t], 1e-6f, false, stalled);
   out[kN + t] = stalled;
 })
 

@@ -18,7 +18,8 @@
 /**
  * @file so3.cuh
  * @brief SO(3): skew matrices, Exp / Log, the left Jacobian and its inverse, and the
- * small 3 x 3 products the other groups build on. *
+ * small 3 x 3 products the other groups build on.
+ *
  * Conventions: right perturbation X Exp(δ); matrices row-major; SE(2) tangent
  * [v_x, v_y, θ], SE(3) tangent [φ, ρ] with t = J_l(φ) ρ.
  * Device code only: compiles with NVRTC.
@@ -32,54 +33,86 @@ namespace cunlsdx {
 namespace lie {
 
 /**
- * (a/2) cot(a/2) and (1 - (a/2) cot(a/2)) / a, accurate in float32 for all a
- * in (-2 pi, 2 pi): a series below |a| = 0.5 (where the second cancels).
+ * @brief The coefficients h = (a/2) cot(a/2) and (1 - h) / a of an angle a, accurate in float32.
+ *
+ * Building block of the SO(3) and SE(2) inverse Jacobians (J⁻¹ = h I - [φ]ₓ / 2 + ...). The
+ * second coefficient cancels catastrophically in its closed form near a = 0, so both use their
+ * Taylor series (to a⁸) below |a| = 0.5. Valid for a in (-2π, 2π); h has poles at ±2π.
+ *
+ * @param angle [in] The angle a in radians, |a| < 2π.
+ * @param half_cot [out] h = (a/2) cot(a/2) (1 at a = 0; even in a).
+ * @param one_minus_half_cot_over_angle [out] (1 - h) / a (a/12 near 0; odd in a).
  */
-__device__ __forceinline__ void HalfCotCoefficients(float a, float *half_cot, float *rest) {
-  const float a2 = a * a;
-  if (fabsf(a) < 0.5f) {
+__device__ __forceinline__ void HalfCotCoefficients(float angle, float *half_cot,
+                                                    float *one_minus_half_cot_over_angle) {
+  const float a2 = angle * angle;
+  if (fabsf(angle) < 0.5f) {
     const float q =
         1.0f / 12.0f + a2 * (1.0f / 720.0f + a2 * (1.0f / 30240.0f + a2 * (1.0f / 1209600.0f)));
     *half_cot = 1.0f - a2 * q;
-    *rest = a * q;
+    *one_minus_half_cot_over_angle = angle * q;
   } else {
-    const float h = 0.5f * a;
+    const float h = 0.5f * angle;
     *half_cot = h * cosf(h) / sinf(h);
-    *rest = (1.0f - *half_cot) / a;
+    *one_minus_half_cot_over_angle = (1.0f - *half_cot) / angle;
   }
 }
 
-/** [v]_x (3x3, rows `pitch` apart). */
-__device__ __forceinline__ void SkewMatrix(const float *v, float *ptr, const size_t pitch) {
-  ptr[0 * pitch + 0] = 0;
-  ptr[0 * pitch + 1] = -v[2];
-  ptr[0 * pitch + 2] = v[1];
-  ptr[1 * pitch + 0] = v[2];
-  ptr[1 * pitch + 1] = 0;
-  ptr[1 * pitch + 2] = -v[0];
-  ptr[2 * pitch + 0] = -v[1];
-  ptr[2 * pitch + 1] = v[0];
-  ptr[2 * pitch + 2] = 0;
+/**
+ * @brief The skew-symmetric matrix [v]ₓ of a 3-vector, so [v]ₓ a = v × a.
+ *
+ * Writes all 9 entries of a 3 x 3 block whose rows are `pitch` floats apart, so the block can sit
+ * inside a larger row-major matrix. `skew` must not overlap `vector`.
+ *
+ * @param vector [in] 3 floats v = (v_x, v_y, v_z).
+ * @param skew [out] 3 x 3 floats, row-major, rows `pitch` apart:
+ *        [[0, -v_z, v_y], [v_z, 0, -v_x], [-v_y, v_x, 0]].
+ * @param pitch [in] Distance in floats between consecutive rows of `skew` (3 for a contiguous
+ *        3 x 3).
+ */
+__device__ __forceinline__ void SkewMatrix(const float *vector, float *skew, const size_t pitch) {
+  skew[0 * pitch + 0] = 0;
+  skew[0 * pitch + 1] = -vector[2];
+  skew[0 * pitch + 2] = vector[1];
+  skew[1 * pitch + 0] = vector[2];
+  skew[1 * pitch + 1] = 0;
+  skew[1 * pitch + 2] = -vector[0];
+  skew[2 * pitch + 0] = -vector[1];
+  skew[2 * pitch + 1] = vector[0];
+  skew[2 * pitch + 2] = 0;
 }
 
 /**
- * k1 I + k2 [phi]_x + k3 phi phi^T (rows `pitch` apart); below |phi| = tol,
- * I + k4 [phi]_x (the first-order form of every caller).
+ * @brief The 3 x 3 matrix k1 I + k2 [φ]ₓ + k3 φ φᵀ, the common form of Exp(φ), J_l(φ) and J_l⁻¹(φ)
+ * of SO(3).
+ *
+ * SO3Exp, SO3LeftJacobian and SO3LeftJacobianInverse call it with their coefficients. Below
+ * |φ| = `tol` it writes the first-order form I + k4 [φ]ₓ instead (k1, k2, k3 are then ignored),
+ * so callers need not evaluate their coefficients at 0.
+ *
+ * @param phi [in] 3 floats: the rotation vector φ.
+ * @param k1 [in] Coefficient of I.
+ * @param k2 [in] Coefficient of [φ]ₓ.
+ * @param k3 [in] Coefficient of φ φᵀ.
+ * @param k4 [in] Coefficient of [φ]ₓ in the first-order form used below |φ| = `tol`.
+ * @param matrix [out] 3 x 3 floats, row-major, rows `pitch` apart. Must not overlap `phi`.
+ * @param pitch [in] Distance in floats between consecutive rows of `matrix` (3 if contiguous).
+ * @param tol [in] Angle |φ| (radians) below which the first-order form is written.
  */
 __device__ __forceinline__ void RodriguesMatrix(const float *phi, float k1, float k2, float k3,
-                                                float k4, float *ptr, const size_t pitch,
+                                                float k4, float *matrix, const size_t pitch,
                                                 float tol = 1e-5f) {
   float theta = norm3df(phi[0], phi[1], phi[2]);
   if (theta < tol) {
-    ptr[0 * pitch + 0] = 1;
-    ptr[0 * pitch + 1] = -k4 * phi[2];
-    ptr[0 * pitch + 2] = k4 * phi[1];
-    ptr[1 * pitch + 0] = k4 * phi[2];
-    ptr[1 * pitch + 1] = 1;
-    ptr[1 * pitch + 2] = -k4 * phi[0];
-    ptr[2 * pitch + 0] = -k4 * phi[1];
-    ptr[2 * pitch + 1] = k4 * phi[0];
-    ptr[2 * pitch + 2] = 1;
+    matrix[0 * pitch + 0] = 1;
+    matrix[0 * pitch + 1] = -k4 * phi[2];
+    matrix[0 * pitch + 2] = k4 * phi[1];
+    matrix[1 * pitch + 0] = k4 * phi[2];
+    matrix[1 * pitch + 1] = 1;
+    matrix[1 * pitch + 2] = -k4 * phi[0];
+    matrix[2 * pitch + 0] = -k4 * phi[1];
+    matrix[2 * pitch + 1] = k4 * phi[0];
+    matrix[2 * pitch + 2] = 1;
     return;
   }
   float a = k2 * phi[2];
@@ -88,59 +121,100 @@ __device__ __forceinline__ void RodriguesMatrix(const float *phi, float k1, floa
   float phi01 = k3 * phi[0] * phi[1];
   float phi02 = k3 * phi[0] * phi[2];
   float phi12 = k3 * phi[1] * phi[2];
-  ptr[0 * pitch + 0] = k1 + k3 * phi[0] * phi[0];
-  ptr[0 * pitch + 1] = -a + phi01;
-  ptr[0 * pitch + 2] = b + phi02;
-  ptr[1 * pitch + 0] = a + phi01;
-  ptr[1 * pitch + 1] = k1 + k3 * phi[1] * phi[1];
-  ptr[1 * pitch + 2] = -c + phi12;
-  ptr[2 * pitch + 0] = -b + phi02;
-  ptr[2 * pitch + 1] = c + phi12;
-  ptr[2 * pitch + 2] = k1 + k3 * phi[2] * phi[2];
+  matrix[0 * pitch + 0] = k1 + k3 * phi[0] * phi[0];
+  matrix[0 * pitch + 1] = -a + phi01;
+  matrix[0 * pitch + 2] = b + phi02;
+  matrix[1 * pitch + 0] = a + phi01;
+  matrix[1 * pitch + 1] = k1 + k3 * phi[1] * phi[1];
+  matrix[1 * pitch + 2] = -c + phi12;
+  matrix[2 * pitch + 0] = -b + phi02;
+  matrix[2 * pitch + 1] = c + phi12;
+  matrix[2 * pitch + 2] = k1 + k3 * phi[2] * phi[2];
 }
 
 /**
- * sin(θ)/θ, (1 - cos θ)/θ² and (θ - sin θ)/θ³ for θ = |phi|, accurate in
- * float32 at every angle: 1 - cos θ = 2 sin²(θ/2) (no cancellation) and a
- * series for the third below θ = 0.3 (the direct forms lose all precision
- * near θ = 1e-4).
+ * @brief sin θ / θ, (1 - cos θ) / θ² and (θ - sin θ) / θ³, accurate in float32 at every angle.
+ *
+ * The coefficients of Exp(φ) = I + (sin θ/θ) [φ]ₓ + ((1 - cos θ)/θ²) [φ]ₓ² and of J_l(φ). Below
+ * θ = 0.3 all three use their Taylor series (to θ⁴); above, 1 - cos θ is evaluated as
+ * 2 sin²(θ/2), so nothing cancels (the direct forms lose all precision near θ = 1e-4).
+ *
+ * @param theta [in] The rotation angle θ = |φ| >= 0, radians.
+ * @param sin_over_theta [out] sin θ / θ (1 at θ = 0).
+ * @param one_minus_cos_over_theta2 [out] (1 - cos θ) / θ² (1/2 at θ = 0).
+ * @param theta_minus_sin_over_theta3 [out] (θ - sin θ) / θ³ (1/6 at θ = 0).
  */
-__device__ __forceinline__ void SO3Coefficients(float theta, float *sin_over, float *one_minus_cos,
-                                                float *theta_minus_sin) {
+__device__ __forceinline__ void SO3Coefficients(float theta, float *sin_over_theta,
+                                                float *one_minus_cos_over_theta2,
+                                                float *theta_minus_sin_over_theta3) {
   const float t2 = theta * theta;
   if (theta < 0.3f) {
-    *sin_over = 1.f - t2 / 6.f + t2 * t2 / 120.f;
-    *one_minus_cos = 0.5f - t2 / 24.f + t2 * t2 / 720.f;
-    *theta_minus_sin = 1.f / 6.f - t2 / 120.f + t2 * t2 / 5040.f;
+    *sin_over_theta = 1.f - t2 / 6.f + t2 * t2 / 120.f;
+    *one_minus_cos_over_theta2 = 0.5f - t2 / 24.f + t2 * t2 / 720.f;
+    *theta_minus_sin_over_theta3 = 1.f / 6.f - t2 / 120.f + t2 * t2 / 5040.f;
   } else {
     const float h = sinf(0.5f * theta);
     const float s = sinf(theta);
-    *sin_over = s / theta;
-    *one_minus_cos = 2.f * h * h / t2;
-    *theta_minus_sin = (theta - s) / (t2 * theta);
+    *sin_over_theta = s / theta;
+    *one_minus_cos_over_theta2 = 2.f * h * h / t2;
+    *theta_minus_sin_over_theta3 = (theta - s) / (t2 * theta);
   }
 }
 
-/** R = Exp(phi) (Rodrigues; rows `pitch` apart). */
-__device__ __forceinline__ void ExpSO3(const float *phi, float *ptr, const size_t pitch) {
+/**
+ * @brief The rotation R = Exp(φ) of a rotation vector (Rodrigues' formula).
+ *
+ * R = I + (sin θ/θ) [φ]ₓ + ((1 - cos θ)/θ²) [φ]ₓ², θ = |φ|, with the float32-safe
+ * coefficients of SO3Coefficients; I + [φ]ₓ below θ = 1e-5. Use it to apply a rotation update
+ * R Exp(δ) or to build a rotation from axis-angle.
+ *
+ * @param phi [in] 3 floats: the rotation vector φ (axis times angle, radians).
+ * @param rotation [out] 3 x 3 floats, row-major, rows `pitch` apart. Must not overlap `phi`.
+ * @param pitch [in] Distance in floats between consecutive rows of `rotation` (3 for a contiguous
+ *        3 x 3, 4 for the rotation block of a 4 x 4 transform).
+ */
+__device__ __forceinline__ void SO3Exp(const float *phi, float *rotation, const size_t pitch) {
   const float theta = norm3df(phi[0], phi[1], phi[2]);
   float a, b, c;
   SO3Coefficients(theta, &a, &b, &c);
   // I + a [phi]x + b [phi]x² = (1 - b θ²) I + a [phi]x + b phi phi^T
-  RodriguesMatrix(phi, 1.f - b * theta * theta, a, b, 1, ptr, pitch);
+  RodriguesMatrix(phi, 1.f - b * theta * theta, a, b, 1, rotation, pitch);
 }
 
-/** J_l(phi) of SO(3) (rows `pitch` apart). J_r(phi) = J_l(-phi). */
-__device__ __forceinline__ void SO3JacobianLeft(const float *phi, float *ptr, const size_t pitch) {
+/**
+ * @brief The left Jacobian J_l(φ) of SO(3).
+ *
+ * J_l(φ) = I + ((1 - cos θ)/θ²) [φ]ₓ + ((θ - sin θ)/θ³) [φ]ₓ², θ = |φ|; I + [φ]ₓ / 2 below
+ * θ = 1e-5. For the right Jacobian pass -φ: J_r(φ) = J_l(-φ).
+ *
+ * @param phi [in] 3 floats: the rotation vector φ.
+ * @param jacobian [out] 3 x 3 floats, row-major, rows `pitch` apart. Must not overlap `phi`.
+ * @param pitch [in] Distance in floats between consecutive rows of `jacobian` (3 if contiguous;
+ *        6 for a block of a 6 x 6 matrix).
+ */
+__device__ __forceinline__ void SO3LeftJacobian(const float *phi, float *jacobian,
+                                                const size_t pitch) {
   const float theta = norm3df(phi[0], phi[1], phi[2]);
   float a, b, c;
   SO3Coefficients(theta, &a, &b, &c);
   // I + b [phi]x + c [phi]x² = (1 - c θ²) I + b [phi]x + c phi phi^T, 1 - c θ² = a
-  RodriguesMatrix(phi, a, b, c, 0.5, ptr, pitch);
+  RodriguesMatrix(phi, a, b, c, 0.5, jacobian, pitch);
 }
 
-/** J_l(phi)^{-1} of SO(3) (rows `pitch` apart). J_r^{-1}(phi) = J_l^{-1}(-phi). */
-__device__ __forceinline__ void SO3JacobianLeftInverse(const float *phi, float *ptr,
+/**
+ * @brief The inverse left Jacobian J_l⁻¹(φ) of SO(3).
+ *
+ * J_l⁻¹(φ) = h I - [φ]ₓ / 2 + k φ φᵀ with h = (θ/2) cot(θ/2), k = (1 - h)/θ², θ = |φ|
+ * (HalfCotCoefficients, no cancellation at small angles); I - [φ]ₓ / 2 below θ = 1e-5. Valid for
+ * θ < 2π. For the right one pass -φ: J_r⁻¹(φ) = J_l⁻¹(-φ).
+ *
+ * @param phi [in] 3 floats: the rotation vector φ, |φ| < 2π.
+ * @param jacobian_inverse [out] 3 x 3 floats, row-major, rows `pitch` apart. Must not overlap
+ *        `phi`.
+ * @param pitch [in] Distance in floats between consecutive rows of `jacobian_inverse` (3 if
+ *        contiguous).
+ */
+__device__ __forceinline__ void SO3LeftJacobianInverse(const float *phi, float *jacobian_inverse,
                                                        const size_t pitch) {
   const float theta = norm3df(phi[0], phi[1], phi[2]);
   // I - [phi]x / 2 + k [phi]x², k = (1 - h) / θ² with h = (θ/2) cot(θ/2);
@@ -148,30 +222,49 @@ __device__ __forceinline__ void SO3JacobianLeftInverse(const float *phi, float *
   float h, rest;
   HalfCotCoefficients(theta, &h, &rest);
   const float k = theta > 0.f ? rest / theta : 1.f / 12.f;
-  RodriguesMatrix(phi, h, -0.5f, k, -0.5, ptr, pitch);
+  RodriguesMatrix(phi, h, -0.5f, k, -0.5, jacobian_inverse, pitch);
 }
 
 /**
- * Coefficients of J_l(phi)^{-1} = h I - [phi]x / 2 + k phi phi^T of SO(3):
- * h = (θ/2) cot(θ/2), k = (1 - h) / θ² (HalfCotCoefficients, no cancellation
- * at small angles). Even in phi: J_l(-phi)^{-1} = J_r(phi)^{-1} has the same h, k.
+ * @brief The two scalar coefficients of J_l⁻¹(φ) = h I - [φ]ₓ / 2 + k φ φᵀ of SO(3).
+ *
+ * h = (θ/2) cot(θ/2) and k = (1 - h)/θ², θ = |φ| (HalfCotCoefficients, no cancellation at small
+ * angles; k = 1/12 at θ = 0). Compute them once per thread, then build single rows with
+ * SO3LeftJacobianInverseRow. Both are even in φ, so they serve J_r⁻¹(φ) = J_l⁻¹(-φ) as well.
+ *
+ * @param phi [in] 3 floats: the rotation vector φ, |φ| < 2π.
+ * @param identity_coefficient [out] h, the coefficient of I.
+ * @param outer_coefficient [out] k, the coefficient of φ φᵀ.
  */
-__device__ __forceinline__ void SO3JacobianLeftInverseCoefficients(const float *phi, float *h,
-                                                                   float *k) {
+__device__ __forceinline__ void SO3LeftJacobianInverseCoefficients(const float *phi,
+                                                                   float *identity_coefficient,
+                                                                   float *outer_coefficient) {
   const float theta = norm3df(phi[0], phi[1], phi[2]);
   float rest;
-  HalfCotCoefficients(theta, h, &rest);
-  *k = theta > 0.f ? rest / theta : 1.f / 12.f;
+  HalfCotCoefficients(theta, identity_coefficient, &rest);
+  *outer_coefficient = theta > 0.f ? rest / theta : 1.f / 12.f;
 }
 
 /**
- * Row `r` (0..2) of J_l(phi)^{-1} = h I - [phi]x / 2 + k phi phi^T of SO(3),
- * with h, k from SO3JacobianLeftInverseCoefficients (the same values as
- * SO3JacobianLeftInverse). For kernels that need one row per thread or rows in
- * registers; `r` may be a runtime value (no dynamic indexing).
+ * @brief One row of J_l⁻¹(φ) = h I - [φ]ₓ / 2 + k φ φᵀ of SO(3), from its coefficients.
+ *
+ * Same values as the matrix of SO3LeftJacobianInverse (above θ = 1e-5, where that one switches to
+ * its first-order form). For kernels that need one row per thread or rows in registers:
+ * `row_index` may be a runtime value, the function uses selects, not a dynamically indexed array.
+ * For a row of J_r⁻¹(φ) pass -φ with the same coefficients.
+ *
+ * @param phi [in] 3 floats: the rotation vector φ.
+ * @param identity_coefficient [in] h from SO3LeftJacobianInverseCoefficients.
+ * @param outer_coefficient [in] k from SO3LeftJacobianInverseCoefficients.
+ * @param row_index [in] Which row to compute, 0..2.
+ * @param row [out] 3 floats: row `row_index` of J_l⁻¹(φ).
  */
-__device__ __forceinline__ void SO3JacobianLeftInverseRow(const float *phi, float h, float k, int r,
+__device__ __forceinline__ void SO3LeftJacobianInverseRow(const float *phi,
+                                                          float identity_coefficient,
+                                                          float outer_coefficient, int row_index,
                                                           float *row) {
+  const float h = identity_coefficient, k = outer_coefficient;
+  const int r = row_index;
   // Row r of [phi]x = [[0, -z, y], [z, 0, -x], [-y, x, 0]], and phi_r.
   const float s0 = r == 0 ? 0.f : (r == 1 ? phi[2] : -phi[1]);
   const float s1 = r == 0 ? -phi[2] : (r == 1 ? 0.f : phi[0]);
@@ -182,15 +275,29 @@ __device__ __forceinline__ void SO3JacobianLeftInverseRow(const float *phi, floa
   row[2] = (r == 2 ? h : 0.f) - 0.5f * s2 + k * pr * phi[2];
 }
 
-/** phi = Log(R) (rows of R `rotation_pitch` apart), accurate at every angle in float32. */
-__device__ __forceinline__ void LogSO3(const float *rotation_matrix, const size_t rotation_pitch,
-                                       float *twist) {
+/**
+ * @brief The rotation vector φ = Log(R) of a rotation matrix, accurate at every angle in float32.
+ *
+ * θ = atan2(|v|, (tr R - 1)/2) with v = vee((R - Rᵀ)/2) = sin θ n, and φ = (θ / sin θ) v (series
+ * θ/sin θ ≈ 1 + sin²θ/6 below sin θ = 1e-4). Near a half-turn (cos θ < 0 and sin θ < 1e-3) the
+ * axis comes from the symmetric part (R + Rᵀ)/2 - cos θ I = (1 - cos θ) n nᵀ, with its sign taken
+ * from v; if that part is zero (R is not a rotation) φ = 0. The result has |φ| <= π. `rotation`
+ * should be orthonormal; small drift is tolerated. `phi` must not overlap `rotation` (`phi` is
+ * zeroed before R is fully read).
+ *
+ * @param rotation_matrix [in] 3 x 3 floats, row-major, rows `rotation_pitch` apart: R.
+ * @param rotation_pitch [in] Distance in floats between consecutive rows of `rotation_matrix` (3
+ *        for a contiguous 3 x 3, 4 for the rotation block of a 4 x 4 transform).
+ * @param phi [out] 3 floats: the rotation vector φ (axis times angle, radians).
+ */
+__device__ __forceinline__ void SO3Log(const float *rotation_matrix, const size_t rotation_pitch,
+                                       float *phi) {
   float trace = 0;
 #pragma unroll
   for (int i = 0; i < 3; i++) {
     trace += rotation_matrix[i * rotation_pitch + i];
   }
-  twist[0] = twist[1] = twist[2] = 0.f;
+  phi[0] = phi[1] = phi[2] = 0.f;
 
   // v = vee((R - R^T) / 2) = sin(theta) n. theta = atan2(|v|, cos(theta)) is
   // accurate at every angle in float32; acos((trace - 1) / 2) is not near 0,
@@ -226,67 +333,113 @@ __device__ __forceinline__ void LogSO3(const float *rotation_matrix, const size_
     if (sq > 0.0f) {
       float scale = theta * rsqrtf(sq);
       if (n0 * v0 + n1 * v1 + n2 * v2 < 0.f) scale = -scale;
-      twist[0] = n0 * scale;
-      twist[1] = n1 * scale;
-      twist[2] = n2 * scale;
+      phi[0] = n0 * scale;
+      phi[1] = n1 * scale;
+      phi[2] = n2 * scale;
     }
     return;
   }
 
   // theta / sin(theta), with its series near 0 (theta ~ sin(theta) there).
   const float k = sin_theta > 1e-4f ? theta / sin_theta : 1.f + sin_theta * sin_theta / 6.f;
-  twist[0] = k * v0;
-  twist[1] = k * v1;
-  twist[2] = k * v2;
+  phi[0] = k * v0;
+  phi[1] = k * v1;
+  phi[2] = k * v2;
 }
 
-/** C = A B (3x3, contiguous row-major). */
-__device__ __forceinline__ void MatMul3x3(const float *A, const float *B, float *C) {
+/**
+ * @brief The 3 x 3 matrix product left * right.
+ *
+ * All matrices contiguous row-major 3 x 3 (9 floats). `product` must not overlap either input
+ * (it is written while they are still read).
+ *
+ * @param left [in] 9 floats: the left factor.
+ * @param right [in] 9 floats: the right factor.
+ * @param product [out] 9 floats: left * right.
+ */
+__device__ __forceinline__ void Mat3Mul(const float *left, const float *right, float *product) {
 #pragma unroll
   for (int i = 0; i < 3; i++) {
 #pragma unroll
     for (int j = 0; j < 3; j++) {
-      C[i * 3 + j] =
-          A[i * 3 + 0] * B[0 * 3 + j] + A[i * 3 + 1] * B[1 * 3 + j] + A[i * 3 + 2] * B[2 * 3 + j];
+      product[i * 3 + j] = left[i * 3 + 0] * right[0 * 3 + j] + left[i * 3 + 1] * right[1 * 3 + j] +
+                           left[i * 3 + 2] * right[2 * 3 + j];
     }
   }
 }
 
-/** B += scale A (3x3). */
-__device__ __forceinline__ void ScaleAdd3x3(const float *A, float scale, float *B) {
+/**
+ * @brief accumulator += scale * addend for contiguous row-major 3 x 3 matrices (9 floats).
+ *
+ * Elementwise, so the two arrays may be the same (then accumulator *= 1 + scale).
+ *
+ * @param addend [in] 9 floats: the matrix to add.
+ * @param scale [in] Its scalar weight.
+ * @param accumulator [in,out] 9 floats: the running sum.
+ */
+__device__ __forceinline__ void Mat3ScaleAdd(const float *addend, float scale, float *accumulator) {
 #pragma unroll
-  for (int i = 0; i < 9; i++) B[i] += scale * A[i];
+  for (int i = 0; i < 9; i++) accumulator[i] += scale * addend[i];
 }
 
-/** C += scale A B (3x3). */
-__device__ __forceinline__ void MatMulAdd3x3(const float *A, const float *B, float scale,
-                                             float *C) {
+/**
+ * @brief accumulator += scale * left * right for contiguous row-major 3 x 3 matrices.
+ *
+ * `accumulator` must not overlap `left` or `right`.
+ *
+ * @param left [in] 9 floats: the left factor.
+ * @param right [in] 9 floats: the right factor.
+ * @param scale [in] Scalar weight of the product.
+ * @param accumulator [in,out] 9 floats: the running sum.
+ */
+__device__ __forceinline__ void Mat3MulAdd(const float *left, const float *right, float scale,
+                                           float *accumulator) {
 #pragma unroll
   for (int i = 0; i < 3; i++) {
 #pragma unroll
     for (int j = 0; j < 3; j++) {
-      C[i * 3 + j] += scale * (A[i * 3 + 0] * B[0 * 3 + j] + A[i * 3 + 1] * B[1 * 3 + j] +
-                               A[i * 3 + 2] * B[2 * 3 + j]);
+      accumulator[i * 3 + j] +=
+          scale * (left[i * 3 + 0] * right[0 * 3 + j] + left[i * 3 + 1] * right[1 * 3 + j] +
+                   left[i * 3 + 2] * right[2 * 3 + j]);
     }
   }
 }
 
-/** out = M v (3x3 times 3, row-major). */
-__device__ inline void MatVec3x3(const float *__restrict__ M, const float *__restrict__ v,
-                                 float *__restrict__ out) {
+/**
+ * @brief The matrix-vector product M v of a 3 x 3 matrix and a 3-vector.
+ *
+ * The pointers are `__restrict__`: `product` must not overlap the inputs.
+ *
+ * @param matrix [in] 9 floats: M, contiguous row-major 3 x 3.
+ * @param vector [in] 3 floats: v.
+ * @param product [out] 3 floats: M v.
+ */
+__device__ inline void Mat3Vec(const float *__restrict__ matrix, const float *__restrict__ vector,
+                               float *__restrict__ product) {
 #pragma unroll
   for (int r = 0; r < 3; ++r) {
     float s = 0.0f;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
-      s += M[r * 3 + k] * v[k];
+      s += matrix[r * 3 + k] * vector[k];
     }
-    out[r] = s;
+    product[r] = s;
   }
 }
 
-/** M⁻¹ (3x3, row-major) by cofactors; false (Minv untouched) if |det M| < 1e-12. */
-__device__ inline bool Inverse3x3(const float *__restrict__ M, float *__restrict__ Minv) {
+/**
+ * @brief The inverse M⁻¹ of a 3 x 3 matrix, by cofactors.
+ *
+ * Fails, leaving `inverse` untouched, when |det M| < 1e-12 (an absolute threshold: scale M to
+ * order 1 first if its entries are tiny). The pointers are `__restrict__`: `inverse` must not
+ * overlap `matrix`.
+ *
+ * @param matrix [in] 9 floats: M, contiguous row-major 3 x 3.
+ * @param inverse [out] 9 floats: M⁻¹, contiguous row-major 3 x 3.
+ * @return true if M⁻¹ was written; false if |det M| < 1e-12.
+ */
+__device__ inline bool Mat3Inverse(const float *__restrict__ matrix, float *__restrict__ inverse) {
+  const float *__restrict__ M = matrix;
   float c0 = M[4] * M[8] - M[5] * M[7];
   float c1 = -(M[3] * M[8] - M[5] * M[6]);
   float c2 = M[3] * M[7] - M[4] * M[6];
@@ -295,15 +448,15 @@ __device__ inline bool Inverse3x3(const float *__restrict__ M, float *__restrict
     return false;
   }
   float inv_det = 1.0f / det;
-  Minv[0] = c0 * inv_det;
-  Minv[1] = (-(M[1] * M[8] - M[2] * M[7])) * inv_det;
-  Minv[2] = (M[1] * M[5] - M[2] * M[4]) * inv_det;
-  Minv[3] = c1 * inv_det;
-  Minv[4] = (M[0] * M[8] - M[2] * M[6]) * inv_det;
-  Minv[5] = (-(M[0] * M[5] - M[2] * M[3])) * inv_det;
-  Minv[6] = c2 * inv_det;
-  Minv[7] = (-(M[0] * M[7] - M[1] * M[6])) * inv_det;
-  Minv[8] = (M[0] * M[4] - M[1] * M[3]) * inv_det;
+  inverse[0] = c0 * inv_det;
+  inverse[1] = (-(M[1] * M[8] - M[2] * M[7])) * inv_det;
+  inverse[2] = (M[1] * M[5] - M[2] * M[4]) * inv_det;
+  inverse[3] = c1 * inv_det;
+  inverse[4] = (M[0] * M[8] - M[2] * M[6]) * inv_det;
+  inverse[5] = (-(M[0] * M[5] - M[2] * M[3])) * inv_det;
+  inverse[6] = c2 * inv_det;
+  inverse[7] = (-(M[0] * M[7] - M[1] * M[6])) * inv_det;
+  inverse[8] = (M[0] * M[4] - M[1] * M[3]) * inv_det;
   return true;
 }
 

@@ -29,12 +29,15 @@ namespace cunls {
  * @brief Factor batch for symmetric point-to-plane constraints.
  *
  * Computes the scalar residual that symmetrically measures the signed distance
- * between a target point p transformed by T and a source point q transformed
- * by T^{-1}, projected onto the sum of their normals:
- *   residual = (T @ p - T^{-1} @ q) . (Nq + Np)
- *            = ((R*p + t) - R^T*(q - t))^T * (Nq + Np)
+ * between a target point p moved by T^{-1} and a source point q moved by T,
+ * projected onto the sum of their normals:
+ *   residual = (T^{-1} @ p - T @ q) . (Np + Nq)
+ *            = (R^T*(p - t) - (R*q + t))^T * (Np + Nq)
  *
- * where R is the 3x3 rotation matrix and t is the translation vector of T.
+ * where R is the 3x3 rotation matrix and t is the translation vector of T. T is
+ * the half transform: the residual is zero at p = T^2 q, so T^2 maps the source
+ * frame to the target frame, the same direction as the point-to-point and
+ * point-to-plane factors (zero at p = T q). Use T^2 as the registration result.
  *
  * The factor has:
  * - 1 residual (scalar symmetric signed distance)
@@ -44,9 +47,9 @@ namespace cunls {
  * delta = [omega; rho] (rotation, translation) using right perturbation
  * T' = T * Exp(delta):
  *
- * Let N = Np + Nq, n_R = R^T * N, and v = R^T * (q - t). Then:
- *   - d(r)/d(omega) = -n_R^T * [p]_x - N^T * [v]_x  (columns 0-2)
- *   - d(r)/d(rho)   = n_R^T + N^T                     (columns 3-5)
+ * Let N = Np + Nq, n_R = R^T * N, and u = R^T * (p - t). Then:
+ *   - d(r)/d(omega) = n_R^T * [q]_x + N^T * [u]_x   (columns 0-2)
+ *   - d(r)/d(rho)   = -(n_R^T + N^T)                 (columns 3-5)
  *
  * where [.]_x denotes the skew-symmetric matrix.
  *

@@ -17,10 +17,17 @@
 
 /**
  * @file prior.cuh
- * @brief Prior factors, r = Log(Z⁻¹ X) for a state X and a measured element Z
- * (r = x - z for vectors). Per item: the error E = Z⁻¹ X of each Lie group (the caller
- * then takes r = Log(E) and J = J_r⁻¹(r) with cunlsdx/lie/), and the whole residual and
- * Jacobian of vector and SO(2) priors. Device code only: compiles with NVRTC.
+ * @brief Prior factors: residual = Log(Z⁻¹ X) for a group state X and its measured prior mean Z,
+ * x - z for a vector. Device code only: compiles with NVRTC.
+ *
+ * For every kind, <Kind>PriorLinearize(state, measured, residual, jacobian) linearizes one item
+ * into caller memory: the residual and its Jacobian J_r⁻¹(residual) (SL(4): the identity) for the
+ * right perturbation X Exp(δ). The vector and SO(2) kinds also have <Kind>PriorItem(items, item,
+ * measurements, ...), item `item` of a FactorItems batch with one measurement per factor in
+ * `measurements`. <Kind>PriorError gives the group error element E = Z⁻¹ X alone.
+ *
+ * Null outputs: the vector and SO(2) kinds skip either output when it is nullptr; the other Lie
+ * kinds always write the residual (it must not be nullptr) and skip a nullptr Jacobian.
  */
 
 #pragma once
@@ -32,66 +39,122 @@ namespace cunlsdx {
 namespace factor {
 
 /**
- * Vector prior, one item: r = x - z (dim floats), J = I (dim x dim). Either output may be null.
+ * @brief The vector prior of one item: residual = state - measured, Jacobian = I.
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency).
+ *
+ * @param state [in] `dim` floats: the vector state x.
+ * @param measured [in] `dim` floats: the prior mean z.
+ * @param dim [in] Vector size (>= 1).
+ * @param residual [out] `dim` floats: x - z; or nullptr to skip the residual.
+ * @param jacobian [out] dim x dim floats, row-major: the identity; or nullptr to skip it.
  */
-__device__ __forceinline__ void VectorPriorLinearize(const float *x, const float *z, int dim,
-                                                     float *r, float *J) {
-  if (r != nullptr) {
-    for (int i = 0; i < dim; i++) r[i] = x[i] - z[i];
+__device__ __forceinline__ void VectorPriorLinearize(const float *state, const float *measured,
+                                                     int dim, float *residual, float *jacobian) {
+  if (residual != nullptr) {
+    for (int i = 0; i < dim; i++) residual[i] = state[i] - measured[i];
   }
-  if (J != nullptr) {
+  if (jacobian != nullptr) {
     for (int i = 0; i < dim; i++) {
-      for (int j = 0; j < dim; j++) J[i * dim + j] = i == j ? 1.f : 0.f;
+      for (int j = 0; j < dim; j++) jacobian[i * dim + j] = i == j ? 1.f : 0.f;
     }
   }
 }
 
-/** VectorPriorLinearize of item t of `items` (FactorItems layout; either output may be null). */
-__device__ __forceinline__ void VectorPriorItem(const FactorItems &items, int t,
-                                                const float *observations, int dim) {
-  VectorPriorLinearize(items.state_pointers[t], observations + items.Factor(t) * dim, dim,
-                       items.residuals != nullptr ? items.residuals + dim * t : nullptr,
-                       items.jacobians != nullptr
-                           ? items.jacobians + static_cast<long long>(dim) * dim * t
-                           : nullptr);
+/**
+ * @brief VectorPriorLinearize for item `item` of a FactorItems batch.
+ *
+ * One thread per item. Reads the state items.state_pointers[item] and the measurement of factor
+ * items.Factor(item); writes items.residuals[dim item, dim (item + 1)) and the dim x dim block at
+ * items.jacobians[dim² item]. Either of items.residuals and items.jacobians may be nullptr (that
+ * output is skipped).
+ *
+ * @param items [in] The batch (FactorItems layout, one state per item); its residuals and jacobians
+ *        pointers are written through.
+ * @param item [in] Item index in [0, items.num_items).
+ * @param measurements [in] `dim` floats per factor: the prior means, indexed by items.Factor(item).
+ * @param dim [in] Vector size (>= 1).
+ */
+__device__ __forceinline__ void VectorPriorItem(const FactorItems &items, int item,
+                                                const float *measurements, int dim) {
+  VectorPriorLinearize(
+      items.state_pointers[item], measurements + static_cast<size_t>(items.Factor(item)) * dim, dim,
+      items.residuals != nullptr ? items.residuals + dim * item : nullptr,
+      items.jacobians != nullptr ? items.jacobians + static_cast<long long>(dim) * dim * item
+                                 : nullptr);
 }
 
 /**
- * SO(2) prior, one item: r = Log(Zᵀ X) = atan2(sin, cos) (1 float), J = 1 (states and
- * measurements are row-major 2 x 2 rotations). Either output may be null.
+ * @brief The SO(2) prior of one item: residual = Log(Zᵀ X) = atan2 of the angle difference,
+ * Jacobian = 1.
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency). Either output may be nullptr.
+ *
+ * @param state [in] 4 floats, row-major 2 x 2 rotation [c -s; s c]: the state X (reads entries 0
+ *        and 2 only).
+ * @param measured [in] 4 floats, row-major 2 x 2 rotation: the prior mean Z (entries 0 and 2).
+ * @param residual [out] 1 float: θ_X - θ_Z wrapped to (-π, π]; or nullptr to skip it.
+ * @param jacobian [out] 1 float: 1; or nullptr to skip it.
  */
-__device__ __forceinline__ void SO2PriorLinearize(const float *X, const float *Z, float *r,
-                                                  float *J) {
-  const float c_curr = X[0], s_curr = X[2];
-  const float c_tgt = Z[0], s_tgt = Z[2];
+__device__ __forceinline__ void SO2PriorLinearize(const float *state, const float *measured,
+                                                  float *residual, float *jacobian) {
+  const float c_curr = state[0], s_curr = state[2];
+  const float c_tgt = measured[0], s_tgt = measured[2];
   const float c_err = c_tgt * c_curr + s_tgt * s_curr;
   const float s_err = c_tgt * s_curr - s_tgt * c_curr;
-  if (r != nullptr) r[0] = atan2f(s_err, c_err);
-  if (J != nullptr) J[0] = 1.0f;
+  if (residual != nullptr) residual[0] = atan2f(s_err, c_err);
+  if (jacobian != nullptr) jacobian[0] = 1.0f;
 }
 
-/** SO2PriorLinearize of item t of `items` (FactorItems layout; either output may be null). */
-__device__ __forceinline__ void SO2PriorItem(const FactorItems &items, int t,
-                                             const float *observations) {
-  SO2PriorLinearize(items.state_pointers[t], observations + items.Factor(t) * 4,
-                    items.residuals != nullptr ? items.residuals + t : nullptr,
-                    items.jacobians != nullptr ? items.jacobians + t : nullptr);
+/**
+ * @brief SO2PriorLinearize for item `item` of a FactorItems batch.
+ *
+ * One thread per item. Reads the state items.state_pointers[item] and the measurement of factor
+ * items.Factor(item); writes items.residuals[item] and items.jacobians[item]. Either of
+ * items.residuals and items.jacobians may be nullptr (that output is skipped).
+ *
+ * @param items [in] The batch (FactorItems layout, one state per item); its residuals and jacobians
+ *        pointers are written through.
+ * @param item [in] Item index in [0, items.num_items).
+ * @param measurements [in] 4 floats per factor (row-major 2 x 2 rotations), indexed by
+ *        items.Factor(item).
+ */
+__device__ __forceinline__ void SO2PriorItem(const FactorItems &items, int item,
+                                             const float *measurements) {
+  SO2PriorLinearize(items.state_pointers[item],
+                    measurements + static_cast<size_t>(items.Factor(item)) * 4,
+                    items.residuals != nullptr ? items.residuals + item : nullptr,
+                    items.jacobians != nullptr ? items.jacobians + item : nullptr);
 }
 
-/** E = Zᵀ X for SO(3) (row-major 3 x 3): X the state, Z the measured rotation. */
-__device__ __forceinline__ void SO3PriorError(const float *C, const float *T, float *error) {
+/**
+ * @brief The SO(3) prior error element E = Zᵀ X (the residual is Log(E)).
+ *
+ * Building block of SO3PriorLinearize, for callers that take the logarithm themselves. Reads both
+ * inputs into registers before writing, so `error` may alias either input.
+ *
+ * @param state [in] 9 floats, row-major 3 x 3 rotation: the state X.
+ * @param measured [in] 9 floats, row-major 3 x 3 rotation: the prior mean Z.
+ * @param error [out] 9 floats, row-major 3 x 3: Zᵀ X.
+ */
+__device__ __forceinline__ void SO3PriorError(const float *state, const float *measured,
+                                              float *error) {
   float *__restrict__ out = error;
 
   // Load both 3x3 matrices into registers
-  const float c0 = C[0], c1 = C[1], c2 = C[2];
-  const float c3 = C[3], c4 = C[4], c5 = C[5];
-  const float c6 = C[6], c7 = C[7], c8 = C[8];
+  const float c0 = state[0], c1 = state[1], c2 = state[2];
+  const float c3 = state[3], c4 = state[4], c5 = state[5];
+  const float c6 = state[6], c7 = state[7], c8 = state[8];
 
-  const float t0 = T[0], t1 = T[1], t2 = T[2];
-  const float t3 = T[3], t4 = T[4], t5 = T[5];
-  const float t6 = T[6], t7 = T[7], t8 = T[8];
+  const float t0 = measured[0], t1 = measured[1], t2 = measured[2];
+  const float t3 = measured[3], t4 = measured[4], t5 = measured[5];
+  const float t6 = measured[6], t7 = measured[7], t8 = measured[8];
 
-  // R_error = T^T * C  (fully unrolled, 27 FMAs)
+  // R_error = measured^measured * state  (fully unrolled, 27 FMAs)
   out[0] = t0 * c0 + t3 * c3 + t6 * c6;
   out[1] = t0 * c1 + t3 * c4 + t6 * c7;
   out[2] = t0 * c2 + t3 * c5 + t6 * c8;
@@ -103,13 +166,23 @@ __device__ __forceinline__ void SO3PriorError(const float *C, const float *T, fl
   out[8] = t2 * c2 + t5 * c5 + t8 * c8;
 }
 
-/** E = Z⁻¹ X for SE(2) (row-major 3 x 3). */
-__device__ __forceinline__ void SE2PriorError(const float *C, const float *T, float *error) {
-  // Issue the state loads before deriving T^{-1}, so both global reads are in flight.
-  const float c00 = C[0], c01 = C[1], c02 = C[2];
-  const float c10 = C[3], c11 = C[4], c12 = C[5];
+/**
+ * @brief The SE(2) prior error element E = Z⁻¹ X (the residual is Log(E)).
+ *
+ * Building block of SE2PriorLinearize. Reads rows 0 and 1 of X and Z (row 2 is taken as [0 0 1])
+ * and writes the full 3 x 3 E, last row [0 0 1].
+ *
+ * @param state [in] 9 floats, row-major 3 x 3 transform [R t; 0 1]: the state X.
+ * @param measured [in] 9 floats, row-major 3 x 3 transform: the prior mean Z.
+ * @param error [out] 9 floats, row-major 3 x 3: Z⁻¹ X.
+ */
+__device__ __forceinline__ void SE2PriorError(const float *state, const float *measured,
+                                              float *error) {
+  // Issue the state loads before deriving measured^{-1}, so both global reads are in flight.
+  const float c00 = state[0], c01 = state[1], c02 = state[2];
+  const float c10 = state[3], c11 = state[4], c12 = state[5];
   float I[9];  // T_target^{-1}, derived from the measurement in place
-  lie::InverseSE2(T, I);
+  lie::SE2Inverse(measured, I);
   float *__restrict__ out = error;
 
   const float i00 = I[0], i01 = I[1], i02 = I[2];
@@ -126,25 +199,35 @@ __device__ __forceinline__ void SE2PriorError(const float *C, const float *T, fl
   out[8] = 1.0f;
 }
 
-/** E = Z⁻¹ X for SE(3) (row-major 4 x 4; X and Z 16-byte aligned). */
-__device__ __forceinline__ void SE3PriorError(const float *C, const float *T, float *error) {
-  // Load the measurement and the state with vector loads, then derive T^{-1}
+/**
+ * @brief The SE(3) prior error element E = Z⁻¹ X (the residual is Log(E)).
+ *
+ * Building block of SE3PriorLinearize. Inputs and output use 16-byte vector loads and stores when
+ * 16-byte aligned, scalar ones otherwise. Row 3 of X is not read; E's row 3 is [0 0 0 1].
+ *
+ * @param state [in] 16 floats, row-major 4 x 4 transform [R t; 0 1]: the state X.
+ * @param measured [in] 16 floats, row-major 4 x 4 transform: the prior mean Z.
+ * @param error [out] 16 floats, row-major 4 x 4: Z⁻¹ X.
+ */
+__device__ __forceinline__ void SE3PriorError(const float *state, const float *measured,
+                                              float *error) {
+  // Load the measurement and the state with vector loads, then derive measured^{-1}
   // from registers.
   float tv[16], cv[16];
-  Load16(T, tv);
-  Load16(C, cv);
+  Load16(measured, tv);
+  Load16(state, cv);
   const float c00 = cv[0], c01 = cv[1], c02 = cv[2], c03 = cv[3];
   const float c10 = cv[4], c11 = cv[5], c12 = cv[6], c13 = cv[7];
   const float c20 = cv[8], c21 = cv[9], c22 = cv[10], c23 = cv[11];
   float I[16];  // T_target^{-1}, derived from the measurement in place
-  lie::InverseSE3(tv, 4, I);
+  lie::SE3Inverse(tv, 4, I);
   float out[16];
 
   const float i00 = I[0], i01 = I[1], i02 = I[2], i03 = I[3];
   const float i10 = I[4], i11 = I[5], i12 = I[6], i13 = I[7];
   const float i20 = I[8], i21 = I[9], i22 = I[10], i23 = I[11];
 
-  // out = I * C (row-major 3x4 active part; row 3 is [0 0 0 1]).
+  // out = I * state (row-major 3x4 active part; row 3 is [0 0 0 1]).
   out[0] = i00 * c00 + i01 * c10 + i02 * c20;
   out[1] = i00 * c01 + i01 * c11 + i02 * c21;
   out[2] = i00 * c02 + i01 * c12 + i02 * c22;
@@ -167,43 +250,62 @@ __device__ __forceinline__ void SE3PriorError(const float *C, const float *T, fl
   Store16(error, out);
 }
 
-/** E = Z⁻¹ X for Sim(2) (row-major 3 x 3), into registers. */
-__device__ __forceinline__ void Sim2PriorError(const float *C, const float *T, float (&out)[9]) {
-  // Load the measurement and the state together, then derive T^{-1} from
+/**
+ * @brief The Sim(2) prior error element E = Z⁻¹ X (the residual is Log(E)).
+ *
+ * Building block of Sim2PriorLinearize. Loads Z and X together before inverting Z.
+ *
+ * @param state [in] 9 floats, row-major 3 x 3 [R t; 0 1/s]: the state X.
+ * @param measured [in] 9 floats, row-major 3 x 3 [R t; 0 1/s]: the prior mean Z.
+ * @param error [out] 9 floats, row-major 3 x 3: Z⁻¹ X.
+ */
+__device__ __forceinline__ void Sim2PriorError(const float *state, const float *measured,
+                                               float *error) {
+  // Load the measurement and the state together, then derive measured^{-1} from
   // registers (LoadsBarrier keeps the compiler from splitting the loads).
   float tv[9];
 #pragma unroll
-  for (int k = 0; k < 9; ++k) tv[k] = T[k];
-  const float c0 = C[0], c1 = C[1], c2 = C[2];
-  const float c3 = C[3], c4 = C[4], c5 = C[5];
-  const float c6 = C[6], c7 = C[7], c8 = C[8];
+  for (int k = 0; k < 9; ++k) tv[k] = measured[k];
+  const float c0 = state[0], c1 = state[1], c2 = state[2];
+  const float c3 = state[3], c4 = state[4], c5 = state[5];
+  const float c6 = state[6], c7 = state[7], c8 = state[8];
   LoadsBarrier(tv);
   LoadsBarrier<9>({c0, c1, c2, c3, c4, c5, c6, c7, c8});
   float I[9];  // T_target^{-1}, derived from the measurement in place
-  lie::InverseSim2(tv, I);
+  lie::Sim2Inverse(tv, I);
 
   const float i0 = I[0], i1 = I[1], i2 = I[2];
   const float i3 = I[3], i4 = I[4], i5 = I[5];
   const float i6 = I[6], i7 = I[7], i8 = I[8];
 
-  out[0] = i0 * c0 + i1 * c3 + i2 * c6;
-  out[1] = i0 * c1 + i1 * c4 + i2 * c7;
-  out[2] = i0 * c2 + i1 * c5 + i2 * c8;
-  out[3] = i3 * c0 + i4 * c3 + i5 * c6;
-  out[4] = i3 * c1 + i4 * c4 + i5 * c7;
-  out[5] = i3 * c2 + i4 * c5 + i5 * c8;
-  out[6] = i6 * c0 + i7 * c3 + i8 * c6;
-  out[7] = i6 * c1 + i7 * c4 + i8 * c7;
-  out[8] = i6 * c2 + i7 * c5 + i8 * c8;
+  error[0] = i0 * c0 + i1 * c3 + i2 * c6;
+  error[1] = i0 * c1 + i1 * c4 + i2 * c7;
+  error[2] = i0 * c2 + i1 * c5 + i2 * c8;
+  error[3] = i3 * c0 + i4 * c3 + i5 * c6;
+  error[4] = i3 * c1 + i4 * c4 + i5 * c7;
+  error[5] = i3 * c2 + i4 * c5 + i5 * c8;
+  error[6] = i6 * c0 + i7 * c3 + i8 * c6;
+  error[7] = i6 * c1 + i7 * c4 + i8 * c7;
+  error[8] = i6 * c2 + i7 * c5 + i8 * c8;
 }
 
-/** E = Z⁻¹ X for Sim(3) (row-major 4 x 4; X and Z 16-byte aligned). */
-__device__ __forceinline__ void Sim3PriorError(const float *C, const float *T, float *error) {
-  // Load the measurement and the state together, then derive T^{-1} from
+/**
+ * @brief The Sim(3) prior error element E = Z⁻¹ X (the residual is Log(E)).
+ *
+ * Building block of Sim3PriorLinearize. Inputs and output use 16-byte vector loads and stores when
+ * 16-byte aligned, scalar ones otherwise.
+ *
+ * @param state [in] 16 floats, row-major 4 x 4 [R t; 0 1/s]: the state X.
+ * @param measured [in] 16 floats, row-major 4 x 4 [R t; 0 1/s]: the prior mean Z.
+ * @param error [out] 16 floats, row-major 4 x 4: Z⁻¹ X.
+ */
+__device__ __forceinline__ void Sim3PriorError(const float *state, const float *measured,
+                                               float *error) {
+  // Load the measurement and the state together, then derive measured^{-1} from
   // registers (LoadsBarrier keeps the compiler from splitting the loads).
   float tv[16], cv[16];
-  Load16(T, tv);
-  Load16(C, cv);
+  Load16(measured, tv);
+  Load16(state, cv);
   LoadsBarrier(tv);
   LoadsBarrier(cv);
   const float c0 = cv[0], c1 = cv[1], c2 = cv[2], c3 = cv[3];
@@ -211,7 +313,7 @@ __device__ __forceinline__ void Sim3PriorError(const float *C, const float *T, f
   const float c8 = cv[8], c9 = cv[9], c10 = cv[10], c11 = cv[11];
   const float c12 = cv[12], c13 = cv[13], c14 = cv[14], c15 = cv[15];
   float I[16];  // T_target^{-1}, derived from the measurement in place
-  lie::InverseSim3(tv, I);
+  lie::Sim3Inverse(tv, I);
   float out[16];
 
   const float i0 = I[0], i1 = I[1], i2 = I[2], i3 = I[3];
@@ -238,13 +340,23 @@ __device__ __forceinline__ void Sim3PriorError(const float *C, const float *T, f
   Store16(error, out);
 }
 
-/** E = Z⁻¹ X for SL(4) (row-major 4 x 4; zeros for a singular Z). */
-__device__ __forceinline__ void SL4PriorError(const float *C, const float *T, float *error) {
-  // Load the measurement and the state together, then derive T^{-1} from
+/**
+ * @brief The SL(4) prior error element E = Z⁻¹ X (the residual is Log(E)).
+ *
+ * Building block of SL4PriorLinearize. A singular Z gives Z⁻¹ = 0, so E = 0. Inputs and output use
+ * 16-byte vector loads and stores when 16-byte aligned, scalar ones otherwise.
+ *
+ * @param state [in] 16 floats, row-major 4 x 4 (det 1): the state X.
+ * @param measured [in] 16 floats, row-major 4 x 4 (det 1): the prior mean Z.
+ * @param error [out] 16 floats, row-major 4 x 4: Z⁻¹ X (zeros when Z is singular).
+ */
+__device__ __forceinline__ void SL4PriorError(const float *state, const float *measured,
+                                              float *error) {
+  // Load the measurement and the state together, then derive measured^{-1} from
   // registers (LoadsBarrier keeps the compiler from splitting the loads).
   float tv[16], cv[16];
-  Load16(T, tv);
-  Load16(C, cv);
+  Load16(measured, tv);
+  Load16(state, cv);
   LoadsBarrier(tv);
   LoadsBarrier(cv);
   const float c0 = cv[0], c1 = cv[1], c2 = cv[2], c3 = cv[3];
@@ -253,7 +365,7 @@ __device__ __forceinline__ void SL4PriorError(const float *C, const float *T, fl
   const float c12 = cv[12], c13 = cv[13], c14 = cv[14], c15 = cv[15];
   // T_target^{-1}, derived from the measurement in place (zeros if singular).
   float I[16];
-  if (!lie::Inv4(tv, I)) {
+  if (!lie::Mat4Inverse(tv, I)) {
 #pragma unroll
     for (int k = 0; k < 16; ++k) I[k] = 0.f;
   }
@@ -284,72 +396,149 @@ __device__ __forceinline__ void SL4PriorError(const float *C, const float *T, fl
 }
 
 // ---------------------------------------------------------------------------------------------
-// Complete per-item Lie-group priors: residual r = Log(Z⁻¹ X) and, when J is not null, the
-// Jacobian J = J_r⁻¹(r) (row-major, tangent x tangent; SL(4): the identity), written to the
-// caller's memory (registers, shared memory or global). X: the state, Z: the measurement (layouts
-// as above). For many items, write r and J through a shared-memory stage and store a warp's items
-// coalesced (cuNLS's prior kernels do; see cunlsdx/README.md, Efficiency).
+// Complete per-item Lie-group priors: residual = Log(Z⁻¹ X) (always written; must not be
+// nullptr) and, when `jacobian` is not nullptr, J_r⁻¹(residual) (row-major, tangent x tangent;
+// SL(4): the identity), into the caller's memory (registers, shared memory or global).
 // ---------------------------------------------------------------------------------------------
 
-/** SO(3): r 3 floats, J 3 x 3. */
-__device__ __forceinline__ void SO3PriorLinearize(const float *X, const float *Z, float *r,
-                                                  float *J) {
+/**
+ * @brief The SO(3) prior of one item: residual = Log(Zᵀ X) and its Jacobian J_r⁻¹(residual).
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency).
+ *
+ * @param state [in] 9 floats, row-major 3 x 3 rotation: the state X.
+ * @param measured [in] 9 floats, row-major 3 x 3 rotation: the prior mean Z.
+ * @param residual [out] 3 floats: φ = Log(Zᵀ X). Always written (not nullptr).
+ * @param jacobian [out] 3 x 3 floats, row-major: J_r⁻¹(φ) = ∂φ/∂δ for X Exp(δ); or nullptr to skip
+ *        the Jacobian.
+ */
+__device__ __forceinline__ void SO3PriorLinearize(const float *state, const float *measured,
+                                                  float *residual, float *jacobian) {
   float E[9];
-  SO3PriorError(X, Z, E);
-  lie::LogSO3(E, 3, r);
-  if (J != nullptr) {
-    const float nr[3] = {-r[0], -r[1], -r[2]};
-    lie::SO3JacobianLeftInverse(nr, J, 3);
+  SO3PriorError(state, measured, E);
+  lie::SO3Log(E, 3, residual);
+  if (jacobian != nullptr) {
+    const float nr[3] = {-residual[0], -residual[1], -residual[2]};
+    lie::SO3LeftJacobianInverse(nr, jacobian, 3);
   }
 }
 
-/** SE(2): r 3 floats ([v, θ]), J 3 x 3. */
-__device__ __forceinline__ void SE2PriorLinearize(const float *X, const float *Z, float *r,
-                                                  float *J) {
+/**
+ * @brief The SE(2) prior of one item: residual = Log(Z⁻¹ X) and its Jacobian J_r⁻¹(residual).
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency).
+ *
+ * @param state [in] 9 floats, row-major 3 x 3 transform: the state X.
+ * @param measured [in] 9 floats, row-major 3 x 3 transform: the prior mean Z.
+ * @param residual [out] 3 floats: Log(Z⁻¹ X) = [v_x, v_y, θ]. Always written (not nullptr).
+ * @param jacobian [out] 3 x 3 floats, row-major: ∂residual/∂δ for X Exp(δ); or nullptr to skip the
+ *        Jacobian.
+ */
+__device__ __forceinline__ void SE2PriorLinearize(const float *state, const float *measured,
+                                                  float *residual, float *jacobian) {
   float E[9];
-  SE2PriorError(X, Z, E);
-  lie::LogSE2(E, r);
-  if (J != nullptr) lie::SE2JrInv(r[0], r[1], r[2], J);
+  SE2PriorError(state, measured, E);
+  lie::SE2Log(E, residual);
+  if (jacobian != nullptr)
+    lie::SE2RightJacobianInverse(residual[0], residual[1], residual[2], jacobian);
 }
 
-/** SE(3): r 6 floats ([φ, ρ]), J 6 x 6. */
-__device__ __forceinline__ void SE3PriorLinearize(const float *X, const float *Z, float *r,
-                                                  float *J) {
+/**
+ * @brief The SE(3) prior of one item: residual = Log(Z⁻¹ X) and its Jacobian J_r⁻¹(residual).
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency). 16-byte aligned states and measurements
+ * are read with vector loads.
+ *
+ * @param state [in] 16 floats, row-major 4 x 4 transform: the state X.
+ * @param measured [in] 16 floats, row-major 4 x 4 transform: the prior mean Z.
+ * @param residual [out] 6 floats: Log(Z⁻¹ X) = [φ, ρ]. Always written (not nullptr).
+ * @param jacobian [out] 6 x 6 floats, row-major: ∂residual/∂δ for X Exp(δ); or nullptr to skip the
+ *        Jacobian.
+ */
+__device__ __forceinline__ void SE3PriorLinearize(const float *state, const float *measured,
+                                                  float *residual, float *jacobian) {
   float E[16];
-  SE3PriorError(X, Z, E);
-  lie::LogSE3(E, 4, r);
-  if (J != nullptr) {
-    const float nr[6] = {-r[0], -r[1], -r[2], -r[3], -r[4], -r[5]};
-    lie::SE3JacobianLeftInverse(nr, J, 6);
+  SE3PriorError(state, measured, E);
+  lie::SE3Log(E, 4, residual);
+  if (jacobian != nullptr) {
+    const float nr[6] = {-residual[0], -residual[1], -residual[2],
+                         -residual[3], -residual[4], -residual[5]};
+    lie::SE3LeftJacobianInverse(nr, jacobian, 6);
   }
 }
 
-/** Sim(2): r 4 floats ([u, θ, λ]), J 4 x 4. */
-__device__ __forceinline__ void Sim2PriorLinearize(const float *X, const float *Z, float *r,
-                                                   float *J) {
+/**
+ * @brief The Sim(2) prior of one item: residual = Log(Z⁻¹ X) and its Jacobian J_r⁻¹(residual).
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency).
+ *
+ * @param state [in] 9 floats, row-major 3 x 3 [R t; 0 1/s]: the state X.
+ * @param measured [in] 9 floats, row-major 3 x 3 [R t; 0 1/s]: the prior mean Z.
+ * @param residual [out] 4 floats: Log(Z⁻¹ X) = [u, θ, λ]. Always written (not nullptr).
+ * @param jacobian [out] 4 x 4 floats, row-major: ∂residual/∂δ for X Exp(δ); or nullptr to skip the
+ *        Jacobian.
+ */
+__device__ __forceinline__ void Sim2PriorLinearize(const float *state, const float *measured,
+                                                   float *residual, float *jacobian) {
   float E[9];
-  Sim2PriorError(X, Z, E);
-  lie::LogSim2(E, r);
-  if (J != nullptr) lie::Sim2JrInv(r[0], r[1], r[2], r[3], J);
+  Sim2PriorError(state, measured, E);
+  lie::Sim2Log(E, residual);
+  if (jacobian != nullptr)
+    lie::Sim2RightJacobianInverse(residual[0], residual[1], residual[2], residual[3], jacobian);
 }
 
-/** Sim(3): r 7 floats ([w, u, λ]), J 7 x 7. */
-__device__ __forceinline__ void Sim3PriorLinearize(const float *X, const float *Z, float *r,
-                                                   float *J) {
+/**
+ * @brief The Sim(3) prior of one item: residual = Log(Z⁻¹ X) and its Jacobian J_r⁻¹(residual).
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency). 16-byte aligned states and measurements
+ * are read with vector loads.
+ *
+ * @param state [in] 16 floats, row-major 4 x 4 [R t; 0 1/s]: the state X.
+ * @param measured [in] 16 floats, row-major 4 x 4 [R t; 0 1/s]: the prior mean Z.
+ * @param residual [out] 7 floats: Log(Z⁻¹ X) = [w, u, λ]. Always written (not nullptr).
+ * @param jacobian [out] 7 x 7 floats, row-major: ∂residual/∂δ for X Exp(δ); or nullptr to skip the
+ *        Jacobian.
+ */
+__device__ __forceinline__ void Sim3PriorLinearize(const float *state, const float *measured,
+                                                   float *residual, float *jacobian) {
   float E[16];
-  Sim3PriorError(X, Z, E);
-  lie::LogSim3(E, r);
-  if (J != nullptr) lie::Sim3JrInv(r, J);
+  Sim3PriorError(state, measured, E);
+  lie::Sim3Log(E, residual);
+  if (jacobian != nullptr) lie::Sim3RightJacobianInverse(residual, jacobian);
 }
 
-/** SL(4): r 15 floats, J the 15 x 15 identity (the first-order Jacobian at the prior). */
-__device__ __forceinline__ void SL4PriorLinearize(const float *X, const float *Z, float *r,
-                                                  float *J) {
+/**
+ * @brief The SL(4) prior of one item: residual = Log(Z⁻¹ X) and its Jacobian I.
+ *
+ * One call linearizes one item, in any thread mapping; the outputs may live in registers, shared or
+ * global memory. For many items, stage `residual` and `jacobian` in shared memory and store a
+ * warp's items coalesced (cunlsdx/README.md, Efficiency). The Jacobian is the 15 x 15 identity, the
+ * exact Jacobian at a zero residual (first-order Jacobian at the prior); a singular Z gives E = 0
+ * (SL4PriorError).
+ *
+ * @param state [in] 16 floats, row-major 4 x 4 (det 1): the state X.
+ * @param measured [in] 16 floats, row-major 4 x 4 (det 1): the prior mean Z.
+ * @param residual [out] 15 floats: Log(Z⁻¹ X). Always written (not nullptr).
+ * @param jacobian [out] 15 x 15 floats, row-major: ∂residual/∂δ for X Exp(δ); or nullptr to skip
+ *        the Jacobian.
+ */
+__device__ __forceinline__ void SL4PriorLinearize(const float *state, const float *measured,
+                                                  float *residual, float *jacobian) {
   float E[16];
-  SL4PriorError(X, Z, E);
-  lie::LogSL4(E, r);
-  if (J != nullptr) {
-    for (int k = 0; k < 225; ++k) J[k] = (k % 16 == 0) ? 1.f : 0.f;
+  SL4PriorError(state, measured, E);
+  lie::SL4Log(E, residual);
+  if (jacobian != nullptr) {
+    for (int k = 0; k < 225; ++k) jacobian[k] = (k % 16 == 0) ? 1.f : 0.f;
   }
 }
 

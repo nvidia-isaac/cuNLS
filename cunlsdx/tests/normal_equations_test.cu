@@ -30,8 +30,6 @@
 #include <vector>
 
 #include "cunlsdx/normal/assembly.cuh"
-#include "cunlsdx/normal/curvature.cuh"
-#include "cunlsdx/normal/pattern.cuh"
 #include "cunlsdx/step/lm_gn.cuh"
 
 #define CHECK_CUDA(call)                                                               \
@@ -76,57 +74,63 @@ __global__ void AccumulateKernel(cunlsdx::FactorItems items, const int *columns,
   if (t >= items.num_items) return;
   const int dims[kB] = {3, 2};
   const cunlsdx::normal::DenseStorage storage{columns + kB * t, H, ld, g};
-  cunlsdx::normal::ScatterItem<true>(items, t, kM, kB, dims, storage);
+  cunlsdx::normal::AccumulateItem<true>(items, t, kM, kB, dims, storage);
 }
 
 __global__ void CurvatureKernel(const float *H, int n, const float *delta, float *out) {
   const int i = threadIdx.x;
   if (i >= n) return;
-  const cunlsdx::normal::Curvature c = cunlsdx::normal::DenseCurvatureRow(H + i * n, n, delta, i);
-  atomicAdd(out, c.matrix);
-  atomicAdd(out + 1, c.diagonal);
+  const cunlsdx::normal::StepCurvature c =
+      cunlsdx::normal::StepCurvatureRow(H + i * n, n, delta, i);
+  atomicAdd(out, c.curvature);
+  atomicAdd(out + 1, c.diagonal_curvature);
 }
 
 __global__ void DecisionKernel(float *out) {
   using namespace cunlsdx::step;
   const StepTolerances tol{1e-8f, 1e-6f, 1e-7f, 1e-3f};
   // Predicted ½·4 + 0.5·2 = 3 out of cost 10, actual 10 - 8.5 = 1.5: ρ = 0.5.
-  const StepDecision lm = ClassifyLmStep(10.f, 8.5f, 1.f, 2.f, 4.f, 0.5f, tol);
-  const StepDecision bad = ClassifyLmStep(10.f, 11.f, 1.f, 2.f, 4.f, 0.5f, tol);
-  const StepDecision nan = ClassifyLmStep(10.f, NAN, 1.f, 2.f, 4.f, 0.5f, tol);
-  const StepDecision tiny = ClassifyLmStep(10.f, 9.f, 1e-9f, 2.f, 4.f, 0.5f, tol);
-  const StepDecision gn = ClassifyGnStep(10.f, 12.f, 1.f, tol);
-  out[0] = lm.quality;
-  out[1] = lm.reject;
-  out[2] = bad.reject;
-  out[3] = nan.reject;
-  out[4] = tiny.converged;
-  out[5] = gn.reject;
-  out[6] = gn.converged;
-  out[7] = DampingEntry(0.5f, 1e-9f, 1e-6f);
+  const StepDecision lm =
+      ClassifyLmStepByCost(10.f, {8.5f, 0.f, 1.f, 2.f, 4.f, 0.f, 0.f}, 0.5f, tol);
+  const StepDecision bad =
+      ClassifyLmStepByCost(10.f, {11.f, 0.f, 1.f, 2.f, 4.f, 0.f, 0.f}, 0.5f, tol);
+  const StepDecision nan =
+      ClassifyLmStepByCost(10.f, {NAN, 0.f, 1.f, 2.f, 4.f, 0.f, 0.f}, 0.5f, tol);
+  const StepDecision tiny =
+      ClassifyLmStepByCost(10.f, {9.f, 0.f, 1e-9f, 2.f, 4.f, 0.f, 0.f}, 0.5f, tol);
+  const StepDecision gn = ClassifyGnStepByCost(10.f, {12.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f}, tol);
+  out[0] = lm.gain_ratio;
+  out[1] = lm.rejected;
+  out[2] = bad.rejected;
+  out[3] = nan.rejected;
+  out[4] = tiny.convergence;
+  out[5] = gn.rejected;
+  out[6] = gn.convergence;
+  out[7] = DiagonalDampingTerm(1e-9f, 0.5f, 1e-6f);
   // A resolved reduction (2e-5 of a cost of 1, as predicted): ρ = 1, taken.
   const float cost = 1.f, change = 2e-5f;
   const StepDecision kept =
-      ClassifyLmReduction(cost, change, cost - change, 1.f, 0.f, 2.f * change, 0.f, 1.f, 2.f, tol);
+      ClassifyLmStep(cost, {cost - change, change, 1.f, 0.f, 2.f * change, 1.f, 2.f}, 0.f, tol);
   // Below the cost's resolution the gradient decides: taken iff |g|² fell.
   const float small = 1e-8f;
   const StepDecision lower_g =
-      ClassifyLmReduction(cost, -small, cost, 1.f, 0.f, 2.f * small, 0.f, 1.f, 0.5f, tol);
+      ClassifyLmStep(cost, {cost, -small, 1.f, 0.f, 2.f * small, 1.f, 0.5f}, 0.f, tol);
   const StepDecision higher_g =
-      ClassifyLmReduction(cost, small, cost, 1.f, 0.f, 2.f * small, 0.f, 1.f, 2.f, tol);
-  const StepDecision gn_lower_g = ClassifyGnReduction(cost, -small, cost, 1.f, 1.f, 0.5f, tol);
+      ClassifyLmStep(cost, {cost, small, 1.f, 0.f, 2.f * small, 1.f, 2.f}, 0.f, tol);
+  const StepDecision gn_lower_g =
+      ClassifyGnStep(cost, {cost, -small, 1.f, 0.f, 0.f, 1.f, 0.5f}, tol);
   const StepDecision nan_cost =
-      ClassifyLmReduction(10.f, 1.f, NAN, 1.f, 2.f, 4.f, 0.5f, 1.f, 0.5f, tol);
+      ClassifyLmStep(10.f, {NAN, 1.f, 1.f, 2.f, 4.f, 1.f, 0.5f}, 0.5f, tol);
   // An uphill prediction: rejected even though actual / predicted is positive.
   const StepDecision uphill =
-      ClassifyLmReduction(10.f, -1.f, 11.f, 1.f, 0.f, -2.f, 0.f, 1.f, 0.5f, tol);
-  out[8] = kept.reject;
-  out[9] = kept.quality;
-  out[10] = lower_g.reject;
-  out[11] = higher_g.reject;
-  out[12] = gn_lower_g.reject;
-  out[13] = nan_cost.reject;
-  out[14] = uphill.reject + 2 * uphill.converged;
+      ClassifyLmStep(10.f, {11.f, -1.f, 1.f, 0.f, -2.f, 1.f, 0.5f}, 0.f, tol);
+  out[8] = kept.rejected;
+  out[9] = kept.gain_ratio;
+  out[10] = lower_g.rejected;
+  out[11] = higher_g.rejected;
+  out[12] = gn_lower_g.rejected;
+  out[13] = nan_cost.rejected;
+  out[14] = uphill.rejected + 2 * uphill.convergence;
 }
 
 void TestDenseAccumulation() {
@@ -368,9 +372,9 @@ __global__ void StorageKernel(cunlsdx::FactorItems items, const int *item_column
   int write_offsets[4];
   auto run = [&](const auto &storage) {
     if constexpr (kWarp) {
-      cunlsdx::normal::ScatterItemWarp(items, t, kM, 2, dims, stage[warp], lane, storage);
+      cunlsdx::normal::AccumulateItemWarp(items, t, kM, 2, dims, stage[warp], lane, storage);
     } else {
-      cunlsdx::normal::ScatterItem<true>(items, t, kM, 2, dims, storage);
+      cunlsdx::normal::AccumulateItem<true>(items, t, kM, 2, dims, storage);
     }
   };
   if (s == 0) {

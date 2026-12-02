@@ -15,11 +15,12 @@ namespace cunls {
 /**
  * @brief Batch factor for SO(3) between constraints.
  *
- * residual = Log( R_left^T * R_right * Delta )  (3-vector), the convention of
- * SO2BetweenFactorBatch: zero at R_right = R_left * Delta^T.
+ * residual = Log( Delta * R_left^T * R_right )  (3-vector), the convention of every
+ * between factor (the rotation part of the SE(3) between): zero at
+ * R_left = R_right * Delta, i.e. Delta = R_right^T * R_left.
  *
- * Left Jacobian: -J_l^{-1}(r). Right Jacobian: J_r^{-1}(r) * Ad(Delta^T), with
- * SO(3) adjoint Ad(R) = R. These follow from SO3StateBatch::Plus applying a
+ * Left Jacobian: -J_l^{-1}(r) * Ad(Delta), with SO(3) adjoint Ad(R) = R. Right
+ * Jacobian: J_r^{-1}(r). These follow from SO3StateBatch::Plus applying a
  * right-multiplicative local update (X' = X * Exp(eps)).
  */
 class SO3BetweenFactorBatch : public SizedFactorBatch<3, 3, 3> {

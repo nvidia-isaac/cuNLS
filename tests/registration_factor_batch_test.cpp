@@ -331,8 +331,9 @@ TEST_F(PointToPlaneFactorBatchTest, OptimizeDisturbedPose) {
 }
 
 // ============================================================================
-// SymmetricPointToPlaneFactorBatch: r = (T p - T^{-1} q) . (Np + Nq), with
-// q = T_gt^2 p so that T_gt p = T_gt^{-1} q and r = 0 at T_gt for any normals.
+// SymmetricPointToPlaneFactorBatch: r = (T^{-1} p - T q) . (Np + Nq), with
+// p = T_gt^2 q (the direction of the other registration factors) so that
+// T_gt^{-1} p = T_gt q and r = 0 at T_gt for any normals.
 // ============================================================================
 
 class SymmetricPointToPlaneFactorBatchTest : public RegistrationFactorTest {
@@ -340,38 +341,38 @@ class SymmetricPointToPlaneFactorBatchTest : public RegistrationFactorTest {
   void SetUp() override {
     RegistrationFactorTest::SetUp();
     const SE3Transform gt_squared = MatMul4x4(gt_pose_, gt_pose_);
-    for (const Point3D &p : source_) q_host_.push_back(TransformPoint(gt_squared, p));
-    p_ = dvector<Point3D>(source_);
-    q_ = dvector<Point3D>(q_host_);
+    for (const Point3D &q : source_) p_host_.push_back(TransformPoint(gt_squared, q));
+    p_ = dvector<Point3D>(p_host_);
+    q_ = dvector<Point3D>(source_);
     np_ = dvector<Point3D>(normals_a_);
     nq_ = dvector<Point3D>(normals_b_);
     factor_ = std::make_unique<SymmetricPointToPlaneFactorBatch>(p_.data(), q_.data(), np_.data(),
                                                                  nq_.data(), kNumCorrespondences);
     factor_->SetNumActiveFactors(kNumCorrespondences);
   }
-  std::vector<Point3D> q_host_;
+  std::vector<Point3D> p_host_;
   dvector<Point3D> p_, q_, np_, nq_;
   std::unique_ptr<SymmetricPointToPlaneFactorBatch> factor_;
 };
 
 // At T = I, with N = Np + Nq and s = p + q: r = (p - q) . N and
-// J = [-N^T [s]_x | 2 N^T].
+// J = [N^T [s]_x | -2 N^T].
 TEST_F(SymmetricPointToPlaneFactorBatchTest, SizesAndIdentityResidualsAndJacobians) {
   ExpectSizes(*factor_, 1);
   const auto e = EvaluateAt(*factor_, identity_, true);
   for (size_t i = 0; i < kNumCorrespondences; i++) {
-    const Point3D &p = source_[i], &q = q_host_[i];
+    const Point3D &p = p_host_[i], &q = source_[i];
     const Point3D N{normals_a_[i][0] + normals_b_[i][0], normals_a_[i][1] + normals_b_[i][1],
                     normals_a_[i][2] + normals_b_[i][2]};
     const Point3D s{p[0] + q[0], p[1] + q[1], p[2] + q[2]};
     const Point3D diff{p[0] - q[0], p[1] - q[1], p[2] - q[2]};
     EXPECT_NEAR(e.residuals[i], Dot3(diff, N), 1e-4f) << "correspondence " << i;
-    const float expected[6] = {-(N[1] * s[2] - N[2] * s[1]),
-                               -(N[2] * s[0] - N[0] * s[2]),
-                               -(N[0] * s[1] - N[1] * s[0]),
-                               2.0f * N[0],
-                               2.0f * N[1],
-                               2.0f * N[2]};
+    const float expected[6] = {N[1] * s[2] - N[2] * s[1],
+                               N[2] * s[0] - N[0] * s[2],
+                               N[0] * s[1] - N[1] * s[0],
+                               -2.0f * N[0],
+                               -2.0f * N[1],
+                               -2.0f * N[2]};
     for (int col = 0; col < 6; col++) {
       EXPECT_NEAR(e.jacobians[i * 6 + col], expected[col], 1e-4f) << i << " col " << col;
     }

@@ -17,14 +17,16 @@
 
 /**
  * @file robust_loss.cuh
- * @brief Robust losses for one residual. Each loss is a small functor; called with
- * the squared residual norm s = |r|^2, it returns rho(s), rho'(s) and rho''(s), which an engine
- * uses to weight the residual and its Jacobian (iteratively reweighted least squares, or the
- * Triggs correction). Device code only: compiles with NVRTC.
+ * @brief Robust losses ρ(s) of one residual block, s = |r|², and how they weight the block's
+ * residual and Jacobian. Device code only: compiles with NVRTC.
  *
- * The parameters are the raw constants of each formula (as in cuNLS's loss classes). In terms of
- * a scale k (the residual norm where the loss starts to bend): Huber{k}, Cauchy{k^2, 1/k^2},
- * SoftLOne{k^2, 1/k^2}, Arctan{k^2, 1/k^4}, Tukey{k^2}, Tolerant(a, b) with its own constant.
+ * Each loss is a small functor: loss(s) returns a LossValue (ρ, ρ', ρ''). ApplyLoss uses it to
+ * rewrite a residual block and its Jacobian in place so that the Gauss-Newton terms built from
+ * them are those of ρ (the Triggs correction); the block's cost becomes ½ ρ(s).
+ *
+ * Parameters are the constants of each formula. In terms of a scale k (the residual norm where
+ * the loss starts to bend), each loss has a FromScale(k): Huber{k}, Cauchy{k², 1/k²},
+ * SoftL1{k², 1/k²}, Arctan{k², 1/k⁴}, Tukey{k²}. Tolerant has its own constants.
  */
 
 #pragma once
@@ -32,39 +34,67 @@
 namespace cunlsdx {
 namespace loss {
 
-/** @brief rho(s) and its first two derivatives at one squared residual norm s. */
+/** @brief A loss and its first two derivatives at one squared residual norm s. */
 struct LossValue {
-  float rho;     ///< rho(s): the cost of the residual.
-  float first;   ///< rho'(s): the weight of the residual (at least kMinWeight when positive).
-  float second;  ///< rho''(s).
+  float value;              ///< ρ(s): twice the block's cost.
+  float derivative;         ///< ρ'(s): the block's weight (at least kMinWeight when positive).
+  float second_derivative;  ///< ρ''(s).
 };
 
 /** @brief Smallest positive weight: keeps a far outlier's weight from rounding to zero. */
 constexpr float kMinWeight = 1.17549435e-38f;  // FLT_MIN
 
-/** @brief No robustness: rho(s) = s. */
+/** @brief No robustness: ρ(s) = s. ApplyLoss leaves the block unchanged. */
 struct Trivial {
+  /**
+   * @brief Evaluates the loss.
+   * @param s [in] The block's squared residual norm |r|² (>= 0).
+   * @return ρ(s), ρ'(s), ρ''(s).
+   */
   __device__ LossValue operator()(float s) const { return {s, 1.0f, 0.0f}; }
 };
 
-/** @brief Huber: rho = s for s <= delta^2, else 2 delta sqrt(s) - delta^2. */
+/** @brief Huber: ρ = s for s <= δ², else 2 δ √s - δ² (quadratic, then linear in |r|). */
 struct Huber {
-  float delta;  ///< Residual norm where the loss turns linear.
+  float delta;  ///< δ: the residual norm where the loss turns linear.
+  /**
+   * @brief The loss that starts to bend at residual norm k: Huber{k}.
+   * @param k [in] The scale: residual norm where the loss departs from |r|² (> 0).
+   * @return The loss.
+   */
+  static __host__ __device__ Huber FromScale(float k) { return {k}; }
+  /**
+   * @brief Evaluates the loss.
+   * @param s [in] The block's squared residual norm |r|² (>= 0).
+   * @return ρ(s), ρ'(s), ρ''(s).
+   */
   __device__ LossValue operator()(float s) const {
     const float delta_squared = delta * delta;
     if (s <= delta_squared) return {s, 1.0f, 0.0f};
-    const float r = sqrtf(s);
+    const float norm = sqrtf(s);
     LossValue v;
-    v.rho = 2.0 * delta * r - delta_squared;
-    v.first = fmaxf(kMinWeight, delta / r);
-    v.second = -v.first / (2.0 * s);
+    v.value = 2.0 * delta * norm - delta_squared;
+    v.derivative = fmaxf(kMinWeight, delta / norm);
+    v.second_derivative = -v.derivative / (2.0 * s);
     return v;
   }
 };
 
-/** @brief Cauchy: rho = b log(1 + c s). */
+/** @brief Cauchy: ρ = b log(1 + c s). */
 struct Cauchy {
-  float b, c;
+  float b;  ///< Multiplies the log: ρ = b log(1 + c s) (k² for scale k).
+  float c;  ///< Inverse squared scale inside the log (1/k² for scale k).
+  /**
+   * @brief The loss that starts to bend at residual norm k: Cauchy{k², 1/k²}.
+   * @param k [in] The scale: residual norm where the loss departs from |r|² (> 0).
+   * @return The loss.
+   */
+  static __host__ __device__ Cauchy FromScale(float k) { return {k * k, 1.f / (k * k)}; }
+  /**
+   * @brief Evaluates the loss.
+   * @param s [in] The block's squared residual norm |r|² (>= 0).
+   * @return ρ(s), ρ'(s), ρ''(s).
+   */
   __device__ LossValue operator()(float s) const {
     const float sum = 1.0f + s * c;
     const float inv = 1.0f / sum;
@@ -72,9 +102,21 @@ struct Cauchy {
   }
 };
 
-/** @brief Arctan: rho = a atan(s / a), with b = 1 / a^2. */
+/** @brief Arctan: ρ = a atan(s / a), with b = 1 / a². */
 struct Arctan {
-  float a, b;
+  float a;  ///< Saturation: ρ → a π/2 as s → ∞ (k² for scale k).
+  float b;  ///< 1 / a² (1/k⁴ for scale k).
+  /**
+   * @brief The loss that starts to bend at residual norm k: Arctan{k², 1/k⁴}.
+   * @param k [in] The scale: residual norm where the loss departs from |r|² (> 0).
+   * @return The loss.
+   */
+  static __host__ __device__ Arctan FromScale(float k) { return {k * k, 1.f / (k * k * k * k)}; }
+  /**
+   * @brief Evaluates the loss.
+   * @param s [in] The block's squared residual norm |r|² (>= 0).
+   * @return ρ(s), ρ'(s), ρ''(s).
+   */
   __device__ LossValue operator()(float s) const {
     const float sum = 1.0f + s * s * b;
     const float inv = 1.0f / sum;
@@ -82,28 +124,47 @@ struct Arctan {
   }
 };
 
-/** @brief Soft L1 (smooth L1): rho = 2 b (sqrt(1 + c s) - 1). */
-struct SoftLOne {
-  float b, c;
+/** @brief Soft L1 (smooth L1): ρ = 2 b (√(1 + c s) - 1). */
+struct SoftL1 {
+  float b;  ///< Multiplies the root: ρ = 2 b (√(1 + c s) - 1) (k² for scale k).
+  float c;  ///< Inverse squared scale inside the root (1/k² for scale k).
+  /**
+   * @brief The loss that starts to bend at residual norm k: SoftL1{k², 1/k²}.
+   * @param k [in] The scale: residual norm where the loss departs from |r|² (> 0).
+   * @return The loss.
+   */
+  static __host__ __device__ SoftL1 FromScale(float k) { return {k * k, 1.f / (k * k)}; }
+  /**
+   * @brief Evaluates the loss.
+   * @param s [in] The block's squared residual norm |r|² (>= 0).
+   * @return ρ(s), ρ'(s), ρ''(s).
+   */
   __device__ LossValue operator()(float s) const {
     const float sum = 1.0f + s * c;
     const float root = sqrtf(sum);
     LossValue v;
-    v.rho = 2.0f * b * (root - 1.0f);
-    v.first = fmaxf(kMinWeight, 1.0f / root);
-    v.second = -(c * v.first) / (2.0f * sum);
+    v.value = 2.0f * b * (root - 1.0f);
+    v.derivative = fmaxf(kMinWeight, 1.0f / root);
+    v.second_derivative = -(c * v.derivative) / (2.0f * sum);
     return v;
   }
 };
 
 /**
- * @brief Tolerant: rho = b log(1 + e^x) - c with x = (s - a) / b, and c = b log(1 + e^{-a/b})
- * so that rho(0) = 0.
+ * @brief Tolerant: ρ = b log(1 + e^x) - c with x = (s - a) / b, and c = b log(1 + e^(-a/b)) so
+ * that ρ(0) = 0. Nearly zero below s = a, linear above.
  */
 struct Tolerant {
-  /** x above log(2^53): 1 + e^x rounds to e^x, so rho is linear in s. */
+  /** x above log(2^53): 1 + e^x rounds to e^x, so ρ is linear in s. */
   static constexpr float kLog2Pow53 = 36.7f;
-  float a, b, c;
+  float a;  ///< Tolerance: ρ ≈ 0 for s well below a, ≈ s - a above.
+  float b;  ///< Width of the transition around s = a (> 0).
+  float c;  ///< b log(1 + e^(-a/b)), so that ρ(0) = 0.
+  /**
+   * @brief Evaluates the loss.
+   * @param s [in] The block's squared residual norm |r|² (>= 0).
+   * @return ρ(s), ρ'(s), ρ''(s).
+   */
   __device__ LossValue operator()(float s) const {
     const float x = (s - a) / b;
     if (x > kLog2Pow53) return {s - a - c, 1.0f, 0.0f};
@@ -114,66 +175,114 @@ struct Tolerant {
   }
 };
 
-/** @brief Tukey (biweight): rho = (a^2 / 3)(1 - (1 - s / a^2)^3) for s <= a^2, else a^2 / 3. */
+/** @brief Tukey (biweight): ρ = (a²/3)(1 - (1 - s/a²)³) for s <= a², else a²/3. */
 struct Tukey {
-  float a_squared;
+  float a_squared;  ///< a²: blocks with s > a² get zero weight (k² for scale k).
+  /**
+   * @brief The loss that starts to bend at residual norm k: Tukey{k²}.
+   * @param k [in] The scale: residual norm where the loss departs from |r|² (> 0).
+   * @return The loss.
+   */
+  static __host__ __device__ Tukey FromScale(float k) { return {k * k}; }
+  /**
+   * @brief Evaluates the loss.
+   * @param s [in] The block's squared residual norm |r|² (>= 0).
+   * @return ρ(s), ρ'(s), ρ''(s).
+   */
   __device__ LossValue operator()(float s) const {
     if (s > a_squared) return {a_squared / 3.0f, 0.0f, 0.0f};
-    const float value = 1.0f - s / a_squared;
-    const float value_sq = value * value;
-    return {(a_squared / 3.0f) * (1.0f - value_sq * value), value_sq, -2.0f / a_squared * value};
+    const float t = 1.0f - s / a_squared;
+    const float t_squared = t * t;
+    return {(a_squared / 3.0f) * (1.0f - t_squared * t), t_squared, -2.0f / a_squared * t};
   }
 };
 
 /**
- * @brief Triggs correction, Jacobian part: alpha with weighted column sqrt(rho') (J - alpha r rᵀJ)
- * for a residual of squared norm s (0 when the correction does not apply: s = 0 or rho'' <= 0).
+ * @brief The Jacobian part of the Triggs correction: α such that the weighted Jacobian is
+ * √ρ' (J - α r rᵀJ), with α = (1 - √(1 + 2 s ρ''/ρ')) / s.
+ *
+ * For engines that store the LossValue of each block and weight residuals and Jacobians in
+ * separate passes; ApplyLoss does both for one block.
+ *
+ * @param squared_norm [in] s = |r|² of the block.
+ * @param loss [in] The loss evaluated at s.
+ * @return α; 0 when the correction does not apply (s = 0 or ρ'' <= 0).
  */
-__device__ __forceinline__ float JacobianScalingAlpha(float sq_norm, const LossValue &rho) {
-  if ((sq_norm == 0.0f) || (rho.second <= 0.0f)) return 0.0f;
-  const float D = 1.0f + 2.0f * sq_norm * rho.second / rho.first;
-  return (1.0f - sqrtf(D)) / sq_norm;
-}
-
-/** @brief Triggs correction, residual part: the factor the residual is scaled by. */
-__device__ __forceinline__ float ResidualScaling(float sq_norm, const LossValue &rho) {
-  float sqrt_rho1 = sqrtf(rho.first);
-  if ((sq_norm == 0.0f) || (rho.second <= 0.0f)) return sqrt_rho1;
-  const float D = 1.0f + 2.0f * sq_norm * rho.second / rho.first;
-  return sqrt_rho1 / (1.0f - (1.0f - sqrtf(D)));
+__device__ __forceinline__ float TriggsJacobianAlpha(float squared_norm, const LossValue &loss) {
+  if ((squared_norm == 0.0f) || (loss.second_derivative <= 0.0f)) return 0.0f;
+  const float d = 1.0f + 2.0f * squared_norm * loss.second_derivative / loss.derivative;
+  return (1.0f - sqrtf(d)) / squared_norm;
 }
 
 /**
- * @brief Applies `loss` to one item: m residuals `r` and, if not null, its m x cols Jacobian `J`
- * (row-major), in place, so that the item's Gauss-Newton terms become those of ρ(|r|²):
- * J ← sqrt(ρ') (J - α r (rᵀ J)) (Triggs correction; α = JacobianScalingAlpha) with the original
- * r, then r ← ResidualScaling r. Returns ρ and its derivatives at s = |r|²: the item's cost is
- * ½ ρ. With Trivial the item is unchanged.
+ * @brief The residual part of the Triggs correction: the factor √ρ' / √(1 + 2 s ρ''/ρ') the
+ * block's residuals are multiplied by (√ρ' when s = 0 or ρ'' <= 0).
+ *
+ * @param squared_norm [in] s = |r|² of the block.
+ * @param loss [in] The loss evaluated at s.
+ * @return The residual scale.
+ */
+__device__ __forceinline__ float TriggsResidualScale(float squared_norm, const LossValue &loss) {
+  const float sqrt_derivative = sqrtf(loss.derivative);
+  if ((squared_norm == 0.0f) || (loss.second_derivative <= 0.0f)) return sqrt_derivative;
+  const float d = 1.0f + 2.0f * squared_norm * loss.second_derivative / loss.derivative;
+  return sqrt_derivative / sqrtf(d);
+}
+
+/**
+ * @brief Applies a robust loss to one residual block in place, on the calling thread, so that
+ * the normal equations built from it are those of ρ(|r|²) (the Triggs correction):
+ * jacobian ← √ρ' (J - α r (rᵀJ)) with the original r (α: TriggsJacobianAlpha), then
+ * residuals ← TriggsResidualScale · r.
+ *
+ * Call it after evaluating the block and before its normal-equation terms
+ * (normal::AccumulateItem*). With Trivial the block is unchanged.
+ *
+ * @tparam Loss A loss functor (Huber, Cauchy, ...): LossValue operator()(float s).
+ * @param loss [in] The loss.
+ * @param residuals [in,out] num_residuals floats: the block's residuals, weighted in place.
+ * @param jacobian [in,out] num_residuals x num_columns floats, row-major: the block's Jacobian,
+ *        weighted in place; nullptr for a residual-only evaluation (e.g. the trial cost).
+ * @param num_residuals [in] Residuals of the block.
+ * @param num_columns [in] Jacobian columns; unused when jacobian is nullptr.
+ * @return ρ and its derivatives at s = |r|²: the block's cost is ½ LossValue::value.
  */
 template <typename Loss>
-__device__ inline LossValue WeightItem(const Loss &loss, float *r, float *J, int m, int cols) {
+__device__ inline LossValue ApplyLoss(const Loss &loss, float *residuals, float *jacobian,
+                                      int num_residuals, int num_columns) {
   float s = 0.f;
-  for (int i = 0; i < m; ++i) s += r[i] * r[i];
+  for (int i = 0; i < num_residuals; ++i) s += residuals[i] * residuals[i];
   const LossValue v = loss(s);
-  const float alpha = JacobianScalingAlpha(s, v), w = sqrtf(v.first);
-  if (J != nullptr && (alpha != 0.f || w != 1.f)) {  // e.g. Huber inside its knee: J unchanged
-    for (int c = 0; c < cols; ++c) {
-      float rJ = 0.f;
-      for (int i = 0; i < m; ++i) rJ += r[i] * J[i * cols + c];
-      for (int i = 0; i < m; ++i) J[i * cols + c] = w * (J[i * cols + c] - alpha * r[i] * rJ);
+  const float alpha = TriggsJacobianAlpha(s, v), weight = sqrtf(v.derivative);
+  if (jacobian != nullptr && (alpha != 0.f || weight != 1.f)) {  // Huber inside its knee: as is
+    for (int c = 0; c < num_columns; ++c) {
+      float r_dot_column = 0.f;
+      for (int i = 0; i < num_residuals; ++i) {
+        r_dot_column += residuals[i] * jacobian[i * num_columns + c];
+      }
+      for (int i = 0; i < num_residuals; ++i) {
+        float &entry = jacobian[i * num_columns + c];
+        entry = weight * (entry - alpha * residuals[i] * r_dot_column);
+      }
     }
   }
-  const float scale = ResidualScaling(s, v);
+  const float scale = TriggsResidualScale(s, v);
   if (scale != 1.f) {
-    for (int i = 0; i < m; ++i) r[i] *= scale;
+    for (int i = 0; i < num_residuals; ++i) residuals[i] *= scale;
   }
   return v;
 }
 
-/** @brief WeightItem with no loss: the item is unchanged; returns ρ = s = |r|². */
-__device__ inline LossValue WeightItem(const Trivial &, float *r, float *, int m, int) {
+/**
+ * @brief ApplyLoss with no loss: the block is unchanged.
+ * @param residuals [in] num_residuals floats.
+ * @param num_residuals [in] Residuals of the block.
+ * @return {s, 1, 0} with s = |r|²: the block's cost is ½ s.
+ */
+__device__ inline LossValue ApplyLoss(const Trivial &, float *residuals, float *, int num_residuals,
+                                      int) {
   float s = 0.f;
-  for (int i = 0; i < m; ++i) s += r[i] * r[i];
+  for (int i = 0; i < num_residuals; ++i) s += residuals[i] * residuals[i];
   return {s, 1.f, 0.f};
 }
 

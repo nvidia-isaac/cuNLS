@@ -27,21 +27,6 @@
 
 namespace cunls {
 
-// The step-control codes are cuNLSDx's (cunlsdx/step/lm_gn.cuh).
-static_assert(static_cast<int>(kStepInactive) == cunlsdx::step::kStepInactive &&
-                  static_cast<int>(kStepTaken) == cunlsdx::step::kStepTaken &&
-                  static_cast<int>(kStepLineSearched) == cunlsdx::step::kStepLineSearched &&
-                  static_cast<int>(kStepRejected) == cunlsdx::step::kStepRejected &&
-                  static_cast<int>(kStepConverged) == cunlsdx::step::kStepConverged,
-              "step outcome codes differ from cuNLSDx");
-static_assert(
-    static_cast<int>(TerminationReason::CostTolerance) == cunlsdx::step::kCostTolerance &&
-        static_cast<int>(TerminationReason::StateTolerance) == cunlsdx::step::kStateTolerance &&
-        static_cast<int>(TerminationReason::RelativeReductionTolerance) ==
-            cunlsdx::step::kRelativeReductionTolerance &&
-        static_cast<int>(TerminationReason::NoCostDecrease) == cunlsdx::step::kNoCostDecrease &&
-        static_cast<int>(TerminationReason::NotDetermined) == cunlsdx::step::kNotConverged,
-    "convergence codes differ from cuNLSDx");
 namespace {
 
 /**

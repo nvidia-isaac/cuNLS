@@ -38,46 +38,47 @@ extern "C" __global__ void state_and_step(const float *x, const float *d, float 
   manifold::SE3Plus(x, d, out);
   manifold::Sim3Plus(x, d, out);
   const step::DampingRule rule{1e-3f, 1e-6f, 1e6f, 2.f, 0.5f, 0.75f, 1e-6f};
-  l[threadIdx.x] = step::UpdatedLambda(rule, false, l[0], step::kStepRejected, 2, 0.f) +
-                   loss::ResidualScaling(1.f, loss::Cauchy{1.f, 1.f}(1.f));
+  l[threadIdx.x] = step::NextDampingFactor(rule, l[0], step::kStepRejected, 2, 0.f) +
+                   loss::TriggsResidualScale(1.f, loss::Cauchy{1.f, 1.f}(1.f));
 }
 extern "C" __global__ void per_item(const float *xi, float *T, float *s, float *w) {
   float t[16], back[6];
-  lie::ExpSE3(xi, t, 4);
-  lie::LogSE3(t, 4, back);
+  lie::SE3Exp(xi, t, 4);
+  lie::SE3Log(t, 4, back);
   T[threadIdx.x] = back[threadIdx.x % 6];
   const loss::LossValue v = loss::Huber{1.0f}(s[threadIdx.x]);
-  w[threadIdx.x] = v.first + loss::Cauchy{1.0f, 1.0f}(s[threadIdx.x]).first;
+  w[threadIdx.x] = v.derivative + loss::Cauchy{1.0f, 1.0f}(s[threadIdx.x]).derivative;
 }
 extern "C" __global__ void normal_equations(FactorItems items, const float *deltas, float *H,
                                             float *g, float *delta, float *out) {
   factor::VectorBetweenItem(items, threadIdx.x, deltas, 3);
   const int dims[2] = {3, 3}, columns[2] = {0, 3};
   __shared__ float stage[normal::WarpStageFloats(3, 6)];
-  normal::ScatterItem<true>(items, threadIdx.x, 3, 2, dims,
+  normal::AccumulateItem<true>(items, threadIdx.x, 3, 2, dims,
                             normal::DenseStorage{columns, H, 6, g, normal::View::kLower});
   int offsets[4];
   normal::FindWriteOffsets(2, columns, 3, (const long long *)deltas, (const int *)deltas, offsets);
-  normal::ScatterItemWarp(items, 0, 3, 2, dims, stage, threadIdx.x % 32,
+  normal::AccumulateItemWarp(items, 0, 3, 2, dims, stage, threadIdx.x % 32,
                           normal::BsrStorage<long long>{columns, 2, 3, (const long long *)deltas,
                                                         offsets, H, g, normal::View::kLower});
-  normal::ScatterItemWarp(items, 0, 3, 2, dims, stage, threadIdx.x % 32,
+  normal::AccumulateItemWarp(items, 0, 3, 2, dims, stage, threadIdx.x % 32,
                           normal::CsrStorage(columns, 2, (const int *)deltas, offsets, H, g));
-  normal::ScatterItemWarp(items.jacobians, items.residuals, 3, 2, dims, stage, threadIdx.x % 32,
+  normal::AccumulateItemWarp(items.jacobians, items.residuals, 3, 2, dims, stage, threadIdx.x % 32,
                           normal::DenseStorage{columns, H, 6, g});
   factor::VectorPriorLinearize(deltas, deltas + 3, 3, out, H);
   factor::VectorBetweenLinearize(deltas, deltas + 3, deltas + 6, 3, out, H);
   factor::SO2PriorLinearize(deltas, deltas + 4, out, H);
-  const loss::LossValue lv = loss::WeightItem(loss::Cauchy{1.f, 1.f}, out, H, 3, 6);
+  const loss::LossValue lv = loss::ApplyLoss(loss::Cauchy{1.f, 1.f}, out, H, 3, 6);
   manifold::SL4Plus(H, deltas, g);
-  out[0] += lv.rho;
-  const normal::Curvature c = normal::DenseCurvatureRow(H + 6 * threadIdx.x, 6, delta, threadIdx.x);
-  H[threadIdx.x * 7] += step::DampingEntry(1e-3f, H[threadIdx.x * 7], 1e-6f);
+  out[0] += lv.value;
+  const normal::StepCurvature c = normal::StepCurvatureRow(H + 6 * threadIdx.x, 6, delta, threadIdx.x);
+  H[threadIdx.x * 7] += step::DiagonalDampingTerm(H[threadIdx.x * 7], 1e-3f, 1e-6f);
   const step::StepTolerances tol{1e-10f, 0.f, 1e-10f, 0.f};
-  out[threadIdx.x] = step::ClassifyLmStep(2.f, 1.f, 1e-2f, c.diagonal, c.matrix, 1e-3f, tol).quality +
-                     step::ClassifyLmReduction(2.f, 1.f, 1.f, 1e-2f, c.diagonal, c.matrix, 1e-3f, 1.f, 0.5f, tol).quality +
-                     step::ClassifyGnReduction(2.f, 1.f, 1.f, 1e-2f, 1.f, 0.5f, tol).quality +
-                     step::ClassifyGnStep(2.f, 1.f, 1e-2f, tol).quality;
+  const step::StepMeasurements m{1.f, 1.f, 1e-2f, c.diagonal_curvature, c.curvature, 1.f, 0.5f};
+  out[threadIdx.x] = step::ClassifyLmStepByCost(2.f, m, 1e-3f, tol).gain_ratio +
+                     step::ClassifyLmStep(2.f, m, 1e-3f, tol).gain_ratio +
+                     step::ClassifyGnStep(2.f, m, tol).gain_ratio +
+                     step::ClassifyGnStepByCost(2.f, m, tol).gain_ratio;
 }
 extern "C" __global__ void augmented_lagrangian(FactorItems items, float *c, float *lambda,
                                                 float *rho, int *status, float *x) {
@@ -85,10 +86,10 @@ extern "C" __global__ void augmented_lagrangian(FactorItems items, float *c, flo
   al::AugmentedLagrangianRow(items, 2, 6, true, 1.f, lambda, rho, i);
   al::AugmentedLagrangianItem(c, x, 2, 1, lambda, rho[0], 1.f, false);
   const float v = al::RowViolation(c[i], i % 2 == 0);
-  lambda[i] = al::UpdatedMultiplier(lambda[i], rho[0], c[i], i % 2 == 0);
+  lambda[i] = al::NextMultiplier(lambda[i], rho[0], c[i], i % 2 == 0);
   bool stalled = false;
   const al::PenaltyRule rule{0.25f, 10.f, 1e8f, 0.9f};
-  rho[i] = al::UpdatedPenalty(rule, v, c[0], rho[i], 1e-6f, false, &stalled);
+  rho[i] = al::NextPenalty(rule, v, c[0], rho[i], 1e-6f, false, stalled);
   status[i] = stalled ? 1 : 0;
   x[i] = v;
 }

@@ -18,7 +18,7 @@
 /**
  * @file between_kernels.cuh
  * @brief Linearize between factors of two states L, R and a measured relative
- * element Δ: r = Log(Δ L⁻¹ R) (SO(2), SO(3): r = Log(Lᵀ R Δ); vectors: r = l - r - δ), with the
+ * element Δ: r = Log(Δ L⁻¹ R) (vectors: r = left - right - δ; zero at L = R Δ), with the
  * Jacobian [∂r/∂L | ∂r/∂R] under right perturbation. Each function evaluates the items of
  * `items` (cunlsdx/core/items.h; B = 2 states per item) on `stream` without host
  * synchronization and returns a Status.
@@ -96,9 +96,9 @@ __global__ void __launch_bounds__(32 * kSL4JacobianWarps)
   __syncwarp();
   if (half < count && col == 0) {
     float Ti[16];
-    const bool ok = ::cunlsdx::lie::Inv4(T, Ti);
+    const bool ok = ::cunlsdx::lie::Mat4Inverse(T, Ti);
     invertible[warp][half] = ok ? 1 : 0;
-    // Inv4 leaves Ti unwritten when it fails; the fallback then never reads Δ⁻¹.
+    // Mat4Inverse leaves Ti unwritten when it fails; the fallback then never reads Δ⁻¹.
     if (ok) {
 #pragma unroll
       for (int k = 0; k < 16; ++k) Tinv[k] = Ti[k];
@@ -154,14 +154,14 @@ inline Status LinearizeVectorBetween(const FactorItems &items, const float *meas
 // The Lie-group betweens: one staged kernel each (residual and Jacobian per thread through shared
 // memory, coalesced stores; staged_item_kernel.cuh).
 
-/** @brief SO(2) between: r = Log(Lᵀ R Δ) (1 float), J = [-1, 1]. */
+/** @brief SO(2) between: r = Log(Δ Lᵀ R) (1 float), J = [-1, 1]. */
 inline Status LinearizeSO2Between(const FactorItems &items, const float *measurements,
                                   cudaStream_t stream) {
   return detail::LaunchStagedItems<between_detail::BetweenOp<SO2BetweenLinearize, 4, 1>>(
       items, measurements, stream);
 }
 
-/** @brief SO(3) between: r = Log(Lᵀ R Δ), J = [-J_l⁻¹(r) | J_r⁻¹(r) Δᵀ] (3 x 6). */
+/** @brief SO(3) between: r = Log(Δ Lᵀ R), J = [-J_l⁻¹(r) Δ | J_r⁻¹(r)] (3 x 6). */
 inline Status LinearizeSO3Between(const FactorItems &items, const float *measurements,
                                   cudaStream_t stream) {
   return detail::LaunchStagedItems<between_detail::BetweenOp<SO3BetweenLinearize, 9, 3>>(

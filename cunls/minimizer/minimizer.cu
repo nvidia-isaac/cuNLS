@@ -754,7 +754,6 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
     }
     partition.SumRows(stream, system.step.data(), nullptr, nullptr, partition.StepSquared());
     m.ClassifySteps(stream, *system.linear_system, system.step, partition);
-    params.iterations_done = static_cast<int>(summary.num_iterations) + 1;
     partition.StepControl(stream, params, d_out);
     // One subproblem, with a read-back anyway: a taken step swaps the trial
     // states in instead of copying them.

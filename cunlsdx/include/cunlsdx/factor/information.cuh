@@ -17,17 +17,18 @@
 
 /**
  * @file information.cuh
- * @brief Weighting by square-root information matrices. Per vector: y = S x in
- * place, S the row-major m x m sqrt-information matrix of the item's factor (the residual of an
- * item, or one column of its Jacobian), with a fixed summation order, so an item gives bitwise
- * the same result however many items are evaluated together. Per factor: the closed-form sqrt
- * information of the constant-velocity and constant-acceleration motion priors. Device code
- * only: compiles with NVRTC.
+ * @brief Weighting by square-root information matrices. Device code only: compiles with NVRTC.
+ *
+ * Per vector: y = S x in place, S the row-major m x m square-root information of the item's
+ * factor, x the residual of an item or one column of its Jacobian, with a fixed summation order,
+ * so an item gives bitwise the same result however many items are evaluated together. Per
+ * factor: the closed-form square-root information of the constant-velocity and
+ * constant-acceleration motion priors.
  *
  * Vector layout: vector v belongs to item v / vectors_per_item and starts at
  * data[(v / vectors_per_item) * item_stride + (v % vectors_per_item)], element stride
- * element_stride. Residuals: one vector per item, element stride 1. Jacobians (m x J row-major
- * per item): one vector per column, element stride J.
+ * element_stride. Residuals: one vector per item, item stride m, element stride 1. Jacobians
+ * (m x J row-major per item): one vector per column, item stride m J, element stride J.
  */
 
 #pragma once
@@ -37,80 +38,134 @@
 namespace cunlsdx {
 namespace factor {
 
-/** Start of vector v (see the file comment). */
-__device__ __forceinline__ float *SqrtInformationVector(float *data, int v, int vectors_per_item,
-                                                        int item_stride) {
-  return data + static_cast<size_t>(v / vectors_per_item) * item_stride + (v % vectors_per_item);
+/**
+ * @brief The start of vector `vector_index` in `data` (see the file comment).
+ *
+ * @param data [in] The residuals or Jacobians being weighted.
+ * @param vector_index [in] The vector v, in [0, num_items vectors_per_item).
+ * @param vectors_per_item [in] 1 for residuals; the Jacobian column count J for Jacobians.
+ * @param item_stride [in] Floats between two items in `data`: m for residuals, m J for Jacobians.
+ * @return data + (v / vectors_per_item) item_stride + (v % vectors_per_item).
+ */
+__device__ __forceinline__ float *SqrtInformationVector(float *data, int vector_index,
+                                                        int vectors_per_item, int item_stride) {
+  return data + static_cast<size_t>(vector_index / vectors_per_item) * item_stride +
+         (vector_index % vectors_per_item);
 }
 
 /**
- * y = S x in place for vector v, x staged in `buf` (residual_size floats, buf_stride apart:
- * typically shared memory, buf = staging + threadIdx.x, buf_stride = blockDim.x). S is
- * sqrt_information[items.Factor(v / vectors_per_item)] (residual_size² floats each).
+ * @brief Weights one vector in place, y = S x, with x staged in `staging`.
+ *
+ * One thread per vector. Copies x into `staging` first, so each entry of `data` is read once; fixed
+ * summation order (bitwise reproducible).
+ *
+ * @param items [in] The batch: only its factor map is read (the factor of vector v is
+ *        items.Factor(v / vectors_per_item)).
+ * @param sqrt_information [in] residual_size² floats per factor: the row-major square-root
+ *        information matrices S.
+ * @param data [in,out] The residuals or Jacobians being weighted (see the file comment).
+ * @param residual_size [in] m: rows of S (the factor's residual size).
+ * @param vectors_per_item [in] 1 for residuals; the Jacobian column count J for Jacobians.
+ * @param item_stride [in] Floats between two items in `data`: m for residuals, m J for Jacobians.
+ * @param element_stride [in] Floats between two elements of a vector: 1 for residuals, J for
+ *        Jacobians.
+ * @param vector_index [in] The vector v to weight, in [0, num_items vectors_per_item).
+ * @param staging [in,out] Scratch for x: residual_size floats, staging_stride apart, owned by this
+ *        thread (typically shared memory: staging = block_staging + threadIdx.x).
+ * @param staging_stride [in] Floats between consecutive entries of `staging` (typically blockDim.x,
+ *        so a warp's accesses are conflict-free).
  */
-__device__ __forceinline__ void SqrtInformationStagedVector(
-    const FactorItems &items, const float *sqrt_information, float *data, int residual_size,
-    int vectors_per_item, int item_stride, int element_stride, int v, float *buf, int buf_stride) {
-  const int m = items.Factor(v / vectors_per_item);
+__device__ __forceinline__ void SqrtInformationStagedVector(const FactorItems &items,
+                                                            const float *sqrt_information,
+                                                            float *data, int residual_size,
+                                                            int vectors_per_item, int item_stride,
+                                                            int element_stride, int vector_index,
+                                                            float *staging, int staging_stride) {
+  const int m = items.Factor(vector_index / vectors_per_item);
   const float *S = sqrt_information + static_cast<size_t>(m) * residual_size * residual_size;
-  float *x = SqrtInformationVector(data, v, vectors_per_item, item_stride);
+  float *x = SqrtInformationVector(data, vector_index, vectors_per_item, item_stride);
 
   for (int k = 0; k < residual_size; ++k) {
-    buf[k * buf_stride] = x[k * element_stride];
+    staging[k * staging_stride] = x[k * element_stride];
   }
   for (int i = 0; i < residual_size; ++i) {
     float acc = 0.0f;
     for (int k = 0; k < residual_size; ++k) {
-      acc += S[i * residual_size + k] * buf[k * buf_stride];
+      acc += S[i * residual_size + k] * staging[k * staging_stride];
     }
     x[i * element_stride] = acc;
   }
 }
 
 /**
- * Same as SqrtInformationStagedVector without staging, for residual sizes too large to stage:
- * reads x and S from global memory, writes y = S x to `y` (residual_size floats owned by this
- * vector), then copies it back over x. Same summation order as the staged version.
+ * @brief Weights one vector in place, y = S x, without staging x.
+ *
+ * For residual sizes too large to stage: reads x and S from `data` and `sqrt_information`, writes y
+ * = S x to `scratch`, then copies it back over x. One thread per vector; same summation order as
+ * SqrtInformationStagedVector.
+ *
+ * @param items [in] The batch: only its factor map is read (the factor of vector v is
+ *        items.Factor(v / vectors_per_item)).
+ * @param sqrt_information [in] residual_size² floats per factor: the row-major square-root
+ *        information matrices S.
+ * @param data [in,out] The residuals or Jacobians being weighted (see the file comment).
+ * @param residual_size [in] m: rows of S (the factor's residual size).
+ * @param vectors_per_item [in] 1 for residuals; the Jacobian column count J for Jacobians.
+ * @param item_stride [in] Floats between two items in `data`: m for residuals, m J for Jacobians.
+ * @param element_stride [in] Floats between two elements of a vector: 1 for residuals, J for
+ *        Jacobians.
+ * @param vector_index [in] The vector v to weight, in [0, num_items vectors_per_item).
+ * @param scratch [out] residual_size floats owned by this thread (for example global memory):
+ *        receives y before it is copied over x.
  */
-__device__ __forceinline__ void SqrtInformationDirectVector(const FactorItems &items,
-                                                            const float *sqrt_information,
-                                                            float *data, int residual_size,
-                                                            int vectors_per_item, int item_stride,
-                                                            int element_stride, int v, float *y) {
-  const int m = items.Factor(v / vectors_per_item);
+__device__ __forceinline__ void SqrtInformationDirectVector(
+    const FactorItems &items, const float *sqrt_information, float *data, int residual_size,
+    int vectors_per_item, int item_stride, int element_stride, int vector_index, float *scratch) {
+  const int m = items.Factor(vector_index / vectors_per_item);
   const float *S = sqrt_information + static_cast<size_t>(m) * residual_size * residual_size;
-  float *x = SqrtInformationVector(data, v, vectors_per_item, item_stride);
+  float *x = SqrtInformationVector(data, vector_index, vectors_per_item, item_stride);
   for (int i = 0; i < residual_size; ++i) {
     float acc = 0.0f;
     for (int k = 0; k < residual_size; ++k) {
       acc += S[i * residual_size + k] * x[k * element_stride];
     }
-    y[i] = acc;
+    scratch[i] = acc;
   }
   for (int i = 0; i < residual_size; ++i) {
-    x[i * element_stride] = y[i];
+    x[i * element_stride] = scratch[i];
   }
 }
 
 /**
- * Constant-velocity sqrt information of factor f: S = L_M(dt)ᵀ ⊗ diag(1/sqrt(qc)), row-major
- * (2 Dim) x (2 Dim) at out[f (2 Dim)²..], with L_M(dt) = [[2 sqrt(3)/dt^1.5, 0],
- * [-sqrt(3)/dt^0.5, 1/dt^0.5]] the Cholesky factor of M(dt) = [[12/dt³, -6/dt²], [-6/dt², 4/dt]]
- * (Sᵀ S = M(dt) ⊗ Qc⁻¹). dt[f] the time step, qc_diag the Dim process-noise PSD entries.
+ * @brief The closed-form square-root information of a constant-velocity motion-prior factor
+ * `factor`.
+ *
+ * S = L_M(dt)ᵀ ⊗ diag(1/√qc), with L_M(dt) the lower Cholesky factor of M(dt) = [[12/dt³, -6/dt²],
+ * [-6/dt², 4/dt]], so that Sᵀ S = M(dt) ⊗ Qc⁻¹. One thread per factor; writes every entry of the
+ * factor's block.
+ *
+ * @tparam Dim Tangent size of the motion prior's group (e.g. 1, 3 or 6).
+ * @param time_steps [in] One dt per factor (> 0).
+ * @param qc_diag [in] Dim floats: the diagonal of the process-noise power spectral density Qc (>
+ *        0), shared by every factor.
+ * @param factor [in] Factor index.
+ * @param sqrt_information_out [out] (2 Dim)² floats per factor: the row-major (2 Dim) x (2 Dim)
+ *        block of factor `factor` at sqrt_information_out[factor (2 Dim)²].
  */
 template <int Dim>
-__device__ __forceinline__ void ConstantVelocitySqrtInformationItem(const float *dt,
-                                                                    const float *qc_diag, int f,
+__device__ __forceinline__ void ConstantVelocitySqrtInformationItem(const float *time_steps,
+                                                                    const float *qc_diag,
+                                                                    int factor,
                                                                     float *sqrt_information_out) {
   constexpr int N = 2 * Dim;
-  const float t = dt[f];
+  const float t = time_steps[factor];
   const float inv_sqrt_t = rsqrtf(t);
   const float l11 = 2.0f * 1.7320508f * inv_sqrt_t * inv_sqrt_t * inv_sqrt_t;  // 2*sqrt(3)/t^1.5
   const float l21 = -1.7320508f * inv_sqrt_t;                                  // -sqrt(3)/sqrt(t)
   const float l22 = inv_sqrt_t;                                                // 1/sqrt(t)
   const float lm[2][2] = {{l11, 0.0f}, {l21, l22}};
 
-  float *out = sqrt_information_out + (size_t)f * N * N;
+  float *out = sqrt_information_out + (size_t)factor * N * N;
 #pragma unroll
   for (int r = 0; r < N * N; r++) out[r] = 0.0f;
 
@@ -130,15 +185,26 @@ __device__ __forceinline__ void ConstantVelocitySqrtInformationItem(const float 
 }
 
 /**
- * Constant-acceleration sqrt information of factor f: as ConstantVelocitySqrtInformationItem
- * with the 3 x 3 Cholesky factor of M(dt) = [[720/dt⁵, -360/dt⁴, 60/dt³], [-360/dt⁴, 192/dt³,
- * -36/dt²], [60/dt³, -36/dt², 9/dt]]; (3 Dim) x (3 Dim) at out[f (3 Dim)²..].
+ * @brief The closed-form square-root information of a constant-acceleration motion-prior factor
+ * `factor`.
+ *
+ * S = L_M(dt)ᵀ ⊗ diag(1/√qc), with L_M(dt) the lower Cholesky factor of M(dt) = [[720/dt⁵,
+ * -360/dt⁴, 60/dt³], [-360/dt⁴, 192/dt³, -36/dt²], [60/dt³, -36/dt², 9/dt]], so that Sᵀ S = M(dt) ⊗
+ * Qc⁻¹. One thread per factor; writes every entry of the factor's block.
+ *
+ * @tparam Dim Tangent size of the motion prior's group (e.g. 1, 3 or 6).
+ * @param time_steps [in] One dt per factor (> 0).
+ * @param qc_diag [in] Dim floats: the diagonal of the process-noise power spectral density Qc (>
+ *        0), shared by every factor.
+ * @param factor [in] Factor index.
+ * @param sqrt_information_out [out] (3 Dim)² floats per factor: the row-major (3 Dim) x (3 Dim)
+ *        block of factor `factor` at sqrt_information_out[factor (3 Dim)²].
  */
 template <int Dim>
 __device__ __forceinline__ void ConstantAccelerationSqrtInformationItem(
-    const float *dt, const float *qc_diag, int f, float *sqrt_information_out) {
+    const float *time_steps, const float *qc_diag, int factor, float *sqrt_information_out) {
   constexpr int N = 3 * Dim;
-  const float t = dt[f];
+  const float t = time_steps[factor];
   const float inv_sqrt_t = rsqrtf(t);
   const float t_m1 = inv_sqrt_t * inv_sqrt_t;  // 1/t
   const float t_m1_5 = t_m1 * inv_sqrt_t;      // 1/t^1.5
@@ -154,7 +220,7 @@ __device__ __forceinline__ void ConstantAccelerationSqrtInformationItem(
   const float l33 = inv_sqrt_t;
   const float lm[3][3] = {{l11, 0.0f, 0.0f}, {l21, l22, 0.0f}, {l31, l32, l33}};
 
-  float *out = sqrt_information_out + (size_t)f * N * N;
+  float *out = sqrt_information_out + (size_t)factor * N * N;
 #pragma unroll
   for (int r = 0; r < N * N; r++) out[r] = 0.0f;
 

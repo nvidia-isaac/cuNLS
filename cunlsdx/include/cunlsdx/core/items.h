@@ -53,10 +53,14 @@ struct FactorItems {
   float *residuals = nullptr;                    ///< n * m residuals.
   float *jacobians = nullptr;                    ///< n * m * J Jacobian entries, or null.
 
-  /** @brief The factor (measurement) index of item t. */
-  CUNLSDX_HD int Factor(int t) const {
-    if (factor_ids != nullptr) return factor_ids[t];
-    return t < num_factors ? t : t % num_factors;
+  /**
+   * @brief The factor (measurement) an item evaluates.
+   * @param item [in] The item, in [0, num_items).
+   * @return factor_ids[item], or item % num_factors without factor_ids.
+   */
+  CUNLSDX_HD int Factor(int item) const {
+    if (factor_ids != nullptr) return factor_ids[item];
+    return item < num_factors ? item : item % num_factors;
   }
 };
 

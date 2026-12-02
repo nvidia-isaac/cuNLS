@@ -51,6 +51,27 @@ namespace): `core`, `lie`, `manifold`, `factor`, `loss`, `normal`, `step`, `al`;
   translation units.
 - No dependency on cuNLS: no `cunls/` includes, no spdlog, no `dvector`.
 
+## Naming
+
+- Functions: `<Group><Operation>` in `lie` and `manifold` (`SE3Exp`, `SE2RightJacobianInverse`,
+  `SO3Plus`), `<Kind><Factor>Linearize` in `factor` (`SE3PriorLinearize`), a verb for the rest
+  (`ApplyLoss`, `AccumulateItemWarp`, `UpdateRow`). A function that needs a whole warp ends in
+  `Warp`; its single-thread twin has the same name without it.
+- Parameters say what they hold: `residual`, `jacobian`, `measured`, `state_offsets`,
+  `num_residuals`, `damping`, `penalty`, `multiplier`. Single letters only for math inside a
+  function body (`H`, `g`, `J`, `r`), never for a public parameter, and never one letter for two
+  things (λ was both the LM damping and the AL multiplier: they are `damping` and `multiplier`).
+- Inputs with many floats go in a struct with named fields (`step::StepMeasurements`), not a long
+  positional argument list. Do not reorder struct fields: engines initialize them positionally.
+
+## Documentation
+
+`docs/` holds one reference page per module (`docs/reference/<module>.md`) and the tutorials
+(`docs/tutorials/`). A change to a public name, signature or behaviour updates the module's page
+(its **At a glance** table and its section) in the same change; a new public function gets a row
+and a section. Signatures in the docs are copied from the headers. Tutorial code must compile
+against the headers.
+
 ## Speed is measured, not assumed
 
 - `benchmarks/` report every primitive's bandwidth as % of the GPU's copy bandwidth (L2 flushed

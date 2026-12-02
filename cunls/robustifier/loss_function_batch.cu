@@ -79,7 +79,7 @@ SoftLOneLossFunctionBatch::SoftLOneLossFunctionBatch(float b, float c) : b_(b), 
 
 void SoftLOneLossFunctionBatch::Evaluate(float *s, float3 *out, int num_losses,
                                          cudaStream_t stream) const {
-  LaunchLoss(cunlsdx::loss::SoftLOne{b_, c_}, s, out, num_losses, stream);
+  LaunchLoss(cunlsdx::loss::SoftL1{b_, c_}, s, out, num_losses, stream);
 }
 
 TolerantLossFunctionBatch::TolerantLossFunctionBatch(float a, float b)

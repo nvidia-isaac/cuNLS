@@ -17,22 +17,24 @@
 
 /**
  * @file cunlsdx.cuh
- * @brief Every cuNLSDx module. Device code only: compiles with NVRTC.
+ * @brief All of cuNLSDx: device functions for nonlinear least squares. Device code only:
+ * compiles with NVRTC. Each module can also be included on its own:
  *
- *   core      FactorItems (the residual and Jacobian layout), memory helpers
- *   lie       SO(3), SE(2), SE(3), Sim(2/3), SL(4), quaternions, rigid-body step defects
- *   manifold  x ⊞ δ of vectors (with box bounds) and every group
- *   factor    residuals and analytic Jacobians of every factor family
- *   loss      robust losses and the Triggs correction
- *   normal    normal equations into dense, CSR and BSR storage; pattern lookup; curvature
- *   step      Gauss-Newton and Levenberg-Marquardt step control
- *   al        augmented Lagrangian: constraint residuals, multipliers, penalties, bounds
+ *   core      FactorItems (the residual and Jacobian layout of a batch), memory helpers
+ *   lie       Exp, Log, Jacobians, inverses of SO(3), SE(2), SE(3), Sim(2/3), SL(4)
+ *   manifold  x ⊞ δ of vectors (with box bounds) and every group; the box-bound active set
+ *   factor    residuals and analytic Jacobians of common factors (priors, betweens, ...)
+ *   loss      robust losses and how they weight a residual block
+ *   normal    the normal equations into dense, CSR or BSR storage; the step curvature
+ *   step      Levenberg-Marquardt / Gauss-Newton step control, per step and over a solve
+ *   al        augmented Lagrangian: constraint residuals, multipliers, penalties
+ *
+ * Documentation: cunlsdx/docs/README.md.
  */
 
 #pragma once
 
-#include "cunlsdx/al/multipliers.cuh"
-#include "cunlsdx/al/penalty.cuh"
+#include "cunlsdx/al/outer.cuh"
 #include "cunlsdx/al/residual.cuh"
 #include "cunlsdx/core/items.h"
 #include "cunlsdx/core/memory.cuh"
@@ -58,8 +60,8 @@
 #include "cunlsdx/lie/so3.cuh"
 #include "cunlsdx/lie/step_defect.cuh"
 #include "cunlsdx/loss/robust_loss.cuh"
+#include "cunlsdx/manifold/bounds.cuh"
 #include "cunlsdx/manifold/plus.cuh"
 #include "cunlsdx/normal/assembly.cuh"
-#include "cunlsdx/normal/curvature.cuh"
-#include "cunlsdx/normal/pattern.cuh"
+#include "cunlsdx/step/control.cuh"
 #include "cunlsdx/step/lm_gn.cuh"

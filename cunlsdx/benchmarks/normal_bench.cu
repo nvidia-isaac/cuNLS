@@ -18,8 +18,8 @@
 // Benchmark of the normal equations (cunlsdx/normal/): H += JᵀJ, g += Jᵀr from linearized items.
 //
 //   - sparse: a pose graph (6-DOF states, between items of m = 6, J = 12) into CSR and BSR
-//     (tiles 3 and 6), full and lower views; one thread per item (ScatterItem) and one warp per
-//     item (ScatterItemWarp);
+//     (tiles 3 and 6), full and lower views; one thread per item (AccumulateItem) and one warp per
+//     item (AccumulateItemWarp);
 //   - dense: many small systems in shared memory, one block per system (the Warp tile case);
 //   - the pattern lookup (FindWriteOffsets), once per pattern.
 //
@@ -36,7 +36,6 @@
 #include "bench_util.h"
 #include "cunlsdx/core/items.h"
 #include "cunlsdx/normal/assembly.cuh"
-#include "cunlsdx/normal/pattern.cuh"
 
 namespace {
 
@@ -114,7 +113,7 @@ __global__ void BsrThreadKernel(FactorItems items, const int *columns, int s, co
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= items.num_items) return;
   const int dims[2] = {kDim, kDim};
-  cunlsdx::normal::ScatterItem<true>(
+  cunlsdx::normal::AccumulateItem<true>(
       items, t, kM, 2, dims,
       cunlsdx::normal::BsrStorage<int>{columns + 2 * t, 2, s, rows, write_offsets + 4 * t, values,
                                        g, view});
@@ -127,7 +126,7 @@ __global__ void BsrWarpKernel(FactorItems items, const int *columns, int s, cons
   const int t = blockIdx.x * kWarpsPerBlock + warp;
   if (t >= items.num_items) return;
   const int dims[2] = {kDim, kDim};
-  cunlsdx::normal::ScatterItemWarp(
+  cunlsdx::normal::AccumulateItemWarp(
       items, t, kM, 2, dims, stage[warp], lane,
       cunlsdx::normal::BsrStorage<int>{columns + 2 * t, 2, s, rows, write_offsets + 4 * t, values,
                                        g, view});
@@ -239,8 +238,8 @@ __global__ void DenseThreadKernel(FactorItems items, const int *columns, float *
   const int dims[2] = {kDim, kDim};
   for (int k = threadIdx.x; k < kItemsPerSystem; k += blockDim.x) {
     const int t = blockIdx.x * kItemsPerSystem + k;
-    cunlsdx::normal::ScatterItem<true>(items, t, kM, 2, dims,
-                                       cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
+    cunlsdx::normal::AccumulateItem<true>(items, t, kM, 2, dims,
+                                          cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
   }
   __syncthreads();
   for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) out[blockIdx.x * kN * kN + k] = H[k];
@@ -256,8 +255,8 @@ __global__ void DenseWarpKernel(FactorItems items, const int *columns, float *ou
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   for (int k = warp; k < kItemsPerSystem; k += kWarpsPerBlock) {
     const int t = blockIdx.x * kItemsPerSystem + k;
-    cunlsdx::normal::ScatterItemWarp(items, t, kM, 2, dims, stage[warp], lane,
-                                     cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
+    cunlsdx::normal::AccumulateItemWarp(items, t, kM, 2, dims, stage[warp], lane,
+                                        cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
   }
   __syncthreads();
   for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) out[blockIdx.x * kN * kN + k] = H[k];

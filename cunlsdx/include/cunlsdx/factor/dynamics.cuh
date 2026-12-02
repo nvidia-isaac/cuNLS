@@ -17,17 +17,18 @@
 
 /**
  * @file dynamics.cuh
- * @brief Dynamics factors between consecutive knots k and k+1 of a trajectory, with
- * a time step dt per factor (`time_steps[f]`). Device code only: compiles with NVRTC.
+ * @brief Dynamics factors between consecutive knots k and k+1 of a trajectory, with a time step
+ * dt per factor (`time_steps[factor]`). Device code only: compiles with NVRTC.
  *
  * Step models (SE(2)/SE(3)/SO(3) kinematics, differential drive, kinematic bicycle): one thread
- * per item; `Item` writes the item's residual and Jacobian to a per-thread output row `o`, which
- * the calling kernel stages in shared memory and writes with coalesced stores. Rigid-body models
- * (quadrotor, quadruped): one warp per 32 items; `Warp` writes through a per-warp staging buffer.
+ * per item; `Item` writes the item's residual and Jacobian to a per-thread output row
+ * `output_row`, which the calling kernel stages in shared memory and writes with coalesced
+ * stores. Rigid-body models (quadrotor, quadruped): one warp per 32 items; `Warp` writes through
+ * a per-warp staging buffer.
  *
  * Pose residuals are step defects e = Log((X_k Exp(dt ξ))⁻¹ X_{k+1}) on the right-perturbed
- * tangent ([v, θ] for SE(2), [φ, ρ] for SE(3)). Jacobian columns follow the item's states in
- * order (FactorItems layout, cunlsdx/core/items.h).
+ * tangent ([v_x, v_y, θ] for SE(2), [φ, ρ] for SE(3)). Jacobian columns follow the item's states
+ * in order (FactorItems layout, cunlsdx/core/items.h).
  */
 
 #pragma once
@@ -40,24 +41,38 @@ namespace cunlsdx {
 namespace factor {
 
 /**
- * SE(2) kinematics: r = Log((X_k Exp(dt ξ_k))⁻¹ X_{k+1}) (3 rows). States X_k (SE(2), 9 floats),
- * ξ_k (twist [v_x, v_y, ω], 3 floats), X_{k+1}.
+ * @brief SE(2) kinematics: r = Log((X_k Exp(dt ξ_k))⁻¹ X_{k+1}) (3 rows, tangent [v_x, v_y, θ]).
+ *
+ * States X_k (SE(2), row-major 3 x 3), ξ_k (body twist [v_x, v_y, ω], 3 floats), X_{k+1}; Jacobian
+ * columns [X_k (3), ξ_k (3), X_{k+1} (3)].
  */
 struct SE2Kinematics {
-  static constexpr int kStates = 3;           ///< states per item
-  static constexpr int kRows = 3;             ///< residual rows
-  static constexpr int kColumns = 3 + 3 + 3;  ///< X_k, ξ_k, X_{k+1}
+  static constexpr int kStates = 3;           ///< State pointers per item.
+  static constexpr int kRows = 3;             ///< Residual rows per item.
+  static constexpr int kColumns = 3 + 3 + 3;  ///< Jacobian columns: X_k, ξ_k, X_{k+1}.
 
   /**
-   * Item body: `states` the item's 3 state pointers, `time_step` its dt. Writes the residual to
-   * o[0, kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian to o[kRows, ...).
+   * @brief The SE(2) kinematics residual of one item and, with kJacobian, its Jacobian, into a
+   * per-thread output row.
+   *
+   * One thread per item. The calling kernel passes the item's kStates state pointers
+   * (items.state_pointers + kStates item) and its time step (time_steps + items.Factor(item)), then
+   * stages `output_row` in shared memory and writes it to the FactorItems layout with coalesced
+   * stores.
+   *
+   * @tparam kJacobian Whether to write the Jacobian (false: residual only).
+   * @param states [in] kStates state pointers: X_k (SE(2), 9 floats), ξ_k (3 floats), X_{k+1}.
+   * @param time_step [in] Pointer to the item's time step dt (> 0).
+   * @param output_row [out] kRows (+ kRows kColumns with kJacobian) floats: the residual at [0,
+   *        kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian at [kRows, kRows +
+   *        kRows kColumns).
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Item(float const *const *states, const float *time_step,
-                                       float *o) const {
-    const lie::SE2Element X = lie::LoadSE2Element(states[0]);
+                                       float *output_row) const {
+    const lie::SE2Element X = lie::SE2Load(states[0]);
     const float *xi = states[1];
-    const lie::SE2Element Y = lie::LoadSE2Element(states[2]);
+    const lie::SE2Element Y = lie::SE2Load(states[2]);
     const float dt = LoadReadOnly(time_step);
     const float step[3] = {dt * LoadReadOnly(xi), dt * LoadReadOnly(xi + 1),
                            dt * LoadReadOnly(xi + 2)};
@@ -65,17 +80,17 @@ struct SE2Kinematics {
     float res[3];
     lie::SE2StepDefect(X, Y, step, &E, res);
 
-    o[0] = res[0];
-    o[1] = res[1];
-    o[2] = res[2];
+    output_row[0] = res[0];
+    output_row[1] = res[1];
+    output_row[2] = res[2];
 
     if constexpr (kJacobian) {
       // ∂r/∂X_k = -J_l⁻¹(r) Ad(E⁻¹); ∂r/∂ξ = -dt J_l⁻¹(r) J_r(step); ∂r/∂X_{k+1} = J_r⁻¹(r).
       lie::SE2StepDefectJacobian J;
-      lie::InitSE2StepDefectJacobian(res, step, E, &J);
+      lie::SE2StepDefectJacobianInit(res, step, E, &J);
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
-        float *row = o + kRows + i * kColumns;
+        float *row = output_row + kRows + i * kColumns;
         lie::SE2StepDefectRow(J, i, dt, row, row + 3, row + 6);
       }
     }
@@ -83,26 +98,42 @@ struct SE2Kinematics {
 };
 
 /**
- * SE(2) differential drive: the SE(2) kinematics defect with ξ = [r (ω_R + ω_L) / 2, 0,
- * r (ω_R - ω_L) / b] (3 rows). States T_k (SE(2)), u_k = [ω_L, ω_R] (2 floats), T_{k+1}.
+ * @brief SE(2) differential drive: the SE(2) kinematics defect with ξ = [r (ω_R + ω_L) / 2, 0, r
+ * (ω_R - ω_L) / b] (3 rows).
+ *
+ * States T_k (SE(2)), u_k = [ω_L, ω_R] (wheel angular rates, 2 floats), T_{k+1}; Jacobian columns
+ * [T_k (3), u_k (2), T_{k+1} (3)].
  */
 struct SE2DifferentialDrive {
-  static constexpr int kStates = 3;           ///< states per item
-  static constexpr int kRows = 3;             ///< residual rows
-  static constexpr int kColumns = 3 + 2 + 3;  ///< T_k, u_k, T_{k+1}
-  float wheel_radius;                         ///< wheel radius r
-  float track_width;                          ///< track width b
+  static constexpr int kStates = 3;           ///< State pointers per item.
+  static constexpr int kRows = 3;             ///< Residual rows per item.
+  static constexpr int kColumns = 3 + 2 + 3;  ///< Jacobian columns: T_k, u_k, T_{k+1}.
+  float wheel_radius;                         ///< Wheel radius r [m] (> 0).
+  float track_width;                          ///< Track width b [m] (> 0).
 
   /**
-   * Item body: `states` the item's 3 state pointers, `time_step` its dt. Writes the residual to
-   * o[0, kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian to o[kRows, ...).
+   * @brief The SE(2) differential-drive residual of one item and, with kJacobian, its Jacobian,
+   * into a per-thread output row.
+   *
+   * One thread per item. The calling kernel passes the item's kStates state pointers
+   * (items.state_pointers + kStates item) and its time step (time_steps + items.Factor(item)), then
+   * stages `output_row` in shared memory and writes it to the FactorItems layout with coalesced
+   * stores.
+   *
+   * @tparam kJacobian Whether to write the Jacobian (false: residual only).
+   * @param states [in] kStates state pointers: T_k (SE(2), 9 floats), u_k = [ω_L, ω_R] (2 floats),
+   *        T_{k+1}.
+   * @param time_step [in] Pointer to the item's time step dt (> 0).
+   * @param output_row [out] kRows (+ kRows kColumns with kJacobian) floats: the residual at [0,
+   *        kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian at [kRows, kRows +
+   *        kRows kColumns).
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Item(float const *const *states, const float *time_step,
-                                       float *o) const {
-    const lie::SE2Element X = lie::LoadSE2Element(states[0]);
+                                       float *output_row) const {
+    const lie::SE2Element X = lie::SE2Load(states[0]);
     const float *u = states[1];
-    const lie::SE2Element Y = lie::LoadSE2Element(states[2]);
+    const lie::SE2Element Y = lie::SE2Load(states[2]);
     const float dt = LoadReadOnly(time_step);
     const float wl = LoadReadOnly(u), wr = LoadReadOnly(u + 1);
     const float r = wheel_radius, b = track_width;
@@ -113,19 +144,19 @@ struct SE2DifferentialDrive {
     float res[3];
     lie::SE2StepDefect(X, Y, step, &E, res);
 
-    o[0] = res[0];
-    o[1] = res[1];
-    o[2] = res[2];
+    output_row[0] = res[0];
+    output_row[1] = res[1];
+    output_row[2] = res[2];
 
     if constexpr (kJacobian) {
       // Step defect rows (lie::SE2StepDefectRow), with
       // ∂ξ/∂u = [[r/2, r/2], [0, 0], [-r/b, r/b]].
       lie::SE2StepDefectJacobian J;
-      lie::InitSE2StepDefectJacobian(res, step, E, &J);
+      lie::SE2StepDefectJacobianInit(res, step, E, &J);
       const float half_r = 0.5f * r, r_over_b = r / b;
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
-        float *row = o + kRows + i * kColumns;
+        float *row = output_row + kRows + i * kColumns;
         float m[3];
         lie::SE2StepDefectRow(J, i, dt, row, m, row + 5);
         row[3] = m[0] * half_r - m[2] * r_over_b;
@@ -136,27 +167,43 @@ struct SE2DifferentialDrive {
 };
 
 /**
- * SE(2) kinematic bicycle: pose defect with ξ = [v, 0, v tan δ / L] (3 rows), then Euler rows
- * z_{k+1} - z_k - dt u_k (2 rows). States T_k (SE(2)), z_k = [v, δ], u_k = [a, δ̇], T_{k+1},
- * z_{k+1}.
+ * @brief SE(2) kinematic bicycle: the pose defect with ξ = [v, 0, v tan δ / L] (3 rows), then the
+ * Euler rows z_{k+1} - z_k - dt u_k (2 rows).
+ *
+ * States T_k (SE(2)), z_k = [v, δ] (speed, steering angle), u_k = [a, δ̇] (acceleration, steering
+ * rate), T_{k+1}, z_{k+1}; Jacobian columns [T_k (3), z_k (2), u_k (2), T_{k+1} (3), z_{k+1} (2)].
  */
 struct SE2KinematicBicycle {
-  static constexpr int kStates = 5;                   ///< states per item
-  static constexpr int kRows = 5;                     ///< residual rows
-  static constexpr int kColumns = 3 + 2 + 2 + 3 + 2;  ///< T_k, z_k, u_k, T_{k+1}, z_{k+1}
-  float wheelbase;                                    ///< wheelbase L
+  static constexpr int kStates = 5;  ///< State pointers per item.
+  static constexpr int kRows = 5;    ///< Residual rows per item.
+  /** Jacobian columns: T_k, z_k, u_k, T_{k+1}, z_{k+1}. */
+  static constexpr int kColumns = 3 + 2 + 2 + 3 + 2;
+  float wheelbase;  ///< Wheelbase L [m] (> 0).
 
   /**
-   * Item body: `states` the item's 5 state pointers, `time_step` its dt. Writes the residual to
-   * o[0, kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian to o[kRows, ...).
+   * @brief The SE(2) kinematic-bicycle residual of one item and, with kJacobian, its Jacobian, into
+   * a per-thread output row.
+   *
+   * One thread per item. The calling kernel passes the item's kStates state pointers
+   * (items.state_pointers + kStates item) and its time step (time_steps + items.Factor(item)), then
+   * stages `output_row` in shared memory and writes it to the FactorItems layout with coalesced
+   * stores.
+   *
+   * @tparam kJacobian Whether to write the Jacobian (false: residual only).
+   * @param states [in] kStates state pointers: T_k (SE(2), 9 floats), z_k = [v, δ], u_k = [a, δ̇]
+   *        (2 floats each), T_{k+1}, z_{k+1}.
+   * @param time_step [in] Pointer to the item's time step dt (> 0).
+   * @param output_row [out] kRows (+ kRows kColumns with kJacobian) floats: the residual at [0,
+   *        kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian at [kRows, kRows +
+   *        kRows kColumns).
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Item(float const *const *states, const float *time_step,
-                                       float *o) const {
-    const lie::SE2Element X = lie::LoadSE2Element(states[0]);
+                                       float *output_row) const {
+    const lie::SE2Element X = lie::SE2Load(states[0]);
     const float *z = states[1];
     const float *u = states[2];
-    const lie::SE2Element Y = lie::LoadSE2Element(states[3]);
+    const lie::SE2Element Y = lie::SE2Load(states[3]);
     const float *z_next = states[4];
     const float dt = LoadReadOnly(time_step);
     const float v = LoadReadOnly(z), tan_delta = tanf(LoadReadOnly(z + 1));
@@ -168,23 +215,23 @@ struct SE2KinematicBicycle {
     float res[3];
     lie::SE2StepDefect(X, Y, step, &E, res);
 
-    o[0] = res[0];
-    o[1] = res[1];
-    o[2] = res[2];
-    o[3] = LoadReadOnly(z_next) - v - dt * a;
-    o[4] = LoadReadOnly(z_next + 1) - LoadReadOnly(z + 1) - dt * steer_rate;
+    output_row[0] = res[0];
+    output_row[1] = res[1];
+    output_row[2] = res[2];
+    output_row[3] = LoadReadOnly(z_next) - v - dt * a;
+    output_row[4] = LoadReadOnly(z_next + 1) - LoadReadOnly(z + 1) - dt * steer_rate;
 
     if constexpr (kJacobian) {
       // Pose rows: step defect rows (lie::SE2StepDefectRow) with
       // ∂ξ/∂z = [[1, 0], [0, 0], [tan δ / L, v (1 + tan² δ) / L]]; nothing on u_k
       // and z_{k+1}.
       lie::SE2StepDefectJacobian J;
-      lie::InitSE2StepDefectJacobian(res, step, E, &J);
+      lie::SE2StepDefectJacobianInit(res, step, E, &J);
       const float dw_dv = tan_delta / wheelbase;
       const float dw_ddelta = v * (1.f + tan_delta * tan_delta) / wheelbase;
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
-        float *row = o + kRows + i * kColumns;
+        float *row = output_row + kRows + i * kColumns;
         float m[3];
         lie::SE2StepDefectRow(J, i, dt, row, m, row + 7);
         row[3] = m[0] + m[2] * dw_dv;
@@ -197,7 +244,7 @@ struct SE2KinematicBicycle {
       // Speed and steering rows: z_{k+1} - z_k - dt u_k.
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
-        float *row = o + kRows + (3 + i) * kColumns;
+        float *row = output_row + kRows + (3 + i) * kColumns;
 #pragma unroll
         for (int j = 0; j < kColumns; ++j) row[j] = 0.f;
         row[3 + i] = -1.f;
@@ -209,25 +256,40 @@ struct SE2KinematicBicycle {
 };
 
 /**
- * SE(3) kinematics: e = Log((T_k Exp(dt ξ_k))⁻¹ T_{k+1}) (6 rows, [φ, ρ]). States T_k (SE(3), 16
- * floats), ξ_k (twist, 6 floats), T_{k+1}.
+ * @brief SE(3) kinematics: e = Log((T_k Exp(dt ξ_k))⁻¹ T_{k+1}) (6 rows, tangent [φ, ρ]).
+ *
+ * States T_k (SE(3), row-major 4 x 4), ξ_k (body twist [ω, v], 6 floats), T_{k+1}; Jacobian columns
+ * [T_k (6), ξ_k (6), T_{k+1} (6)].
  */
 struct SE3Kinematics {
-  static constexpr int kStates = 3;           ///< states per item
-  static constexpr int kRows = 6;             ///< residual rows
-  static constexpr int kColumns = 6 + 6 + 6;  ///< T_k, ξ_k, T_{k+1}
+  static constexpr int kStates = 3;           ///< State pointers per item.
+  static constexpr int kRows = 6;             ///< Residual rows per item.
+  static constexpr int kColumns = 6 + 6 + 6;  ///< Jacobian columns: T_k, ξ_k, T_{k+1}.
 
   /**
-   * Item body: `states` the item's 3 state pointers, `time_step` its dt. Writes the residual to
-   * o[0, kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian to o[kRows, ...).
+   * @brief The SE(3) kinematics residual of one item and, with kJacobian, its Jacobian, into a
+   * per-thread output row.
+   *
+   * One thread per item. The calling kernel passes the item's kStates state pointers
+   * (items.state_pointers + kStates item) and its time step (time_steps + items.Factor(item)), then
+   * stages `output_row` in shared memory and writes it to the FactorItems layout with coalesced
+   * stores.
+   *
+   * @tparam kJacobian Whether to write the Jacobian (false: residual only).
+   * @param states [in] kStates state pointers: T_k (SE(3), 16 floats, rows 0..2 read), ξ_k (6
+   *        floats), T_{k+1}.
+   * @param time_step [in] Pointer to the item's time step dt (> 0).
+   * @param output_row [out] kRows (+ kRows kColumns with kJacobian) floats: the residual at [0,
+   *        kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian at [kRows, kRows +
+   *        kRows kColumns).
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Item(float const *const *states, const float *time_step,
-                                       float *o) const {
+                                       float *output_row) const {
     float X[12], Y[12];
-    lie::LoadSE3Rows(states[0], X);
+    lie::SE3LoadRows(states[0], X);
     const float *xi = states[1];
-    lie::LoadSE3Rows(states[2], Y);
+    lie::SE3LoadRows(states[2], Y);
     const float dt = LoadReadOnly(time_step);
     float step[6];
 #pragma unroll
@@ -237,16 +299,16 @@ struct SE3Kinematics {
     lie::SE3StepDefect(X, Y, step, E, e);
 
 #pragma unroll
-    for (int i = 0; i < kRows; ++i) o[i] = e[i];
+    for (int i = 0; i < kRows; ++i) output_row[i] = e[i];
 
     if constexpr (kJacobian) {
       // ∂e/∂T_k = -J_l⁻¹(e) Ad(E⁻¹); ∂e/∂ξ = -dt J_l⁻¹(e) J_r(step);
       // ∂e/∂T_{k+1} = J_r⁻¹(e) = J_l⁻¹(-e).
       lie::SE3StepDefectJacobian J;
-      lie::InitSE3StepDefectJacobian(e, step, E, &J);
+      lie::SE3StepDefectJacobianInit(e, step, E, &J);
 #pragma unroll
       for (int i = 0; i < kRows; ++i) {
-        float *row = o + kRows + i * kColumns;
+        float *row = output_row + kRows + i * kColumns;
         float lad[6], lj[6];
         lie::SE3StepDefectRow(J, i, lad, lj);
 #pragma unroll
@@ -261,28 +323,43 @@ struct SE3Kinematics {
 };
 
 /**
- * SE(3) differential drive: rows 2..5 of the SE(3) step defect with ξ = [0, 0, ω, v, 0, 0],
- * ω = r (ω_R - ω_L) / b, v = r (ω_R + ω_L) / 2 (4 rows). States T_k (SE(3)), u_k = [ω_L, ω_R],
- * T_{k+1}.
+ * @brief SE(3) differential drive: rows 2..5 of the SE(3) step defect with ξ = [0, 0, ω, v, 0, 0],
+ * ω = r (ω_R - ω_L) / b, v = r (ω_R + ω_L) / 2 (4 rows: yaw and the three translation rows).
+ *
+ * States T_k (SE(3)), u_k = [ω_L, ω_R] (wheel angular rates), T_{k+1}; Jacobian columns [T_k (6),
+ * u_k (2), T_{k+1} (6)].
  */
 struct SE3DifferentialDrive {
-  static constexpr int kStates = 3;           ///< states per item
-  static constexpr int kRows = 4;             ///< residual rows
-  static constexpr int kColumns = 6 + 2 + 6;  ///< T_k, u_k, T_{k+1}
-  float wheel_radius;                         ///< wheel radius r
-  float track_width;                          ///< track width b
+  static constexpr int kStates = 3;           ///< State pointers per item.
+  static constexpr int kRows = 4;             ///< Residual rows per item.
+  static constexpr int kColumns = 6 + 2 + 6;  ///< Jacobian columns: T_k, u_k, T_{k+1}.
+  float wheel_radius;                         ///< Wheel radius r [m] (> 0).
+  float track_width;                          ///< Track width b [m] (> 0).
 
   /**
-   * Item body: `states` the item's 3 state pointers, `time_step` its dt. Writes the residual to
-   * o[0, kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian to o[kRows, ...).
+   * @brief The SE(3) differential-drive residual of one item and, with kJacobian, its Jacobian,
+   * into a per-thread output row.
+   *
+   * One thread per item. The calling kernel passes the item's kStates state pointers
+   * (items.state_pointers + kStates item) and its time step (time_steps + items.Factor(item)), then
+   * stages `output_row` in shared memory and writes it to the FactorItems layout with coalesced
+   * stores.
+   *
+   * @tparam kJacobian Whether to write the Jacobian (false: residual only).
+   * @param states [in] kStates state pointers: T_k (SE(3), 16 floats, rows 0..2 read), u_k = [ω_L,
+   *        ω_R] (2 floats), T_{k+1}.
+   * @param time_step [in] Pointer to the item's time step dt (> 0).
+   * @param output_row [out] kRows (+ kRows kColumns with kJacobian) floats: the residual at [0,
+   *        kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian at [kRows, kRows +
+   *        kRows kColumns).
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Item(float const *const *states, const float *time_step,
-                                       float *o) const {
+                                       float *output_row) const {
     float X[12], Y[12];
-    lie::LoadSE3Rows(states[0], X);
+    lie::SE3LoadRows(states[0], X);
     const float *u = states[1];
-    lie::LoadSE3Rows(states[2], Y);
+    lie::SE3LoadRows(states[2], Y);
     const float dt = LoadReadOnly(time_step);
     const float wl = LoadReadOnly(u), wr = LoadReadOnly(u + 1);
     const float r = wheel_radius, b = track_width;
@@ -293,17 +370,17 @@ struct SE3DifferentialDrive {
     lie::SE3StepDefect(X, Y, step, E, e);
 
 #pragma unroll
-    for (int i = 0; i < kRows; ++i) o[i] = e[2 + i];
+    for (int i = 0; i < kRows; ++i) output_row[i] = e[2 + i];
 
     if constexpr (kJacobian) {
       // Full-row Jacobians, rows 2..5 of the step defect (lie::SE3StepDefectRow),
       // with ∂ξ/∂u: ξ_2 = ω = (r/b)(ω_R - ω_L), ξ_3 = v = (r/2)(ω_R + ω_L).
       lie::SE3StepDefectJacobian J;
-      lie::InitSE3StepDefectJacobian(e, step, E, &J);
+      lie::SE3StepDefectJacobianInit(e, step, E, &J);
       const float half_r = 0.5f * r, r_over_b = r / b;
 #pragma unroll
       for (int i = 0; i < kRows; ++i) {
-        float *row = o + kRows + i * kColumns;
+        float *row = output_row + kRows + i * kColumns;
         float lad[6], lj[6];
         lie::SE3StepDefectRow(J, 2 + i, lad, lj);
         const float m2 = -dt * lj[2], m3 = -dt * lj[3];  // ∂e/∂ξ_2, ∂e/∂ξ_3 times dt
@@ -320,28 +397,44 @@ struct SE3DifferentialDrive {
 };
 
 /**
- * SE(3) kinematic bicycle: rows 2..5 of the SE(3) step defect with ξ = [0, 0, v tan δ / L, v, 0,
- * 0] (4 rows), then Euler rows z_{k+1} - z_k - dt u_k (2 rows). States T_k (SE(3)), z_k = [v, δ],
- * u_k = [a, δ̇], T_{k+1}, z_{k+1}.
+ * @brief SE(3) kinematic bicycle: rows 2..5 of the SE(3) step defect with ξ = [0, 0, v tan δ / L,
+ * v, 0, 0] (4 rows), then the Euler rows z_{k+1} - z_k - dt u_k (2 rows).
+ *
+ * States T_k (SE(3)), z_k = [v, δ], u_k = [a, δ̇], T_{k+1}, z_{k+1}; Jacobian columns [T_k (6), z_k
+ * (2), u_k (2), T_{k+1} (6), z_{k+1} (2)].
  */
 struct SE3KinematicBicycle {
-  static constexpr int kStates = 5;                   ///< states per item
-  static constexpr int kRows = 6;                     ///< residual rows
-  static constexpr int kColumns = 6 + 2 + 2 + 6 + 2;  ///< T_k, z_k, u_k, T_{k+1}, z_{k+1}
-  float wheelbase;                                    ///< wheelbase L
+  static constexpr int kStates = 5;  ///< State pointers per item.
+  static constexpr int kRows = 6;    ///< Residual rows per item.
+  /** Jacobian columns: T_k, z_k, u_k, T_{k+1}, z_{k+1}. */
+  static constexpr int kColumns = 6 + 2 + 2 + 6 + 2;
+  float wheelbase;  ///< Wheelbase L [m] (> 0).
 
   /**
-   * Item body: `states` the item's 5 state pointers, `time_step` its dt. Writes the residual to
-   * o[0, kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian to o[kRows, ...).
+   * @brief The SE(3) kinematic-bicycle residual of one item and, with kJacobian, its Jacobian, into
+   * a per-thread output row.
+   *
+   * One thread per item. The calling kernel passes the item's kStates state pointers
+   * (items.state_pointers + kStates item) and its time step (time_steps + items.Factor(item)), then
+   * stages `output_row` in shared memory and writes it to the FactorItems layout with coalesced
+   * stores.
+   *
+   * @tparam kJacobian Whether to write the Jacobian (false: residual only).
+   * @param states [in] kStates state pointers: T_k (SE(3), 16 floats, rows 0..2 read), z_k = [v,
+   *        δ], u_k = [a, δ̇] (2 floats each), T_{k+1}, z_{k+1}.
+   * @param time_step [in] Pointer to the item's time step dt (> 0).
+   * @param output_row [out] kRows (+ kRows kColumns with kJacobian) floats: the residual at [0,
+   *        kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian at [kRows, kRows +
+   *        kRows kColumns).
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Item(float const *const *states, const float *time_step,
-                                       float *o) const {
+                                       float *output_row) const {
     float X[12], Y[12];
-    lie::LoadSE3Rows(states[0], X);
+    lie::SE3LoadRows(states[0], X);
     const float *z = states[1];
     const float *u = states[2];
-    lie::LoadSE3Rows(states[3], Y);
+    lie::SE3LoadRows(states[3], Y);
     const float *z_next = states[4];
     const float dt = LoadReadOnly(time_step);
     const float v = LoadReadOnly(z), delta = LoadReadOnly(z + 1), tan_delta = tanf(delta);
@@ -352,20 +445,20 @@ struct SE3KinematicBicycle {
     lie::SE3StepDefect(X, Y, step, E, e);
 
 #pragma unroll
-    for (int i = 0; i < 4; ++i) o[i] = e[2 + i];
-    o[4] = LoadReadOnly(z_next) - v - dt * LoadReadOnly(u);
-    o[5] = LoadReadOnly(z_next + 1) - delta - dt * LoadReadOnly(u + 1);
+    for (int i = 0; i < 4; ++i) output_row[i] = e[2 + i];
+    output_row[4] = LoadReadOnly(z_next) - v - dt * LoadReadOnly(u);
+    output_row[5] = LoadReadOnly(z_next + 1) - delta - dt * LoadReadOnly(u + 1);
 
     if constexpr (kJacobian) {
       // Pose rows: rows 2..5 of the step defect (lie::SE3StepDefectRow) with
       // ∂ξ/∂z: ξ_2 = v tan δ / L, ξ_3 = v; nothing on u, z_{k+1}.
       lie::SE3StepDefectJacobian J;
-      lie::InitSE3StepDefectJacobian(e, step, E, &J);
+      lie::SE3StepDefectJacobianInit(e, step, E, &J);
       const float dw_dv = tan_delta / wheelbase;
       const float dw_ddelta = v * (1.f + tan_delta * tan_delta) / wheelbase;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        float *row = o + kRows + i * kColumns;
+        float *row = output_row + kRows + i * kColumns;
         float lad[6], lj[6];
         lie::SE3StepDefectRow(J, 2 + i, lad, lj);
         const float m2 = -dt * lj[2], m3 = -dt * lj[3];  // ∂e/∂ξ_2, ∂e/∂ξ_3 times dt
@@ -384,7 +477,7 @@ struct SE3KinematicBicycle {
       // Speed and steering rows: z_{k+1} - z_k - dt u_k.
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
-        float *row = o + kRows + (4 + i) * kColumns;
+        float *row = output_row + kRows + (4 + i) * kColumns;
 #pragma unroll
         for (int j = 0; j < kColumns; ++j) row[j] = 0.f;
         row[6 + i] = -1.f;
@@ -396,21 +489,35 @@ struct SE3KinematicBicycle {
 };
 
 /**
- * SO(3) kinematics: r = Log((R_k Exp(dt ω_k))ᵀ R_{k+1}) (3 rows). States R_k (SO(3), 9 floats),
- * ω_k (3 floats), R_{k+1}.
+ * @brief SO(3) kinematics: r = Log((R_k Exp(dt ω_k))ᵀ R_{k+1}) (3 rows, tangent [φ]).
+ *
+ * States R_k (SO(3), row-major 3 x 3), ω_k (body angular rate, 3 floats), R_{k+1}; Jacobian columns
+ * [R_k (3), ω_k (3), R_{k+1} (3)].
  */
 struct SO3Kinematics {
-  static constexpr int kStates = 3;           ///< states per item
-  static constexpr int kRows = 3;             ///< residual rows
-  static constexpr int kColumns = 3 + 3 + 3;  ///< R_k, ω_k, R_{k+1}
+  static constexpr int kStates = 3;           ///< State pointers per item.
+  static constexpr int kRows = 3;             ///< Residual rows per item.
+  static constexpr int kColumns = 3 + 3 + 3;  ///< Jacobian columns: R_k, ω_k, R_{k+1}.
 
   /**
-   * Item body: `states` the item's 3 state pointers, `time_step` its dt. Writes the residual to
-   * o[0, kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian to o[kRows, ...).
+   * @brief The SO(3) kinematics residual of one item and, with kJacobian, its Jacobian, into a
+   * per-thread output row.
+   *
+   * One thread per item. The calling kernel passes the item's kStates state pointers
+   * (items.state_pointers + kStates item) and its time step (time_steps + items.Factor(item)), then
+   * stages `output_row` in shared memory and writes it to the FactorItems layout with coalesced
+   * stores.
+   *
+   * @tparam kJacobian Whether to write the Jacobian (false: residual only).
+   * @param states [in] kStates state pointers: R_k (SO(3), 9 floats), ω_k (3 floats), R_{k+1}.
+   * @param time_step [in] Pointer to the item's time step dt (> 0).
+   * @param output_row [out] kRows (+ kRows kColumns with kJacobian) floats: the residual at [0,
+   *        kRows) and, with kJacobian, the row-major kRows x kColumns Jacobian at [kRows, kRows +
+   *        kRows kColumns).
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Item(float const *const *states, const float *time_step,
-                                       float *o) const {
+                                       float *output_row) const {
     const float *Rk = states[0];
     const float *w = states[1];
     const float *Rn = states[2];
@@ -426,31 +533,31 @@ struct SO3Kinematics {
 
     // r = Log((X E)ᵀ Y) with E = Exp(step).
     float E[9], Phi[9], D[9], res[3];
-    lie::ExpSO3(step, E, 3);
-    lie::MatMul3x3(X, E, Phi);
+    lie::SO3Exp(step, E, 3);
+    lie::Mat3Mul(X, E, Phi);
 #pragma unroll
     for (int i = 0; i < 3; ++i)
 #pragma unroll
       for (int j = 0; j < 3; ++j)
         D[i * 3 + j] = Phi[i] * Y[j] + Phi[3 + i] * Y[3 + j] + Phi[6 + i] * Y[6 + j];
-    lie::LogSO3(D, 3, res);
+    lie::SO3Log(D, 3, res);
 
-    o[0] = res[0];
-    o[1] = res[1];
-    o[2] = res[2];
+    output_row[0] = res[0];
+    output_row[1] = res[1];
+    output_row[2] = res[2];
 
     if constexpr (kJacobian) {
       // ∂r/∂R_k = -J_l⁻¹(r) Eᵀ (Ad(E⁻¹) = Eᵀ); ∂r/∂ω = -dt J_l⁻¹(r) J_r(step);
       // ∂r/∂R_{k+1} = J_r⁻¹(r) = J_l⁻¹(-r).
       float Jl_inv[9], Jr_inv[9], Jr_step[9];
-      lie::SO3JacobianLeftInverse(res, Jl_inv, 3);
+      lie::SO3LeftJacobianInverse(res, Jl_inv, 3);
       const float minus_r[3] = {-res[0], -res[1], -res[2]};
-      lie::SO3JacobianLeftInverse(minus_r, Jr_inv, 3);
+      lie::SO3LeftJacobianInverse(minus_r, Jr_inv, 3);
       const float minus_step[3] = {-step[0], -step[1], -step[2]};
-      lie::SO3JacobianLeft(minus_step, Jr_step, 3);
+      lie::SO3LeftJacobian(minus_step, Jr_step, 3);
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
-        float *row = o + kRows + i * kColumns;
+        float *row = output_row + kRows + i * kColumns;
         const float *l = Jl_inv + 3 * i;
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
@@ -467,39 +574,57 @@ struct SO3Kinematics {
 /**
  * @brief Physical parameters of a quadrotor in X configuration (same layout as cuNLS's
  * QuadrotorParameters). Rotor i sits at a (s_x, s_y), a = arm_length / √2, (s_x, s_y) = (+1, -1),
- * (-1, +1), (+1, +1), (-1, -1) for i = 0..3; rotors 0 and 1 exert the yaw torque -k_m f_i, rotors
- * 2 and 3 +k_m f_i.
+ * (-1, +1), (+1, +1), (-1, -1) for i = 0..3; rotors 0 and 1 exert the yaw torque -k_m f_i, rotors 2
+ * and 3 +k_m f_i.
  */
 struct QuadrotorParameters {
-  float mass;                ///< m [kg]
-  float inertia[3];          ///< diagonal body inertia (J_x, J_y, J_z) [kg m²]
-  float arm_length;          ///< rotor distance from the center [m]
-  float torque_coefficient;  ///< k_m: yaw reaction torque per thrust [m]
-  float linear_drag;         ///< D: v̇ gets -D v [1/s]
-  float gravity;             ///< g [m/s²], along -z of the world frame
+  float mass;                ///< Mass m [kg] (> 0).
+  float inertia[3];          ///< Diagonal body inertia (J_x, J_y, J_z) [kg m²] (> 0).
+  float arm_length;          ///< Rotor distance from the center [m].
+  float torque_coefficient;  ///< k_m: yaw reaction torque per unit thrust [m].
+  float linear_drag;         ///< Linear drag D: v̇ gets -D v [1/s] (>= 0).
+  float gravity;             ///< Gravity g [m/s²] (e.g. 9.81), along -z of the world frame.
 };
 
 /**
- * Quadrotor rigid-body dynamics, rotor thrusts as controls: the SE(3) step defect with
- * ξ = [ω; Rᵀ v] (6 rows), then the Euler rows of v̇ = R e₃ Σf / m - D v - g e₃ (3 rows) and
- * J ω̇ = τ(f) - ω × J ω (3 rows). States T_k (SE(3)), v_k, ω_k (3 each), f_k (4 thrusts),
- * T_{k+1}, v_{k+1}, ω_{k+1}.
+ * @brief Quadrotor rigid-body dynamics with rotor thrusts as controls (one warp per 32 items).
+ *
+ * Residual: the SE(3) step defect with ξ = [ω; Rᵀ v] (6 rows, [φ, ρ]), then the Euler rows of v̇ =
+ * R e₃ Σf / m - D v - g e₃ (3 rows) and J ω̇ = τ(f) - ω × J ω (3 rows). States T_k (SE(3)), v_k
+ * (world velocity), ω_k (body rate) (3 floats each), f_k (4 rotor thrusts), T_{k+1}, v_{k+1},
+ * ω_{k+1}; Jacobian columns in that order (6 + 3 + 3 + 4 + 6 + 3 + 3).
  */
 struct Quadrotor {
-  static constexpr int kStates = 7;  ///< states per item
-  static constexpr int kRows = 12;   ///< residual rows
-  static constexpr int kColumns =
-      6 + 3 + 3 + 4 + 6 + 3 + 3;  ///< T_k, v_k, ω_k, f_k, T_{k+1}, v_{k+1}, ω_{k+1}
-  static constexpr int kRowStride = kColumns + 1;  ///< staging row stride (29: odd)
-  QuadrotorParameters prm;                         ///< the vehicle
+  static constexpr int kStates = 7;  ///< State pointers per item.
+  static constexpr int kRows = 12;   ///< Residual rows per item.
+  /** Jacobian columns: T_k, v_k, ω_k, f_k, T_{k+1}, v_{k+1}, ω_{k+1}. */
+  static constexpr int kColumns = 6 + 3 + 3 + 4 + 6 + 3 + 3;
+  /** Staging row stride: 29, odd (no shared-memory bank conflicts). */
+  static constexpr int kRowStride = kColumns + 1;
+  QuadrotorParameters prm;  ///< The vehicle's physical parameters, shared by every item.
 
   /**
-   * Warp body: lane `lane` of the warp whose first item is `warp_first` evaluates item
-   * warp_first + lane (when it exists) and the warp writes its residuals and, with kJacobian,
-   * its Jacobians row by row through `stage` (32 x kRowStride floats of shared memory per warp,
-   * coalesced stores). `items` gives num_items and the factor index; `state_pointers`,
-   * `residuals` and `jacobians` are those of `items` (passed separately so the caller's kernel
-   * can restrict-qualify them). Whole-warp call: every lane of the warp must call it.
+   * @brief The quadrotor residuals and, with kJacobian, Jacobians of the 32 consecutive items
+   * warp_first .. warp_first + 31.
+   *
+   * Warp scope: every lane of the warp must call it; lane `lane` evaluates item warp_first + lane
+   * (when it exists; lanes past items.num_items only take part in the stores). The warp writes its
+   * items' rows one at a time through `stage` with coalesced stores (WriteWarpRows). Item t reads
+   * its 7 states at state_pointers[7 t ..] and the time step of factor items.Factor(t).
+   *
+   * @tparam kJacobian Whether to write the Jacobians (false: residuals only).
+   * @param items [in] The batch: its item count and factor map are read.
+   * @param time_steps [in] One dt per factor (> 0), indexed by items.Factor(t).
+   * @param state_pointers [in] items.state_pointers (kStates per item), passed separately so the
+   *        calling kernel can restrict-qualify it.
+   * @param residuals [out] items.residuals: kRows floats per item (passed separately, as above).
+   * @param jacobians [out] items.jacobians: kRows x kColumns floats per item, row-major (passed
+   *        separately, as above); only written with kJacobian.
+   * @param warp_first [in] First item of this warp, e.g. blockIdx.x * blockDim.x + 32 * warp.
+   * @param lane [in] This thread's lane in the warp, threadIdx.x % 32 (the caller computes it
+   *        once).
+   * @param stage [in,out] 32 kRowStride floats of shared memory owned by this warp: scratch for the
+   *        coalesced stores.
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Warp(const FactorItems &items, const float *time_steps,
@@ -517,8 +642,8 @@ struct Quadrotor {
     if (valid) {
       const int fi = items.Factor(t);
       float const *const *s = state_pointers + 7 * static_cast<size_t>(t);
-      lie::LoadSE3Rows(s[0], X);
-      lie::LoadSE3Rows(s[4], Y);
+      lie::SE3LoadRows(s[0], X);
+      lie::SE3LoadRows(s[4], Y);
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
         v[i] = LoadReadOnly(s[1] + i);
@@ -571,7 +696,7 @@ struct Quadrotor {
 
     // --- Jacobian, one row at a time ---
     lie::SE3StepDefectJacobian Jd;
-    lie::InitSE3StepDefectJacobian(e, step, E, &Jd);
+    lie::SE3StepDefectJacobianInit(e, step, E, &Jd);
     float *jac_base = jacobians + static_cast<size_t>(warp_first) * kRows * kColumns;
     float row[kColumns];
 
@@ -625,42 +750,68 @@ struct Quadrotor {
 
 /** @brief Physical parameters of the single-rigid-body quadruped (same layout as cuNLS's). */
 struct QuadrupedParameters {
-  float mass;        ///< m [kg]
-  float inertia[3];  ///< diagonal body inertia (J_x, J_y, J_z) [kg m²]
-  float gravity;     ///< g [m/s²], along -z of the world frame
+  float mass;        ///< Mass m [kg] (> 0).
+  float inertia[3];  ///< Diagonal body inertia (J_x, J_y, J_z) [kg m²] (> 0).
+  float gravity;     ///< Gravity g [m/s²] (e.g. 9.81), along -z of the world frame.
 };
 
 /**
- * Single-rigid-body quadruped with foot forces as controls: the SE(3) step defect with
- * ξ = [ω; Rᵀ v] (6 rows), then the Euler rows of m v̇ = Σ s_i f_i - m g e₃ (3 rows) and
- * J ω̇ = Rᵀ Σ s_i (p_i - p) × f_i - ω × J ω (3 rows). Per factor f: contacts[4 f + i] = s_i
- * and foot_positions[12 f + 3 i + j] = p_i (world). States T_k (SE(3)), v_k, ω_k (3 each),
- * F_k (4 x 3 forces), T_{k+1}, v_{k+1}, ω_{k+1}.
+ * @brief Single-rigid-body quadruped with foot forces as controls (one warp per 32 items).
+ *
+ * Residual: the SE(3) step defect with ξ = [ω; Rᵀ v] (6 rows, [φ, ρ]), then the Euler rows of m v̇
+ * = Σ s_i f_i - m g e₃ (3 rows) and J ω̇ = Rᵀ Σ s_i (p_i - p) × f_i - ω × J ω (3 rows). Per factor
+ * f: contacts[4 f + i] = s_i and foot_positions[12 f + 3 i + j] = p_i (world). States T_k (SE(3)),
+ * v_k (world velocity), ω_k (body rate) (3 floats each), F_k (4 x 3 world foot forces f_i),
+ * T_{k+1}, v_{k+1}, ω_{k+1}; Jacobian columns in that order (6 + 3 + 3 + 12 + 6 + 3 + 3).
  */
 struct Quadruped {
-  static constexpr int kStates = 7;  ///< states per item
-  static constexpr int kRows = 12;   ///< residual rows
-  static constexpr int kColumns =
-      6 + 3 + 3 + 12 + 6 + 3 + 3;  ///< T_k, v_k, ω_k, F_k, T_{k+1}, v_{k+1}, ω_{k+1}
-  static constexpr int kRowStride = kColumns + 1;  ///< staging row stride (37: odd)
-  const float *contacts;                           ///< 4 contact flags per factor
-  const float *foot_positions;                     ///< 4 world foot positions per factor
-  QuadrupedParameters prm;                         ///< the robot
+  static constexpr int kStates = 7;  ///< State pointers per item.
+  static constexpr int kRows = 12;   ///< Residual rows per item.
+  /** Jacobian columns: T_k, v_k, ω_k, F_k, T_{k+1}, v_{k+1}, ω_{k+1}. */
+  static constexpr int kColumns = 6 + 3 + 3 + 12 + 6 + 3 + 3;
+  /** Staging row stride: 37, odd (no shared-memory bank conflicts). */
+  static constexpr int kRowStride = kColumns + 1;
+  /** 4 floats per factor: contact flags s_i (1: foot i in contact, 0: in the air). */
+  const float *contacts;
+  const float *foot_positions;  ///< 12 floats per factor: the world foot positions p_i (4 x 3).
+  QuadrupedParameters prm;      ///< The robot's physical parameters, shared by every item.
 
-  /** a × b */
-  __device__ __forceinline__ static void Cross(const float *a, const float *b, float *c) {
-    c[0] = a[1] * b[2] - a[2] * b[1];
-    c[1] = a[2] * b[0] - a[0] * b[2];
-    c[2] = a[0] * b[1] - a[1] * b[0];
+  /**
+   * @brief The cross product product = left × right.
+   *
+   * @param left [in] 3 floats.
+   * @param right [in] 3 floats.
+   * @param product [out] 3 floats (must not alias the inputs).
+   */
+  __device__ __forceinline__ static void Cross(const float *left, const float *right,
+                                               float *product) {
+    product[0] = left[1] * right[2] - left[2] * right[1];
+    product[1] = left[2] * right[0] - left[0] * right[2];
+    product[2] = left[0] * right[1] - left[1] * right[0];
   }
 
   /**
-   * Warp body: lane `lane` of the warp whose first item is `warp_first` evaluates item
-   * warp_first + lane (when it exists) and the warp writes its residuals and, with kJacobian,
-   * its Jacobians row by row through `stage` (32 x kRowStride floats of shared memory per warp,
-   * coalesced stores). `items` gives num_items and the factor index; `state_pointers`,
-   * `residuals` and `jacobians` are those of `items` (passed separately so the caller's kernel
-   * can restrict-qualify them). Whole-warp call: every lane of the warp must call it.
+   * @brief The quadruped residuals and, with kJacobian, Jacobians of the 32 consecutive items
+   * warp_first .. warp_first + 31.
+   *
+   * Warp scope: every lane of the warp must call it; lane `lane` evaluates item warp_first + lane
+   * (when it exists; lanes past items.num_items only take part in the stores). The warp writes its
+   * items' rows one at a time through `stage` with coalesced stores (WriteWarpRows). Item t reads
+   * its 7 states at state_pointers[7 t ..] and the time step of factor items.Factor(t).
+   *
+   * @tparam kJacobian Whether to write the Jacobians (false: residuals only).
+   * @param items [in] The batch: its item count and factor map are read.
+   * @param time_steps [in] One dt per factor (> 0), indexed by items.Factor(t).
+   * @param state_pointers [in] items.state_pointers (kStates per item), passed separately so the
+   *        calling kernel can restrict-qualify it.
+   * @param residuals [out] items.residuals: kRows floats per item (passed separately, as above).
+   * @param jacobians [out] items.jacobians: kRows x kColumns floats per item, row-major (passed
+   *        separately, as above); only written with kJacobian.
+   * @param warp_first [in] First item of this warp, e.g. blockIdx.x * blockDim.x + 32 * warp.
+   * @param lane [in] This thread's lane in the warp, threadIdx.x % 32 (the caller computes it
+   *        once).
+   * @param stage [in,out] 32 kRowStride floats of shared memory owned by this warp: scratch for the
+   *        coalesced stores.
    */
   template <bool kJacobian>
   __device__ __forceinline__ void Warp(const FactorItems &items, const float *time_steps,
@@ -679,8 +830,8 @@ struct Quadruped {
     if (valid) {
       const int fi = items.Factor(t);
       float const *const *s = state_pointers + 7 * static_cast<size_t>(t);
-      lie::LoadSE3Rows(s[0], X);
-      lie::LoadSE3Rows(s[4], Y);
+      lie::SE3LoadRows(s[0], X);
+      lie::SE3LoadRows(s[4], Y);
 #pragma unroll
       for (int i = 0; i < 3; ++i) {
         v[i] = LoadReadOnly(s[1] + i);
@@ -752,7 +903,7 @@ struct Quadruped {
 
     // --- Jacobian, one row at a time ---
     lie::SE3StepDefectJacobian Jd;
-    lie::InitSE3StepDefectJacobian(e, step, E, &Jd);
+    lie::SE3StepDefectJacobianInit(e, step, E, &Jd);
     float *jac_base = jacobians + static_cast<size_t>(warp_first) * kRows * kColumns;
     float row[kColumns];
 

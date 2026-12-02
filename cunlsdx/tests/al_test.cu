@@ -16,7 +16,7 @@
  */
 
 // Tests of the augmented-Lagrangian module (cunlsdx/al/): residual rows, violations, multiplier
-// and penalty updates. Self-contained (no test
+// and penalty updates, the outer step. Self-contained (no test
 // framework): each test prints its name and PASS / FAIL; the exit code counts failures.
 
 #include <cuda_runtime.h>
@@ -26,8 +26,7 @@
 #include <cstdlib>
 #include <vector>
 
-#include "cunlsdx/al/multipliers.cuh"
-#include "cunlsdx/al/penalty.cuh"
+#include "cunlsdx/al/outer.cuh"
 #include "cunlsdx/al/residual.cuh"
 
 #define CHECK_CUDA(call)                                                               \
@@ -54,29 +53,29 @@ constexpr int kOut = 32;
 
 /** Every rule on fixed inputs; results into out[] (one slot per check). */
 __global__ void RulesKernel(float *out) {
-  out[0] = RowViolation(-2.f, false);                  // |c| = 2
-  out[1] = RowViolation(-2.f, true);                   // satisfied inequality: 0
-  out[2] = RowViolation(3.f, true);                    // 3
-  out[3] = RowViolation(NAN, false);                   // inf
-  out[4] = UpdatedMultiplier(1.f, 10.f, 0.5f, false);  // 6
-  out[5] = UpdatedMultiplier(1.f, 10.f, -0.5f, true);  // max(-4, 0) = 0
+  out[0] = RowViolation(-2.f, false);               // |c| = 2
+  out[1] = RowViolation(-2.f, true);                // satisfied inequality: 0
+  out[2] = RowViolation(3.f, true);                 // 3
+  out[3] = RowViolation(NAN, false);                // inf
+  out[4] = NextMultiplier(1.f, 10.f, 0.5f, false);  // 6
+  out[5] = NextMultiplier(1.f, 10.f, -0.5f, true);  // max(-4, 0) = 0
 
   const PenaltyRule rule{0.25f, 10.f, 1000.f, 0.9f};
   bool stalled = false;
   // Insufficient decrease (0.5 > 0.25 · 1): grows.
-  out[6] = UpdatedPenalty(rule, 0.5f, 1.f, 10.f, 1e-6f, false, &stalled);  // 100
+  out[6] = NextPenalty(rule, 0.5f, 1.f, 10.f, 1e-6f, false, stalled);  // 100
   // Sufficient decrease: kept.
-  out[7] = UpdatedPenalty(rule, 0.1f, 1.f, 10.f, 1e-6f, false, &stalled);  // 10
+  out[7] = NextPenalty(rule, 0.1f, 1.f, 10.f, 1e-6f, false, stalled);  // 10
   // Feasible: kept.
-  out[8] = UpdatedPenalty(rule, 1e-7f, 1.f, 10.f, 1e-6f, false, &stalled);  // 10
+  out[8] = NextPenalty(rule, 1e-7f, 1.f, 10.f, 1e-6f, false, stalled);  // 10
   // At the cap, still falling (0.5 <= 0.9): kept, not stagnating.
-  out[9] = UpdatedPenalty(rule, 0.5f, 1.f, 10.f, 1e-6f, true, &stalled);  // 10
+  out[9] = NextPenalty(rule, 0.5f, 1.f, 10.f, 1e-6f, true, stalled);  // 10
   // Capped at max_penalty.
-  out[10] = UpdatedPenalty(rule, 0.5f, 1.f, 500.f, 1e-6f, false, &stalled);  // 1000
-  out[11] = stalled;                                                         // 0 so far
+  out[10] = NextPenalty(rule, 0.5f, 1.f, 500.f, 1e-6f, false, stalled);  // 1000
+  out[11] = stalled;                                                     // 0 so far
   // At max_penalty and stagnating: stalls.
-  out[12] = UpdatedPenalty(rule, 0.95f, 1.f, 1000.f, 1e-6f, false, &stalled);  // 1000
-  out[13] = stalled;                                                           // 1
+  out[12] = NextPenalty(rule, 0.95f, 1.f, 1000.f, 1e-6f, false, stalled);  // 1000
+  out[13] = stalled;                                                       // 1
   out[14] = RowViolation(-INFINITY, true);  // an unbounded side of a box bound: satisfied, 0
 }
 
@@ -105,6 +104,50 @@ __global__ void ResidualKernel(float *values, float *jacobians, const float *lam
   items.residuals = values;
   items.jacobians = jacobians;
   AugmentedLagrangianRow(items, 2, 2, false, 1.f, lambda, rho, threadIdx.x);
+}
+
+/**
+ * UpdateRow and UpdateGroup: a non-finite value keeps the multiplier; update = false keeps it;
+ * the group remembers its violation.
+ */
+__global__ void OuterKernel(float *out) {
+  float lambda = 1.f;
+  out[0] = UpdateRow(0.5f, false, 10.f, true, lambda);  // violation 0.5
+  out[1] = lambda;                                      // 1 + 10·0.5 = 6
+  out[2] = UpdateRow(NAN, false, 10.f, true, lambda);   // +inf, λ kept
+  out[3] = lambda;
+  out[4] = UpdateRow(-3.f, true, 10.f, false, lambda);  // satisfied: 0; not updated
+  out[5] = lambda;
+  const PenaltyRule rule{0.25f, 10.f, 1000.f, 0.9f};
+  float prev = 1.f, penalty = 10.f;
+  bool stalled = false;
+  UpdateGroup(rule, 0.5f, 1e-6f, false, prev, penalty, stalled);
+  out[6] = penalty;  // insufficient decrease: 100
+  out[7] = prev;     // 0.5
+}
+
+/**
+ * The method on min ½ (x - a)² subject to c = x - b (= 0, or <= 0 for an inequality), with the
+ * inner solve exact: x = argmin ½ (x - a)² + ½ ρ (c + λ/ρ)² (an inactive inequality row drops
+ * out). The outer step is UpdateRow then UpdateGroup, at most 40 times, until the violation is
+ * within 1e-6. Writes x, λ, ρ and the outer steps taken.
+ */
+__global__ void OuterLoopKernel(float a, float b, bool inequality, float *out) {
+  const PenaltyRule rule{0.25f, 4.f, 1e8f, 0.9f};
+  float lambda = 0.f, penalty = 10.f, prev = __int_as_float(0x7f800000), x = a;
+  int steps = 0;
+  for (; steps < 40; ++steps) {
+    const bool active = !inequality || (a - b) + lambda / penalty > 0.f;  // z = c(x=a) + λ/ρ
+    x = active ? (a + penalty * b - lambda) / (1.f + penalty) : a;
+    const float violation = UpdateRow(x - b, inequality, penalty, true, lambda);
+    bool stalled = false;
+    UpdateGroup(rule, violation, 1e-6f, false, prev, penalty, stalled);
+    if (violation <= 1e-6f || stalled) break;
+  }
+  out[0] = x;
+  out[1] = lambda;
+  out[2] = penalty;
+  out[3] = steps;
 }
 
 }  // namespace
@@ -148,6 +191,32 @@ int main() {
   Report("item_form_matches_rows_and_drops_inactive_inequalities",
          std::fabs(it[0] - 1.5f) < 1e-6f && std::fabs(it[1] - 4.f) < 1e-6f && it[2] == 2.f &&
              it[3] == 8.f && std::fabs(it[4] - 1.5f) < 1e-6f && it[5] == 0.f && it[6] == 0.f);
+  OuterKernel<<<1, 1>>>(d_out);
+  std::vector<float> ou(8);
+  CHECK_CUDA(cudaMemcpy(ou.data(), d_out, 8 * sizeof(float), cudaMemcpyDeviceToHost));
+  Report("row_update_violation_and_multiplier", ou[0] == 0.5f && ou[1] == 6.f &&
+                                                    std::isinf(ou[2]) && ou[3] == 6.f &&
+                                                    ou[4] == 0.f && ou[5] == 6.f);
+  Report("group_update_grows_penalty_and_remembers_violation", ou[6] == 100.f && ou[7] == 0.5f);
+  // Equality x = 1 with the objective's minimum at 3: λ* = a - b = 2, reached at a moderate
+  // penalty (the multipliers converge; the penalty does not run to its cap).
+  struct Case {
+    const char *name;
+    float a, b, x, lambda;
+    bool inequality;
+  };
+  const Case cases[] = {
+      {"outer_loop_equality_converges_multiplier", 3.f, 1.f, 1.f, 2.f, false},
+      {"outer_loop_active_inequality_converges_multiplier", 3.f, 1.f, 1.f, 2.f, true},
+      {"outer_loop_inactive_inequality_keeps_zero_multiplier", 0.f, 1.f, 0.f, 0.f, true},
+  };
+  for (const Case &c : cases) {
+    OuterLoopKernel<<<1, 1>>>(c.a, c.b, c.inequality, d_out);
+    std::vector<float> l(4);
+    CHECK_CUDA(cudaMemcpy(l.data(), d_out, 4 * sizeof(float), cudaMemcpyDeviceToHost));
+    Report(c.name, std::fabs(l[0] - c.x) < 1e-5f && std::fabs(l[1] - c.lambda) < 1e-4f &&
+                       l[2] < 1e5f && l[3] < 40.f);
+  }
   for (void *p :
        {(void *)d_out, (void *)d_values, (void *)d_jac, (void *)d_lambda, (void *)d_rho}) {
     CHECK_CUDA(cudaFree(p));

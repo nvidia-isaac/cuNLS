@@ -50,23 +50,11 @@ struct StepControlParams {
   int max_consecutive_rejected_steps = 0;
   /// Line search on: any step (full or shortened) that decreases the cost is taken.
   bool line_search = false;
-  /// Per-subproblem iteration caps of the call (device, NumProblems() ints;
+  /// Per-subproblem iteration caps of the call (device, NumProblems() ints, each > 0;
   /// InnerSolve::problem_iteration_cap), or nullptr for none: a subproblem
-  /// still active once `iterations_done` reaches its cap stops with
-  /// MaxIterations, while the others continue.
+  /// still active after that many steps of the call stops with MaxIterations,
+  /// while the others continue.
   const int *iteration_cap = nullptr;
-  /// Iterations of the call completed, the current one included (1 at the
-  /// first StepControl of a Minimize() call). Read with `iteration_cap`.
-  int iterations_done = 0;
-};
-
-/** @brief What StepControl decided for a subproblem's step (ProblemPartition::Outcome). */
-enum StepOutcome : int {
-  kStepInactive = 0,      ///< The subproblem was not iterating (converged, frozen or capped).
-  kStepTaken = 1,         ///< Accepted by the minimizer's rule.
-  kStepLineSearched = 2,  ///< Taken because the line search lowered the cost.
-  kStepRejected = 3,      ///< Rejected; the states are kept.
-  kStepConverged = 4,     ///< The subproblem converged (step taken if the cost did not rise).
 };
 
 /**
@@ -131,14 +119,10 @@ class ProblemPartition {
 
   /**
    * @brief Takes or rejects the step of every active subproblem from
-   * NewCost(), Reject() and Converged() (see StepOutcome): a non-finite step
-   * (StepSquared(), e.g. after a failed linear solve) or a step to a
-   * non-finite cost is rejected; with line search, a shortened or rejected
-   * step that lowers the cost is taken; a converged subproblem stops, taking
-   * its step if the cost did not rise; a rejection counts towards the cap.
-   * A subproblem that stops records its TerminationReason in Termination():
-   * the Converged() code, MaxRejectedSteps / NonFiniteStep at the rejection
-   * cap, or MaxIterations at its StepControlParams::iteration_cap.
+   * NewCost(), StepSquared(), Reject() and Converged(): cuNLSDx's
+   * step::Advance (cunlsdx/step/control.cuh) per subproblem, with the
+   * rejection cap, line search and iteration cap of `params`. A subproblem
+   * that stops records its TerminationReason in Termination().
    * Writes Outcome(), the accepted costs into Cost(), and [total cost, active
    * count] into `d_out`; with one subproblem also d_out[2] = 1 if its step was
    * taken (`d_out` must then hold 3 floats).
@@ -195,7 +179,7 @@ class ProblemPartition {
   int *Converged() { return converged_.data(); }
   /** @brief Nonzero for subproblems still iterating. */
   const int *Active() const { return active_.data(); }
-  /** @brief StepOutcome of the last StepControl. */
+  /** @brief cuNLSDx step::StepOutcome of the last StepControl. */
   const int *Outcome() const { return outcome_.data(); }
   /** @brief Consecutive rejections, including the last StepControl's. */
   const int *Rejected() const { return rejected_.data(); }
@@ -228,6 +212,7 @@ class ProblemPartition {
   dvector<float> partials_;      ///< Reduction partials (one subproblem).
   dvector<float> cost_, new_cost_, step_squared_, step_scale_;
   dvector<int> active_, rejected_, reject_, converged_, outcome_, accept_, shortened_;
+  dvector<int> iterations_;   ///< Steps of the call per subproblem (step::State::iterations).
   dvector<int> termination_;  ///< TerminationReason per subproblem.
 };
 

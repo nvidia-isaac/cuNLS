@@ -17,39 +17,68 @@
 
 /**
  * @file plus.cuh
- * @brief The manifold update x ⊞ δ of one state (a thread), for vectors (with box
- * bounds), SO(2), SO(3), SE(2), SE(3), Sim(2), Sim(3) and the multiply of SL(4). States are
- * row-major ambient matrices; tangents as in cunlsdx/lie/lie.cuh. Device code only: compiles
- * with NVRTC.
+ * @brief The manifold update x ⊞ δ of one state, on the calling thread: vectors (with box
+ * bounds) and every Lie group, x ⊞ δ = x Exp(δ) (right perturbation). States are row-major
+ * ambient matrices, tangents as in cunlsdx/lie/lie.cuh. Device code only: compiles with NVRTC.
+ *
+ *   function     ambient floats   tangent floats
+ *   VectorPlus   dim              dim
+ *   SO2Plus      4 (2 x 2)        1
+ *   SO3Plus      9 (3 x 3)        3
+ *   SE2Plus      9 (3 x 3)        3
+ *   SE3Plus      16 (4 x 4)       6
+ *   Sim2Plus     9 (3 x 3)        4
+ *   Sim3Plus     16 (4 x 4)       7
+ *   SL4Plus      16 (4 x 4)       15
  */
 
 #pragma once
 
 #include "cunlsdx/lie/lie.cuh"
+#include "cunlsdx/manifold/bounds.cuh"
 
 namespace cunlsdx {
 namespace manifold {
 
 /**
- * x ⊞ δ = x + δ for one vector of `dim` components (`index` its position in the batch), clamped
- * to [lower, upper] in every component δ moves (bounds cycle with period `bound_values`; null
- * lower: no bounds).
+ * @brief The update x ⊞ δ = x + δ of one vector state, on the calling thread, with each moved
+ * component projected onto its box [lower, upper] (ProjectToBox).
+ *
+ * The bounds of component i of vector `vector_index` are lower[k], upper[k] with
+ * k = (vector_index · dim + i) % num_bound_values, so one set of bounds for every vector
+ * (num_bound_values = dim) or one set per vector (num_bound_values = vectors · dim) both work.
+ * Components with δ_i = 0 (e.g. held at a bound) are copied unchanged.
+ *
+ * @param x [in] dim floats: the current vector.
+ * @param delta [in] dim floats: the step δ.
+ * @param result [out] dim floats: x ⊞ δ. May alias x.
+ * @param vector_index [in] The vector's position in the batch (selects its bounds).
+ * @param dim [in] Components of the vector.
+ * @param lower [in] Lower bounds (-inf: unbounded), or nullptr for no bounds at all.
+ * @param upper [in] Upper bounds (+inf: unbounded); nullptr when lower is.
+ * @param num_bound_values [in] Length of lower and upper; ignored without bounds.
  */
-__device__ __forceinline__ void VectorPlus(const float *x_vec, const float *delta_vec,
-                                           float *result_vec, int index, int dim,
-                                           const float *lower, const float *upper,
-                                           size_t bound_values) {
+__device__ __forceinline__ void VectorPlus(const float *x, const float *delta, float *result,
+                                           int vector_index, int dim, const float *lower,
+                                           const float *upper, size_t num_bound_values) {
   for (int i = 0; i < dim; i++) {
-    float v = x_vec[i] + delta_vec[i];
-    if (lower != nullptr && delta_vec[i] != 0.f) {
-      const size_t k = (static_cast<size_t>(index) * dim + i) % bound_values;
-      v = fminf(fmaxf(v, lower[k]), upper[k]);
+    float value = x[i] + delta[i];
+    if (lower != nullptr && delta[i] != 0.f) {
+      const size_t k = (static_cast<size_t>(vector_index) * dim + i) % num_bound_values;
+      value = ProjectToBox(value, lower[k], upper[k]);
     }
-    result_vec[i] = v;
+    result[i] = value;
   }
 }
 
-/** x ⊞ δ = x Exp(δ) for one element (4 ambient floats, 1 tangent floats; right perturbation). */
+/**
+ * @brief The update x ⊞ δ = x Exp(δ) of one SO(2) element (right perturbation), on the calling
+ * thread.
+ *
+ * @param x [in] 4 floats: the current element, row-major 2 x 2 rotation.
+ * @param delta [in] 1 floats: the step δ in the tangent order of cunlsdx/lie (θ).
+ * @param result [out] 4 floats: x Exp(δ), row-major. May alias x.
+ */
 __device__ __forceinline__ void SO2Plus(const float *x, const float *delta, float *result) {
   float theta = delta[0];
   float c = cosf(theta);
@@ -66,7 +95,14 @@ __device__ __forceinline__ void SO2Plus(const float *x, const float *delta, floa
   R[3] = x2 * (-s) + x3 * c;
 }
 
-/** x ⊞ δ = x Exp(δ) for one element (9 ambient floats, 3 tangent floats; right perturbation). */
+/**
+ * @brief The update x ⊞ δ = x Exp(δ) of one SO(3) element (right perturbation), on the calling
+ * thread.
+ *
+ * @param x [in] 9 floats: the current element, row-major 3 x 3 rotation.
+ * @param delta [in] 3 floats: the step δ in the tangent order of cunlsdx/lie (φ).
+ * @param result [out] 9 floats: x Exp(δ), row-major. May alias x.
+ */
 __device__ __forceinline__ void SO3Plus(const float *x, const float *delta, float *result) {
   const float *d = delta;
   float w0 = d[0];
@@ -118,11 +154,18 @@ __device__ __forceinline__ void SO3Plus(const float *x, const float *delta, floa
   R[8] = x6 * e02 + x7 * e12 + x8 * e22;
 }
 
-/** x ⊞ δ = x Exp(δ) for one element (9 ambient floats, 3 tangent floats; right perturbation). */
+/**
+ * @brief The update x ⊞ δ = x Exp(δ) of one SE(2) element (right perturbation), on the calling
+ * thread.
+ *
+ * @param x [in] 9 floats: the current element, row-major 3 x 3 transform.
+ * @param delta [in] 3 floats: the step δ in the tangent order of cunlsdx/lie ([v_x, v_y, θ]).
+ * @param result [out] 9 floats: x Exp(δ), row-major. Must not alias x.
+ */
 __device__ __forceinline__ void SE2Plus(const float *x, const float *delta, float *result) {
   // T = Exp(delta); result = x * T.
   float T[9];
-  lie::ExpSE2(delta, T);
+  lie::SE2Exp(delta, T);
   const float c = T[0];
   const float s = T[3];
   const float tx = T[2];
@@ -151,7 +194,14 @@ __device__ __forceinline__ void SE2Plus(const float *x, const float *delta, floa
   R[8] = x6 * tx + x7 * ty + x8;
 }
 
-/** x ⊞ δ = x Exp(δ) for one element (16 ambient floats, 6 tangent floats; right perturbation). */
+/**
+ * @brief The update x ⊞ δ = x Exp(δ) of one SE(3) element (right perturbation), on the calling
+ * thread.
+ *
+ * @param x [in] 16 floats: the current element, row-major 4 x 4 transform.
+ * @param delta [in] 6 floats: the step δ in the tangent order of cunlsdx/lie ([φ, ρ]).
+ * @param result [out] 16 floats: x Exp(δ), row-major. Must not alias x.
+ */
 __device__ __forceinline__ void SE3Plus(const float *x, const float *delta, float *result) {
   const float *d = delta;
   float w0 = d[0], w1 = d[1], w2 = d[2];
@@ -211,7 +261,14 @@ __device__ __forceinline__ void SE3Plus(const float *x, const float *delta, floa
   }
 }
 
-/** x ⊞ δ = x Exp(δ) for one element (9 ambient floats, 4 tangent floats; right perturbation). */
+/**
+ * @brief The update x ⊞ δ = x Exp(δ) of one Sim(2) element (right perturbation), on the calling
+ * thread.
+ *
+ * @param x [in] 9 floats: the current element, row-major 3 x 3 [R t; 0 1/s].
+ * @param delta [in] 4 floats: the step δ in the tangent order of cunlsdx/lie ([u, θ, λ]).
+ * @param result [out] 9 floats: x Exp(δ), row-major. Must not alias x.
+ */
 __device__ __forceinline__ void Sim2Plus(const float *x, const float *delta, float *result) {
   const float *xi = delta;
   float ux = xi[0], uy = xi[1], theta = xi[2], lambda = xi[3];
@@ -243,7 +300,14 @@ __device__ __forceinline__ void Sim2Plus(const float *x, const float *delta, flo
   }
 }
 
-/** x ⊞ δ = x Exp(δ) for one element (16 ambient floats, 7 tangent floats; right perturbation). */
+/**
+ * @brief The update x ⊞ δ = x Exp(δ) of one Sim(3) element (right perturbation), on the calling
+ * thread.
+ *
+ * @param x [in] 16 floats: the current element, row-major 4 x 4 [R t; 0 1/s].
+ * @param delta [in] 7 floats: the step δ in the tangent order of cunlsdx/lie ([w, u, λ]).
+ * @param result [out] 16 floats: x Exp(δ), row-major. Must not alias x.
+ */
 __device__ __forceinline__ void Sim3Plus(const float *x, const float *delta, float *result) {
   const float *xi = delta;
   float w1 = xi[0], w2 = xi[1], w3 = xi[2];
@@ -295,7 +359,14 @@ __device__ __forceinline__ void Sim3Plus(const float *x, const float *delta, flo
   }
 }
 
-/** x ⊞ δ for SL(4), second half: result = x Exp(δ), given Exp(δ) (row-major 4 x 4 each). */
+/**
+ * @brief The second half of SL4Plus: the product x E for a given E = Exp(δ), for engines that
+ * compute Exp(δ) separately (lie::SL4Exp).
+ *
+ * @param x [in] 16 floats: the current SL(4) element, row-major 4 x 4.
+ * @param exp_delta [in] 16 floats: E = Exp(δ), row-major 4 x 4.
+ * @param result [out] 16 floats: x E, row-major. Must not alias x or exp_delta.
+ */
 __device__ __forceinline__ void SL4Multiply(const float *x, const float *exp_delta, float *result) {
   const float *A = x;
   const float *B = exp_delta;
@@ -324,10 +395,17 @@ __device__ __forceinline__ void SL4Multiply(const float *x, const float *exp_del
 #undef DOT4
 }
 
-/** x ⊞ δ = x Exp(δ) for SL(4) (16 ambient floats, 15 tangent floats; right perturbation). */
+/**
+ * @brief The update x ⊞ δ = x Exp(δ) of one SL(4) element (right perturbation), on the calling
+ * thread.
+ *
+ * @param x [in] 16 floats: the current element, row-major 4 x 4 matrix with det 1.
+ * @param delta [in] 15 floats: the step δ in the tangent order of cunlsdx/lie (the sl(4) basis).
+ * @param result [out] 16 floats: x Exp(δ), row-major. Must not alias x.
+ */
 __device__ __forceinline__ void SL4Plus(const float *x, const float *delta, float *result) {
   float E[16];
-  lie::ExpSL4(delta, E);
+  lie::SL4Exp(delta, E);
   SL4Multiply(x, E, result);
 }
 

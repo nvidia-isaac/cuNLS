@@ -61,9 +61,9 @@ __global__ void ScaleKernel(float a, LossValue *__restrict__ out, int num_losses
   const int i = threadIdx.x + blockIdx.x * blockDim.x;
   if (i >= num_losses) return;
   LossValue &rho = out[i];
-  rho.rho *= a;
-  rho.first *= a;
-  rho.second *= a;
+  rho.value *= a;
+  rho.derivative *= a;
+  rho.second_derivative *= a;
 }
 
 template <int kUnused = 0>
@@ -102,7 +102,7 @@ __global__ void WeightResidualsKernel(float *__restrict__ residuals,
                                       int residual_dim) {
   int tid = threadIdx.x + blockIdx.x * blockDim.x;
   if (tid >= num_residuals) return;
-  float scaling = ResidualScaling(squared_error[tid], rho[tid]);
+  float scaling = TriggsResidualScale(squared_error[tid], rho[tid]);
   float *r = residuals + tid * residual_dim;
   for (int i = 0; i < residual_dim; ++i) {
     r[i] *= scaling;
@@ -124,8 +124,8 @@ __global__ void WeightJacobiansKernel(const float *__restrict__ residuals,
   const int factor = static_cast<int>(i / num_cols);
   const int col = static_cast<int>(i - static_cast<long long>(factor) * num_cols);
   const LossValue rh = rho_coeffs[factor];
-  const float sqrt_rho1 = sqrtf(rh.first);
-  const float alpha = JacobianScalingAlpha(squared_error[factor], rh);
+  const float sqrt_rho1 = sqrtf(rh.derivative);
+  const float alpha = TriggsJacobianAlpha(squared_error[factor], rh);
   const float *r = residuals + static_cast<long long>(factor) * residual_dim;
   float *J = jacobians + static_cast<long long>(factor) * residual_dim * num_cols + col;
   float dot = 0.0f;
@@ -141,7 +141,7 @@ __global__ void RobustCostKernel(float *__restrict__ cost, const LossValue *__re
                                  int num_residuals) {
   int tid = threadIdx.x + blockIdx.x * blockDim.x;
   if (tid >= num_residuals) return;
-  cost[tid] = 0.5f * rho[tid].rho;
+  cost[tid] = 0.5f * rho[tid].value;
 }
 
 }  // namespace detail

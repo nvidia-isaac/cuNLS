@@ -39,30 +39,62 @@
 namespace cunlsdx {
 namespace factor {
 
-// Group policies of the motion priors: kDim (tangent size), Twist (Log(L⁻¹ R) of two pose
+// Group policies of the motion priors: kDim (tangent size), Twist (Log(left⁻¹ right) of two pose
 // states) and the kDim x kDim J_l⁻¹ / J_r⁻¹ of a twist (row-major).
 
-/** SO(2), 2 x 2 rotations: abelian, J_l⁻¹ = J_r⁻¹ = 1. */
+/**
+ * @brief Motion-prior group policy of SO(2): poses are row-major 2 x 2 rotations, tangent [θ].
+ *
+ * Abelian: J_l⁻¹ = J_r⁻¹ = 1.
+ */
 struct MotionSO2 {
   static constexpr int kDim = 1;  ///< Tangent size.
-  /** tw = Log(Lᵀ R). */
-  __device__ static void Twist(const float *L, const float *R, float *tw) {
+  /**
+   * @brief The twist Log(leftᵀ right) of two consecutive poses.
+   *
+   * @param left [in] 4 floats, row-major 2 x 2 rotation: pose_k.
+   * @param right [in] 4 floats, row-major 2 x 2 rotation: pose_(k+1).
+   * @param twist [out] 1 float: Log(leftᵀ right).
+   */
+  __device__ static void Twist(const float *left, const float *right, float *twist) {
     // L^T R; Log = atan2 of its column 0.
-    const float c = L[0] * R[0] + L[2] * R[2];
-    const float s = L[1] * R[0] + L[3] * R[2];
-    tw[0] = atan2f(s, c);
+    const float c = left[0] * right[0] + left[2] * right[2];
+    const float s = left[1] * right[0] + left[3] * right[2];
+    twist[0] = atan2f(s, c);
   }
-  /** J = J_l⁻¹(tw) = 1. */
-  __device__ static void LeftInverse(const float *, float *J) { J[0] = 1.f; }
-  /** J = J_r⁻¹(tw) = 1. */
-  __device__ static void RightInverse(const float *, float *J) { J[0] = 1.f; }
+  /**
+   * @brief The inverse left Jacobian J_l⁻¹(twist) = 1 of a twist.
+   *
+   * @param twist [in] 1 float: the twist (from Twist).
+   * @param jacobian [out] 1 x 1 float, row-major: J_l⁻¹(twist) = 1.
+   */
+  __device__ static void LeftInverse(const float * /*twist*/, float *jacobian) {
+    jacobian[0] = 1.f;
+  }
+  /**
+   * @brief The inverse right Jacobian J_r⁻¹(twist) = 1 of a twist.
+   *
+   * @param twist [in] 1 float: the twist (from Twist).
+   * @param jacobian [out] 1 x 1 float, row-major: J_r⁻¹(twist) = 1.
+   */
+  __device__ static void RightInverse(const float * /*twist*/, float *jacobian) {
+    jacobian[0] = 1.f;
+  }
 };
 
-/** SO(3), row-major 3 x 3 rotations. */
+/**
+ * @brief Motion-prior group policy of SO(3): poses are row-major 3 x 3 rotations, tangent [φ].
+ */
 struct MotionSO3 {
   static constexpr int kDim = 3;  ///< Tangent size.
-  /** tw = Log(Lᵀ R). */
-  __device__ static void Twist(const float *L, const float *R, float *tw) {
+  /**
+   * @brief The twist Log(leftᵀ right) of two consecutive poses.
+   *
+   * @param left [in] 9 floats, row-major 3 x 3 rotation: pose_k.
+   * @param right [in] 9 floats, row-major 3 x 3 rotation: pose_(k+1).
+   * @param twist [out] 3 floats: Log(leftᵀ right).
+   */
+  __device__ static void Twist(const float *left, const float *right, float *twist) {
     float rel[9];  // L^T R
 #pragma unroll
     for (int i = 0; i < 3; i++) {
@@ -70,34 +102,53 @@ struct MotionSO3 {
       for (int j = 0; j < 3; j++) {
         float acc = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 3; k++) acc += L[k * 3 + i] * R[k * 3 + j];
+        for (int k = 0; k < 3; k++) acc += left[k * 3 + i] * right[k * 3 + j];
         rel[i * 3 + j] = acc;
       }
     }
-    lie::LogSO3(rel, 3, tw);
+    lie::SO3Log(rel, 3, twist);
   }
-  /** J = J_l⁻¹(tw). */
-  __device__ static void LeftInverse(const float *tw, float *J) {
-    lie::SO3JacobianLeftInverse(tw, J, 3);
+  /**
+   * @brief The inverse left Jacobian J_l⁻¹(twist) of a twist.
+   *
+   * @param twist [in] 3 floats: the twist (from Twist).
+   * @param jacobian [out] 3 x 3 floats, row-major: J_l⁻¹(twist).
+   */
+  __device__ static void LeftInverse(const float *twist, float *jacobian) {
+    lie::SO3LeftJacobianInverse(twist, jacobian, 3);
   }
-  /** J = J_r⁻¹(tw) = J_l⁻¹(-tw). */
-  __device__ static void RightInverse(const float *tw, float *J) {
-    const float m[3] = {-tw[0], -tw[1], -tw[2]};  // J_r^{-1}(x) = J_l^{-1}(-x)
-    lie::SO3JacobianLeftInverse(m, J, 3);
+  /**
+   * @brief The inverse right Jacobian J_r⁻¹(twist) = J_l⁻¹(-twist) of a twist.
+   *
+   * @param twist [in] 3 floats: the twist (from Twist).
+   * @param jacobian [out] 3 x 3 floats, row-major: J_r⁻¹(twist) = J_l⁻¹(-twist).
+   */
+  __device__ static void RightInverse(const float *twist, float *jacobian) {
+    const float m[3] = {-twist[0], -twist[1], -twist[2]};  // J_r^{-1}(x) = J_l^{-1}(-x)
+    lie::SO3LeftJacobianInverse(m, jacobian, 3);
   }
 };
 
-/** SE(2), row-major 3 x 3 transforms. */
+/**
+ * @brief Motion-prior group policy of SE(2): poses are row-major 3 x 3 transforms, tangent [v_x,
+ * v_y, θ].
+ */
 struct MotionSE2 {
   static constexpr int kDim = 3;  ///< Tangent size [v_x, v_y, θ].
-  /** tw = Log(L⁻¹ R). */
-  __device__ static void Twist(const float *L, const float *R, float *tw) {
-    const float l00 = L[0], l01 = L[1], l02 = L[2];
-    const float l10 = L[3], l11 = L[4], l12 = L[5];
+  /**
+   * @brief The twist Log(left⁻¹ right) of two consecutive poses.
+   *
+   * @param left [in] 9 floats, row-major 3 x 3 transform: pose_k.
+   * @param right [in] 9 floats, row-major 3 x 3 transform: pose_(k+1).
+   * @param twist [out] 3 floats: Log(left⁻¹ right).
+   */
+  __device__ static void Twist(const float *left, const float *right, float *twist) {
+    const float l00 = left[0], l01 = left[1], l02 = left[2];
+    const float l10 = left[3], l11 = left[4], l12 = left[5];
     const float i02 = -(l00 * l02 + l10 * l12);
     const float i12 = -(l01 * l02 + l11 * l12);
-    const float r00 = R[0], r01 = R[1], r02 = R[2];
-    const float r10 = R[3], r11 = R[4], r12 = R[5];
+    const float r00 = right[0], r01 = right[1], r02 = right[2];
+    const float r10 = right[3], r11 = right[4], r12 = right[5];
     const float rel[9] = {l00 * r00 + l10 * r10,
                           l00 * r01 + l10 * r11,
                           l00 * r02 + l10 * r12 + i02,
@@ -107,32 +158,52 @@ struct MotionSE2 {
                           0.0f,
                           0.0f,
                           1.0f};
-    lie::LogSE2(rel, tw);
+    lie::SE2Log(rel, twist);
   }
-  /** J = J_l⁻¹(tw) = J_r⁻¹(-tw). */
-  __device__ static void LeftInverse(const float *tw, float *J) {
-    lie::SE2JrInv(-tw[0], -tw[1], -tw[2], J);  // J_l^{-1}(x) = J_r^{-1}(-x)
+  /**
+   * @brief The inverse left Jacobian J_l⁻¹(twist) = J_r⁻¹(-twist) of a twist.
+   *
+   * @param twist [in] 3 floats: the twist (from Twist).
+   * @param jacobian [out] 3 x 3 floats, row-major: J_l⁻¹(twist) = J_r⁻¹(-twist).
+   */
+  __device__ static void LeftInverse(const float *twist, float *jacobian) {
+    lie::SE2RightJacobianInverse(-twist[0], -twist[1], -twist[2],
+                                 jacobian);  // J_l^{-1}(x) = J_r^{-1}(-x)
   }
-  /** J = J_r⁻¹(tw). */
-  __device__ static void RightInverse(const float *tw, float *J) {
-    lie::SE2JrInv(tw[0], tw[1], tw[2], J);
+  /**
+   * @brief The inverse right Jacobian J_r⁻¹(twist) of a twist.
+   *
+   * @param twist [in] 3 floats: the twist (from Twist).
+   * @param jacobian [out] 3 x 3 floats, row-major: J_r⁻¹(twist).
+   */
+  __device__ static void RightInverse(const float *twist, float *jacobian) {
+    lie::SE2RightJacobianInverse(twist[0], twist[1], twist[2], jacobian);
   }
 };
 
-/** SE(3), row-major 4 x 4 transforms (last row [0 0 0 1] exploited). */
+/**
+ * @brief Motion-prior group policy of SE(3): poses are row-major 4 x 4 transforms (row 3 not read),
+ * tangent [φ, ρ].
+ */
 struct MotionSE3 {
   static constexpr int kDim = 6;  ///< Tangent size [φ, ρ].
-  /** tw = Log(L⁻¹ R). */
-  __device__ static void Twist(const float *L, const float *R, float *tw) {
-    const float l00 = L[0], l01 = L[1], l02 = L[2], l03 = L[3];
-    const float l10 = L[4], l11 = L[5], l12 = L[6], l13 = L[7];
-    const float l20 = L[8], l21 = L[9], l22 = L[10], l23 = L[11];
+  /**
+   * @brief The twist Log(left⁻¹ right) of two consecutive poses.
+   *
+   * @param left [in] 16 floats, row-major 4 x 4 transform (rows 0..2 read): pose_k.
+   * @param right [in] 16 floats, row-major 4 x 4 transform (rows 0..2 read): pose_(k+1).
+   * @param twist [out] 6 floats: Log(left⁻¹ right).
+   */
+  __device__ static void Twist(const float *left, const float *right, float *twist) {
+    const float l00 = left[0], l01 = left[1], l02 = left[2], l03 = left[3];
+    const float l10 = left[4], l11 = left[5], l12 = left[6], l13 = left[7];
+    const float l20 = left[8], l21 = left[9], l22 = left[10], l23 = left[11];
     const float i03 = -(l00 * l03 + l10 * l13 + l20 * l23);
     const float i13 = -(l01 * l03 + l11 * l13 + l21 * l23);
     const float i23 = -(l02 * l03 + l12 * l13 + l22 * l23);
-    const float r00 = R[0], r01 = R[1], r02 = R[2], r03 = R[3];
-    const float r10 = R[4], r11 = R[5], r12 = R[6], r13 = R[7];
-    const float r20 = R[8], r21 = R[9], r22 = R[10], r23 = R[11];
+    const float r00 = right[0], r01 = right[1], r02 = right[2], r03 = right[3];
+    const float r10 = right[4], r11 = right[5], r12 = right[6], r13 = right[7];
+    const float r20 = right[8], r21 = right[9], r22 = right[10], r23 = right[11];
     const float rel[12] = {
         l00 * r00 + l10 * r10 + l20 * r20, l00 * r01 + l10 * r11 + l20 * r21,
         l00 * r02 + l10 * r12 + l20 * r22, l00 * r03 + l10 * r13 + l20 * r23 + i03,
@@ -140,26 +211,38 @@ struct MotionSE3 {
         l01 * r02 + l11 * r12 + l21 * r22, l01 * r03 + l11 * r13 + l21 * r23 + i13,
         l02 * r00 + l12 * r10 + l22 * r20, l02 * r01 + l12 * r11 + l22 * r21,
         l02 * r02 + l12 * r12 + l22 * r22, l02 * r03 + l12 * r13 + l22 * r23 + i23};
-    lie::LogSE3(rel, 4, tw);  // reads rows 0..2 only
+    lie::SE3Log(rel, 4, twist);  // reads rows 0..2 only
   }
-  /** J = J_l⁻¹(tw). */
-  __device__ static void LeftInverse(const float *tw, float *J) {
-    lie::SE3JacobianLeftInverse(tw, J, 6);
+  /**
+   * @brief The inverse left Jacobian J_l⁻¹(twist) of a twist.
+   *
+   * @param twist [in] 6 floats: the twist (from Twist).
+   * @param jacobian [out] 6 x 6 floats, row-major: J_l⁻¹(twist).
+   */
+  __device__ static void LeftInverse(const float *twist, float *jacobian) {
+    lie::SE3LeftJacobianInverse(twist, jacobian, 6);
   }
-  /** J = J_r⁻¹(tw) = J_l⁻¹(-tw). */
-  __device__ static void RightInverse(const float *tw, float *J) {
-    const float m[6] = {-tw[0], -tw[1], -tw[2], -tw[3], -tw[4], -tw[5]};
-    lie::SE3JacobianLeftInverse(m, J, 6);  // J_r^{-1}(x) = J_l^{-1}(-x)
+  /**
+   * @brief The inverse right Jacobian J_r⁻¹(twist) = J_l⁻¹(-twist) of a twist.
+   *
+   * @param twist [in] 6 floats: the twist (from Twist).
+   * @param jacobian [out] 6 x 6 floats, row-major: J_r⁻¹(twist) = J_l⁻¹(-twist).
+   */
+  __device__ static void RightInverse(const float *twist, float *jacobian) {
+    const float m[6] = {-twist[0], -twist[1], -twist[2], -twist[3], -twist[4], -twist[5]};
+    lie::SE3LeftJacobianInverse(m, jacobian, 6);  // J_r^{-1}(x) = J_l^{-1}(-x)
   }
 };
 
 /**
- * Sizes of a motion prior of group G (one of the Motion* policies) and order kOrder (2:
- * velocity, 3: acceleration).
+ * @brief Compile-time sizes of a motion prior of group policy Group and order kOrder.
+ *
+ * @tparam Group Motion-prior group policy: MotionSO2, MotionSO3, MotionSE2 or MotionSE3.
+ * @tparam kOrder 2: constant velocity; 3: constant acceleration.
  */
-template <class G, int kOrder>
+template <class Group, int kOrder>
 struct MotionPriorShape {
-  static constexpr int kDim = G::kDim;             ///< Tangent size D.
+  static constexpr int kDim = Group::kDim;         ///< Tangent size D.
   static constexpr int kRows = kOrder * kDim;      ///< Residuals per item.
   static constexpr int kCols = 2 * kOrder * kDim;  ///< Jacobian columns per item.
   static constexpr int kRowStride = kCols | 1;     ///< Staging row stride (odd: no bank conflicts).
@@ -167,20 +250,37 @@ struct MotionPriorShape {
 };
 
 /**
- * Motion prior of the 32 consecutive items warp_first .. warp_first + 31 (warp scope: lane =
- * threadIdx.x % 32; every lane of the warp must call it). One item per lane; residual rows and,
- * with kJacobian, the kRows x kCols Jacobian are written one row at a time through `stage`
- * (MotionPriorShape::kStageFloats floats of shared memory per warp; WriteWarpRows:
- * coalesced stores). Item t reads its 2 kOrder states at state_pointers[2 kOrder t ..] and
- * dt[items.Factor(t)]; `items` gives the item count and the factor map. The row loops are fully
- * unrolled so the D x D matrices stay in registers.
+ * @brief The motion prior of the 32 consecutive items warp_first .. warp_first + 31: residuals and,
+ * with kJacobian, Jacobians.
+ *
+ * Warp scope: every lane of the warp must call it (no early return before the call); lane
+ * threadIdx.x % 32 evaluates item warp_first + lane (1D thread blocks), and lanes past
+ * items.num_items only take part in the stores. Item t reads its 2 kOrder states at
+ * state_pointers[2 kOrder t ..] (pose_k, pose_(k+1), vel_k, vel_(k+1)(, accel_k, accel_(k+1))) and
+ * the time step of factor items.Factor(t). Rows are written one at a time through `stage` with
+ * coalesced stores (WriteWarpRows). The row loops are fully unrolled so the D x D matrices stay in
+ * registers.
+ *
+ * @tparam Group Motion-prior group policy: MotionSO2, MotionSO3, MotionSE2 or MotionSE3.
+ * @tparam kOrder 2: constant velocity; 3: constant acceleration.
+ * @tparam kJacobian Whether to write the Jacobians (false: residuals only).
+ * @param items [in] The batch: its item count and factor map are read.
+ * @param time_steps [in] One dt per factor (> 0), indexed by items.Factor(t).
+ * @param state_pointers [in] items.state_pointers (2 kOrder per item), passed separately so the
+ *        calling kernel can restrict-qualify it.
+ * @param residuals [out] items.residuals: kRows floats per item (passed separately, as above).
+ * @param jacobians [out] items.jacobians: kRows x kCols floats per item, row-major (passed
+ *        separately, as above); only written with kJacobian.
+ * @param warp_first [in] First item of this warp, e.g. blockIdx.x * blockDim.x + 32 * warp.
+ * @param stage [in,out] MotionPriorShape<Group, kOrder>::kStageFloats floats of shared memory owned
+ *        by this warp: scratch for the coalesced stores.
  */
-template <class G, int kOrder, bool kJacobian>
-__device__ __forceinline__ void MotionPriorWarp(const FactorItems &items, const float *dt_ptr,
+template <class Group, int kOrder, bool kJacobian>
+__device__ __forceinline__ void MotionPriorWarp(const FactorItems &items, const float *time_steps,
                                                 float const *const *state_pointers,
                                                 float *residuals, float *jacobians, int warp_first,
                                                 float *stage) {
-  using Shape = MotionPriorShape<G, kOrder>;
+  using Shape = MotionPriorShape<Group, kOrder>;
   constexpr int D = Shape::kDim;
   constexpr int kRows = Shape::kRows;
   constexpr int kCols = Shape::kCols;
@@ -195,7 +295,7 @@ __device__ __forceinline__ void MotionPriorWarp(const FactorItems &items, const 
   float dt = 0.f;
   if (lane < count) {
     float const *const *s = state_pointers + 2 * kOrder * static_cast<size_t>(t);
-    G::Twist(s[0], s[1], tw);
+    Group::Twist(s[0], s[1], tw);
 #pragma unroll
     for (int i = 0; i < D; ++i) {
       vel_k[i] = s[2][i];
@@ -205,13 +305,13 @@ __device__ __forceinline__ void MotionPriorWarp(const FactorItems &items, const 
         acc_k1[i] = s[5][i];
       }
     }
-    dt = dt_ptr[items.Factor(t)];
+    dt = time_steps[items.Factor(t)];
   }
   const float half_dt2 = 0.5f * dt * dt;
 
   // --- Residual ---
   float Jli[D * D];
-  G::LeftInverse(tw, Jli);
+  Group::LeftInverse(tw, Jli);
   float res[kRows];
 #pragma unroll
   for (int i = 0; i < D; i++) {
@@ -240,7 +340,7 @@ __device__ __forceinline__ void MotionPriorWarp(const FactorItems &items, const 
 
   // --- Jacobian, one row at a time ---
   float Jri[D * D];
-  G::RightInverse(tw, Jri);
+  Group::RightInverse(tw, Jri);
   float *jac_base = jacobians + static_cast<size_t>(warp_first) * kRows * kCols;
   float row[kCols];
 #pragma unroll

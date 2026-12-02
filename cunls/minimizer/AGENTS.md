@@ -19,16 +19,21 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 - `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h` (per-subproblem λ, fused
   λ-update + damping kernel; all LM state lives there).
 - `problem_partition.h`: `ProblemPartition` (subproblem maps and sums, the device step decision
-  `StepControl`, deterministic reductions, one-subproblem fast paths).
+  `StepControl`, deterministic reductions, one-subproblem fast paths). The per-subproblem
+  rules of a solve (start, take / reject, rejection and iteration caps, termination reasons)
+  are cuNLSDx's `cunlsdx/include/cunlsdx/step/control.cuh` (`Begin`, `Advance`, `Finish`);
+  `ProblemPartition` keeps their state as one array per field.
 - `augmented_lagrangian_minimizer.h`: AL outer loop around a GN / LM `Minimizer &` (the
   method's math, AL rows, violations, multipliers and the penalty rule, is cuNLSDx's
   `cunlsdx/al/`; this minimizer's policy stays here: the subproblem status machine, inner caps
   and polishing, penalty warm starts, the box active set, and the kernels); finds
   constraint batches by type; per-subproblem penalties and stopping on the device. Each outer
-  iteration updates the multipliers with the penalties the inner solve used (`penalty_`), then
-  `control_kernel` grows them: the reverse order makes the multipliers overshoot and the
-  penalties run to their cap (`cunlsdx/include/cunlsdx/al/penalty.cuh`; test
-  `AugmentedLagrangian.SphereMultipliersUseTheInnerSolvesPenalty`). The only solver
+  iteration updates violations and multipliers per row with the penalties the inner solve used
+  (`row_kernel`: `al::UpdateRow`), then `control_kernel` grows the penalties
+  (`al::UpdateGroup`): the reverse order makes the multipliers overshoot and the penalties run
+  to their cap (`cunlsdx/include/cunlsdx/al/outer.cuh`; test
+  `AugmentedLagrangian.SphereMultipliersUseTheInnerSolvesPenalty`). The box rules
+  (`ProjectToBox`, `HeldAtBound`) are `cunlsdx/include/cunlsdx/manifold/bounds.cuh`. The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
   active-set refinements. GN / LM / RANSAC reject bounded problems.

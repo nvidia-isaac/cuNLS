@@ -50,14 +50,15 @@ __global__ void DampingKernel(size_t num_rows, size_t num_problems, const int *r
                               const float *diagonal, float *damping) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i < num_problems) {
-    lambda_out[i] = UpdatedLambda(o, first, first ? 0.f : lambda_in[i], first ? 0 : outcome[i],
-                                  first ? 0 : rejected[i], first ? 0.f : quality[i]);
+    lambda_out[i] = first ? o.initial_damping_factor
+                          : NextDampingFactor(o, lambda_in[i], outcome[i], rejected[i], quality[i]);
   }
   if (i < num_rows) {
     const int p = row_problem != nullptr ? row_problem[i] : 0;
-    const float lambda = UpdatedLambda(o, first, first ? 0.f : lambda_in[p], first ? 0 : outcome[p],
-                                       first ? 0 : rejected[p], first ? 0.f : quality[p]);
-    damping[i] = DampingEntry(lambda, diagonal[i], o.min_diagonal);
+    const float lambda =
+        first ? o.initial_damping_factor
+              : NextDampingFactor(o, lambda_in[p], outcome[p], rejected[p], quality[p]);
+    damping[i] = DiagonalDampingTerm(diagonal[i], lambda, o.min_diagonal);
   }
 }
 
@@ -70,12 +71,17 @@ __global__ void LmClassifyKernel(size_t num_problems, const float *cost, const f
                                  float *quality, int *reject, int *converged) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (p >= num_problems || !active[p]) return;
-  const StepDecision d = ClassifyLmStep(
-      cost[p], new_cost[p], step_squared[p], diag_weight[p], matrix_weight[p], lambda[p],
+  StepMeasurements step{};
+  step.new_cost = new_cost[p];
+  step.step_norm_squared = step_squared[p];
+  step.step_curvature = matrix_weight[p];
+  step.step_diagonal_curvature = diag_weight[p];
+  const StepDecision d = ClassifyLmStepByCost(
+      cost[p], step, lambda[p],
       {state_tolerance, cost_tolerance, relative_reduction_tolerance, step_accept_threshold});
-  quality[p] = d.quality;
-  reject[p] = d.reject;
-  converged[p] = d.converged;
+  quality[p] = d.gain_ratio;
+  reject[p] = d.rejected;
+  converged[p] = d.convergence;
 }
 
 template <int kUnused = 0>
@@ -85,16 +91,19 @@ __global__ void GnClassifyKernel(size_t num_problems, const float *cost, const f
                                  int *converged) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (p >= num_problems || !active[p]) return;
-  const StepDecision d = ClassifyGnStep(cost[p], new_cost[p], step_squared[p],
-                                        {state_tolerance, cost_tolerance, 0.f, 0.f});
-  reject[p] = d.reject;
-  converged[p] = d.converged;
+  StepMeasurements step{};
+  step.new_cost = new_cost[p];
+  step.step_norm_squared = step_squared[p];
+  const StepDecision d =
+      ClassifyGnStepByCost(cost[p], step, {state_tolerance, cost_tolerance, 0.f, 0.f});
+  reject[p] = d.rejected;
+  converged[p] = d.convergence;
 }
 
 }  // namespace detail
 
 /**
- * @brief LM damping: per subproblem p, lambda_out[p] = UpdatedLambda(...) from the last step's
+ * @brief LM damping: per subproblem p, lambda_out[p] = NextDampingFactor(...) from the last step's
  * outcome, consecutive rejections and quality; per row i (of subproblem row_problem[i], or 0 when
  * null), damping[i] = λ max(diagonal[i], min_diagonal). On the first iteration only `diagonal`
  * is read.
