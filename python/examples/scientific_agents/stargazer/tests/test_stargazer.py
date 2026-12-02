@@ -23,6 +23,8 @@ from cunls_stargazer.evaluate import (
     EpisodeAccountingError,
     EpisodeBudgetExceeded,
     OpenAICompatibleClient,
+    _normalize_endpoint_id,
+    discover_tasks,
     run_episode,
 )
 from cunls_stargazer.gpu_solver import RVBatchSolver, RVSolverPool, verify_gpu_solver
@@ -86,11 +88,16 @@ def test_eccentric_disk_is_smooth_at_origin_and_bounded():
     hk_far, _ = eccentric_disk(25.0, -30.0)
     assert np.hypot(*hk_far) <= ECC_MAX
 
-    # Large finite coordinates must not overflow radius**3 or outer(z, z)
+    # Large finite coordinates must not overflow radius**3, outer(z, z), or math.hypot(u, v)
     hk_huge, jac_huge = eccentric_disk(1e103, 0.0)
     assert np.isfinite(hk_huge).all() and np.isfinite(jac_huge).all()
     np.testing.assert_allclose(hk_huge, [ECC_MAX, 0.0], atol=1e-14)
     np.testing.assert_allclose(jac_huge, np.zeros((2, 2)), atol=1e-90)
+
+    hk_diag, jac_diag = eccentric_disk(1.7e308, 1.7e308)
+    assert np.isfinite(hk_diag).all() and np.isfinite(jac_diag).all()
+    np.testing.assert_allclose(hk_diag, [ECC_MAX / np.sqrt(2.0), ECC_MAX / np.sqrt(2.0)], rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(jac_diag, np.zeros((2, 2)), atol=1e-90)
 
 
 def test_period_peaks_respects_bounds_and_endpoint_maxima(monkeypatch):
@@ -103,7 +110,8 @@ def test_period_peaks_respects_bounds_and_endpoint_maxima(monkeypatch):
     assert peaks
     assert all(0.5 <= p["period_days"] <= 2.1 for p in peaks)
 
-    # Endpoint maximum at index 0 must not be suppressed by a larger opposite endpoint at index -1
+    # Endpoint maximum at index 0 must not be suppressed by a larger opposite endpoint at index -1,
+    # and max_period=49.0 (where 1.0 / (1.0 / 49.0) == 49.000000000000007) must not be dropped.
     import astropy.timeseries
 
     class FakeLS:
@@ -122,10 +130,12 @@ def test_period_peaks_respects_bounds_and_endpoint_maxima(monkeypatch):
         np.ones(16),
         np.zeros(16, dtype=int),
         min_period=1.0,
-        max_period=10.0,
+        max_period=49.0,
     )
-    returned_periods = [round(p["period_days"], 4) for p in end_peaks]
-    assert 1.0 in returned_periods and 10.0 in returned_periods
+    returned_periods = [p["period_days"] for p in end_peaks]
+    assert all(1.0 <= p <= 49.0 for p in returned_periods)
+    assert any(abs(p - 1.0) < 1e-12 for p in returned_periods)
+    assert any(abs(p - 49.0) < 1e-12 for p in returned_periods)
 
 
 def test_warp_gpu_jacobian_matches_finite_differences_and_float64_reference():
@@ -299,6 +309,8 @@ def test_public_harness_ledger_safety_and_duplicate_submission_blocking():
     for forbidden in (
         "assignment",
         "count_term",
+        "ok_count",
+        "require_count_match",
         "match_score",
         "matching",
         "comparison",
@@ -308,6 +320,7 @@ def test_public_harness_ledger_safety_and_duplicate_submission_blocking():
     ):
         assert forbidden not in sub1_str
     assert sub1["success_details"]["ok_rms"] is True
+    assert feedback.private_history[0]["success_details"]["ok_count"] is False
     assert calls[0]["noise_jitter_ms"] == pytest.approx(NATIVE_JITTER_FLOOR_MS)
     assert len(calls) == 1
     assert len(feedback.private_history) == 1
@@ -319,11 +332,21 @@ def test_public_harness_ledger_safety_and_duplicate_submission_blocking():
 
 
 def test_client_security_accounting_nonfinite_args_and_resume_fingerprint(tmp_path, monkeypatch):
-    # 1. Real credentials over cleartext HTTP or remote HTTP must be rejected before any network call
+    # 1. Real credentials over cleartext HTTP, remote HTTP, or embedded URL userinfo must be rejected
     with pytest.raises(ValueError, match="cleartext HTTP"):
         OpenAICompatibleClient("http://127.0.0.1:10035/v1", "m", "sk-real-secret", 42, time.monotonic() + 60, 10000)
     with pytest.raises(ValueError, match="cleartext HTTP"):
         OpenAICompatibleClient("http://example.com/v1", "m", "token-local", 42, time.monotonic() + 60, 10000)
+    with pytest.raises(ValueError, match="embedded userinfo"):
+        OpenAICompatibleClient(
+            "http://user:secret@127.0.0.1:10035/v1", "m", "token-local", 42, time.monotonic() + 60, 10000
+        )
+    with pytest.raises(ValueError, match="embedded userinfo"):
+        OpenAICompatibleClient(
+            "https://user:secret@example.com/v1", "m", "sk-real-secret", 42, time.monotonic() + 60, 10000
+        )
+    assert _normalize_endpoint_id("https://Example.COM:443/v1/") == "https://example.com/v1"
+    assert _normalize_endpoint_id("http://user:pw@127.0.0.1:10035/v1/") == "http://127.0.0.1:10035/v1"
     # HTTPS with real key and loopback HTTP with dummy key are allowed
     OpenAICompatibleClient("https://example.com/v1", "m", "sk-real-secret", 42, time.monotonic() + 60, 10000)
     client = OpenAICompatibleClient("http://127.0.0.1:10035/v1", "m", "token-local", 42, time.monotonic() + 60, 5000)
@@ -406,7 +429,7 @@ def test_client_security_accounting_nonfinite_args_and_resume_fingerprint(tmp_pa
     )
     assert res_fail["stop_reason"] == "setup_failure"
     assert res_fail["native_success"] is False
-    # Reusing the same output_dir with a different model or seed must raise ValueError
+    # Reusing the same output_dir with a different seed OR different --base-url must raise ValueError
     with pytest.raises(ValueError, match="does not match the requested run configuration"):
         run_episode(
             task_meta=missing_task_meta,
@@ -418,6 +441,191 @@ def test_client_security_accounting_nonfinite_args_and_resume_fingerprint(tmp_pa
             api_key="token-local",
             solver_pool=pool,
         )
+    with pytest.raises(ValueError, match="does not match the requested run configuration"):
+        run_episode(
+            task_meta=missing_task_meta,
+            run_idx=0,
+            seed=42,
+            output_dir=tmp_path,
+            base_url="http://127.0.0.1:10036/v1",
+            model="model-a",
+            api_key="token-local",
+            solver_pool=pool,
+        )
+
+    # 5. Interrupted attempt without result.json must have its stale jsonl logs cleared on retry
+    partial_ep_dir = tmp_path / "episodes" / "run1" / "broken_task"
+    partial_ep_dir.mkdir(parents=True, exist_ok=True)
+    stale_events = partial_ep_dir / "tool_events.jsonl"
+    stale_gpu = partial_ep_dir / "gpu_calls.jsonl"
+    stale_events.write_text('{"stale": true}\n', encoding="utf-8")
+    stale_gpu.write_text('{"stale_gpu": true}\n', encoding="utf-8")
+    run_episode(
+        task_meta=missing_task_meta,
+        run_idx=1,
+        seed=42,
+        output_dir=tmp_path,
+        base_url="http://127.0.0.1:10035/v1",
+        model="model-a",
+        api_key="token-local",
+        solver_pool=pool,
+    )
+    assert not stale_events.exists()
+    assert not stale_gpu.exists()
+
+    # 6. discover_tasks retains malformed JSON files as setup-failure tasks without aborting readable tasks
+    monkeypatch.setitem(sys.modules, "rebound", types.ModuleType("rebound"))
+    sg_checkout = tmp_path / "sg_repo"
+    synth_dir = sg_checkout / "stargazer" / "Stargazer_synthetic_task"
+    real_dir = sg_checkout / "stargazer" / "Stargazer_real_data_task"
+    synth_dir.mkdir(parents=True)
+    real_dir.mkdir(parents=True)
+    (synth_dir / "seed1_diff5.json").write_text('{"task_id": "seed1_diff5", "truth_difficulty": 5', encoding="utf-8")
+    (real_dir / "real_01.json").write_text('{"task_id": "real_01"}', encoding="utf-8")
+    discovered = discover_tasks(sg_checkout)
+    by_id = {t["task_id"]: t for t in discovered}
+    assert set(by_id) == {"seed1_diff5", "real_01"}
+    assert by_id["seed1_diff5"]["tier"] == "medium"
+    assert "discovery_error" in by_id["seed1_diff5"]
+    malformed_res = run_episode(
+        task_meta=by_id["seed1_diff5"],
+        run_idx=0,
+        seed=42,
+        output_dir=tmp_path / "malformed_out",
+        base_url="http://127.0.0.1:10035/v1",
+        model="model-a",
+        api_key="token-local",
+        solver_pool=pool,
+    )
+    assert malformed_res["stop_reason"] == "setup_failure"
+    assert malformed_res["native_success"] is False
+
+    # 7. A submission finishing at or after client.deadline must not count as native_success or strict_success
+    fake_bank_mod = types.ModuleType("stargazer.bank")
+    fake_env_mod = types.ModuleType("stargazer.env")
+    mock_env = _mock_environment(max_steps=3)
+
+    class FakeTaskBank:
+        def __init__(self, _folder):
+            pass
+
+        def load_task(self, _case):
+            return mock_env.task
+
+    fake_bank_mod.TaskBank = FakeTaskBank
+    fake_env_mod.RvEnv = lambda task, submission_mode, max_steps: mock_env
+    monkeypatch.setitem(sys.modules, "stargazer.bank", fake_bank_mod)
+    monkeypatch.setitem(sys.modules, "stargazer.env", fake_env_mod)
+
+    valid_task_file = tmp_path / "valid_task.json"
+    valid_task_file.write_text('{"task_id": "valid_task", "truth_difficulty": 1}', encoding="utf-8")
+    valid_meta = {"task_id": "valid_task", "tier": "easy", "task_file": valid_task_file}
+
+    import cunls_stargazer.evaluate as eval_mod
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(eval_mod.time, "monotonic", lambda: clock["now"])
+
+    class SlowWinningFeedback(SafeSubmissionFeedback):
+        def __init__(self):
+            def _exec(payload, environment, obs, max_planets):
+                # Advance monotonic clock past easy-tier 600s deadline during submission execution
+                clock["now"] = 1605.0
+                win = {
+                    "done": True,
+                    "success": True,
+                    "success_details": {"ok_rms": True, "ok_delta_bic": True, "ok_match": True, "ok_count": True},
+                }
+                info = {
+                    "success": True,
+                    "success_details": win["success_details"],
+                    "metrics": {"matching": {"assignment": {"pairs": [[0, 0, 0.01]]}}},
+                }
+                return json.dumps(win), obs, 1.0, True, info
+
+            super().__init__(executor=_exec)
+
+    monkeypatch.setattr(eval_mod, "SafeSubmissionFeedback", SlowWinningFeedback)
+
+    def fake_post_submit(self, payload, effective_deadline):
+        return {
+            "id": "chatcmpl-sub",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "model-a",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "submit_planetary_system",
+                                    "arguments": '{"fit_id": "public-null-0"}',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+        }
+
+    monkeypatch.setattr(OpenAICompatibleClient, "_post_json_with_deadline", fake_post_submit)
+    late_res = run_episode(
+        task_meta=valid_meta,
+        run_idx=0,
+        seed=42,
+        output_dir=tmp_path / "late_out",
+        base_url="http://127.0.0.1:10035/v1",
+        model="model-a",
+        api_key="token-local",
+        solver_pool=pool,
+    )
+    assert late_res["stop_reason"] == "max_execution_time"
+    assert late_res["native_success"] is False
+    assert late_res["strict_success"] is False
+
+    # Conversely, a submission completing before client.deadline still counts as native_success and strict_success
+    clock["now"] = 1000.0
+
+    class InTimeWinningFeedback(SafeSubmissionFeedback):
+        def __init__(self):
+            def _exec(payload, environment, obs, max_planets):
+                clock["now"] = 1100.0  # Well before easy-tier 1600.0 deadline
+                win = {
+                    "done": True,
+                    "success": True,
+                    "success_details": {"ok_rms": True, "ok_delta_bic": True, "ok_match": True, "ok_count": True},
+                }
+                info = {
+                    "success": True,
+                    "success_details": win["success_details"],
+                    "metrics": {"matching": {"assignment": {"pairs": [[0, 0, 0.01]]}}},
+                }
+                return json.dumps(win), obs, 1.0, True, info
+
+            super().__init__(executor=_exec)
+
+    monkeypatch.setattr(eval_mod, "SafeSubmissionFeedback", InTimeWinningFeedback)
+    ontime_res = run_episode(
+        task_meta=valid_meta,
+        run_idx=0,
+        seed=42,
+        output_dir=tmp_path / "ontime_out",
+        base_url="http://127.0.0.1:10035/v1",
+        model="model-a",
+        api_key="token-local",
+        solver_pool=pool,
+    )
+    assert ontime_res["stop_reason"] == "env_done"
+    assert ontime_res["native_success"] is True
+    assert ontime_res["strict_success"] is True
 
 
 def test_solver_input_validation_and_public_feedback_allowlist_without_gpu():
@@ -426,23 +634,39 @@ def test_solver_input_validation_and_public_feedback_allowlist_without_gpu():
     s = np.ones_like(t)
     q = np.array([encode_planet(5.0, 2.0, 0.1, 0.2, 0.3) + [0.0]], dtype=float)
 
-    # Pre-upload validation runs before wp.ScopedDevice, so invalid shapes/indices fail fast even without CUDA
+    # Pre-upload validation runs before wp.ScopedDevice and before RVSolverPool casts/hashes layouts
     with pytest.raises(ValueError, match="instrument index out of range"):
         RVBatchSolver(q, t, y, s, np.ones(len(t), dtype=int), 1, 1, 0.0)
     with pytest.raises(ValueError, match="integer indices"):
         RVBatchSolver(q, t, y, s, np.zeros(len(t), dtype=float), 1, 1, 0.0)
+    with pytest.raises(ValueError, match="finite float32 reciprocal"):
+        RVBatchSolver(q, t, y, np.full(len(t), 1e-39), np.zeros(len(t), dtype=int), 1, 1, 0.0)
+    pool_cpu = RVSolverPool(device=0)
+    with pytest.raises(ValueError, match="integer indices"):
+        pool_cpu.solve(q, t, y, s, np.full(len(t), 0.5, dtype=float), 1, 1, 0.0)
+    with pytest.raises(ValueError, match="instrument index out of range"):
+        pool_cpu.solve(q, t, y, s, np.ones(len(t), dtype=int), 1, 1, 0.0)
+    with pytest.raises(ValueError, match="finite float32 reciprocal"):
+        pool_cpu.solve(q, t, y, np.full(len(t), 1e-39), np.zeros(len(t), dtype=int), 1, 1, 0.0)
     with pytest.raises(ValueError, match="matching shapes"):
         RVBatchSolver(q, t, y[:-1], s, np.zeros(len(t), dtype=int), 1, 1, 0.0)
     with pytest.raises(ValueError, match="strictly positive"):
         RVBatchSolver(q, t, y, np.zeros(len(t)), np.zeros(len(t), dtype=int), 1, 1, 0.0)
 
-    # Strict public_feedback allowlist drops comparison, matching, count/match, reward, and non-JSON text
+    # Strict public_feedback allowlist drops ok_count, comparison, matching, count/match, reward, and non-JSON text
     leaked_payload = json.dumps(
         {
             "reward": 0.91,
             "done": False,
             "success": False,
-            "success_details": {"ok_rms": True, "ok_match": False, "match_score": 0.88, "count_term": -0.1},
+            "success_details": {
+                "ok_rms": True,
+                "ok_match": False,
+                "ok_count": True,
+                "require_count_match": True,
+                "match_score": 0.88,
+                "count_term": -0.1,
+            },
             "components": {"likelihood": -1.0, "delta_bic": 5.0, "neg_rms": -0.8, "match": 0.88, "count": -0.1},
             "residuals": {"rms": 0.8, "mae": 0.6},
             "matching": {"score": 0.88, "assignment": {"pairs": [[0, 0, 0.02]]}},
@@ -452,7 +676,17 @@ def test_solver_input_validation_and_public_feedback_allowlist_without_gpu():
     )
     sanitized = public_feedback(json.loads(leaked_payload))
     sanitized_text = json.dumps(sanitized)
-    for forbidden in ("reward", "matching", "comparison", "matched_pairs", "match_score", "count_term", "extra_secret"):
+    for forbidden in (
+        "reward",
+        "ok_count",
+        "require_count_match",
+        "matching",
+        "comparison",
+        "matched_pairs",
+        "match_score",
+        "count_term",
+        "extra_secret",
+    ):
         assert forbidden not in sanitized_text
     assert sanitized["success_details"] == {"ok_rms": True, "ok_match": False}
     assert set(sanitized["components"]) == {"likelihood", "delta_bic", "neg_rms"}

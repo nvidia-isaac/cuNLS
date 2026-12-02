@@ -200,6 +200,72 @@ def _rv_kepler_kernel(
                 jacobians[item, 0, idx] = 0.0
 
 
+def _validate_observation_inputs(
+    times: np.ndarray,
+    y: np.ndarray,
+    sigma: np.ndarray,
+    instruments: np.ndarray,
+    n_instruments: int,
+    epoch: float,
+    caller: str,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate observation arrays before casting instrument indices, hashing layouts, or uploading to GPU."""
+    t_arr = np.asarray(times, dtype=np.float64)
+    y_f64 = np.asarray(y, dtype=np.float64)
+    s_f64 = np.asarray(sigma, dtype=np.float64)
+    raw_inst = np.asarray(instruments)
+    if raw_inst.dtype.kind not in ("i", "u"):
+        raise ValueError(
+            f"{caller}: instruments must contain integer indices (got dtype {raw_inst.dtype}). "
+            "Fix: pass 1D integer indices in [0, n_instruments)."
+        )
+    if (
+        t_arr.ndim != 1
+        or t_arr.size < 1
+        or y_f64.shape != t_arr.shape
+        or s_f64.shape != t_arr.shape
+        or raw_inst.shape != t_arr.shape
+    ):
+        raise ValueError(
+            f"{caller}: observation arrays must be nonempty 1D arrays with matching shapes "
+            f"(got times={t_arr.shape}, y={y_f64.shape}, sigma={s_f64.shape}, instruments={raw_inst.shape}). "
+            "Fix: pass matching 1D arrays with at least one observation."
+        )
+    with np.errstate(over="ignore"):
+        y_f32 = y_f64.astype(np.float32)
+        s_f32 = s_f64.astype(np.float32)
+    if (
+        not np.isfinite(t_arr).all()
+        or not np.isfinite(y_f64).all()
+        or not np.isfinite(y_f32).all()
+        or not np.isfinite(s_f64).all()
+        or not np.isfinite(s_f32).all()
+        or (s_f64 <= 0.0).any()
+        or (s_f32 <= 0.0).any()
+        or not np.isfinite(float(epoch))
+    ):
+        raise ValueError(
+            f"{caller}: times, y, sigma, and epoch must be finite with sigma > 0. "
+            "Fix: filter non-finite observations and ensure strictly positive uncertainties."
+        )
+    with np.errstate(divide="ignore", over="ignore"):
+        inv_s_f32 = np.float32(1.0) / s_f32
+    if not np.isfinite(inv_s_f32).all():
+        raise ValueError(
+            f"{caller}: sigma contains values too small for a finite float32 reciprocal "
+            f"(min sigma={float(s_f64.min()):.3e}). "
+            "Fix: pass uncertainties whose reciprocal 1/sigma is finite in float32 (>= ~1e-38)."
+        )
+    if int(n_instruments) < 1 or (raw_inst < 0).any() or (raw_inst >= int(n_instruments)).any():
+        raise ValueError(
+            f"{caller}: instrument index out of range [0, {n_instruments}) "
+            f"(got min={int(raw_inst.min())}, max={int(raw_inst.max())}). "
+            "Fix: remap instrument indices into [0, n_instruments)."
+        )
+    inst_arr = raw_inst.astype(np.int32, copy=False)
+    return t_arr, y_f64, s_f64, inst_arr
+
+
 class RVBatchSolver:
     """Reusable GPU Levenberg-Marquardt solver for one dataset and (batch_size, n_planets) layout."""
 
@@ -234,45 +300,11 @@ class RVBatchSolver:
                 f"RVBatchSolver: state dimension mismatch (got {self.dim}, expected {expected_dim})."
             )
 
-        t_arr = np.asarray(times, dtype=np.float64)
-        y_arr = np.asarray(y, dtype=np.float32)
-        s_arr = np.asarray(sigma, dtype=np.float32)
-        raw_inst = np.asarray(instruments)
-        if raw_inst.dtype.kind not in ("i", "u"):
-            raise ValueError(
-                f"RVBatchSolver.__init__: instruments must contain integer indices (got dtype {raw_inst.dtype}). "
-                "Fix: pass 1D integer indices in [0, n_instruments)."
-            )
-        inst_arr = raw_inst.astype(np.int32, copy=False)
-        if (
-            t_arr.ndim != 1
-            or t_arr.size < 1
-            or y_arr.shape != t_arr.shape
-            or s_arr.shape != t_arr.shape
-            or inst_arr.shape != t_arr.shape
-        ):
-            raise ValueError(
-                "RVBatchSolver.__init__: observation arrays must be nonempty 1D arrays with matching shapes "
-                f"(got times={t_arr.shape}, y={y_arr.shape}, sigma={s_arr.shape}, instruments={inst_arr.shape}). "
-                "Fix: pass matching 1D arrays with at least one observation."
-            )
-        if (
-            not np.isfinite(t_arr).all()
-            or not np.isfinite(y_arr).all()
-            or not np.isfinite(s_arr).all()
-            or (s_arr <= 0.0).any()
-            or not np.isfinite(float(epoch))
-        ):
-            raise ValueError(
-                "RVBatchSolver.__init__: times, y, sigma, and epoch must be finite with sigma > 0. "
-                "Fix: filter non-finite observations and ensure strictly positive uncertainties."
-            )
-        if (raw_inst < 0).any() or (raw_inst >= n_instruments).any():
-            raise ValueError(
-                f"RVBatchSolver.__init__: instrument index out of range [0, {n_instruments}) "
-                f"(got min={int(raw_inst.min())}, max={int(raw_inst.max())}). "
-                "Fix: remap instrument indices into [0, n_instruments)."
-            )
+        t_arr, y_f64, s_f64, inst_arr = _validate_observation_inputs(
+            times, y, sigma, instruments, n_instruments, epoch, caller="RVBatchSolver.__init__"
+        )
+        y_arr = y_f64.astype(np.float32)
+        s_arr = s_f64.astype(np.float32)
         self.n_obs = int(len(t_arr))
         self.n_planets = int(n_planets)
         self.n_instruments = int(n_instruments)
@@ -281,6 +313,11 @@ class RVBatchSolver:
         self.max_iterations = int(max_iterations)
 
         dt_arr = (t_arr - float(epoch)).astype(np.float32)
+        if not np.isfinite(dt_arr).all():
+            raise ValueError(
+                "RVBatchSolver.__init__: (times - epoch) overflowed float32. "
+                "Fix: pass finite observation times and reference epoch within float32 range."
+            )
         total_factors = self.batch_size * self.n_obs
 
         with wp.ScopedDevice(self.wp_device):
@@ -411,11 +448,15 @@ class RVSolverPool:
         epoch: float,
     ) -> Dict[str, Any]:
         """Solve a multi-start candidate batch, reusing cached GPU factor graphs when shapes match."""
+        if not (0 <= n_planets <= 7 and 1 <= n_instruments <= 6):
+            raise ValueError(
+                f"RVSolverPool.solve: unsupported model dimensions (got n_planets={n_planets}, "
+                "n_instruments={n_instruments}; expected 0..7 planets and 1..6 instruments)."
+            )
         init_arr = np.asarray(initial, dtype=np.float64)
-        t_arr = np.asarray(times, dtype=np.float64)
-        y_arr = np.asarray(y, dtype=np.float64)
-        s_arr = np.asarray(sigma, dtype=np.float64)
-        inst_arr = np.asarray(instruments, dtype=np.int32)
+        t_arr, y_arr, s_arr, inst_arr = _validate_observation_inputs(
+            times, y, sigma, instruments, n_instruments, epoch, caller="RVSolverPool.solve"
+        )
 
         layout_hash = hashlib.sha256(
             json.dumps([list(init_arr.shape), int(n_planets), int(n_instruments), float(epoch)]).encode()

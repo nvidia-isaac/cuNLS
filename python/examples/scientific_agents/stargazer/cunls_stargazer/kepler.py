@@ -35,19 +35,25 @@ def eccentric_disk(u: float, v: float) -> Tuple[np.ndarray, np.ndarray]:
     Returns both the 2-vector (h, k) and its 2x2 Jacobian d(h, k) / d(u, v).
     Uses a fourth-order Taylor series near the origin (r < 1e-5) to avoid removable 0/0 division.
     """
-    radius = math.hypot(u, v)
-    if radius < 1e-5:
-        r2 = radius * radius
-        factor = ECC_MAX * (1.0 - r2 / 3.0 + 2.0 * r2 * r2 / 15.0)
-        derivative = ECC_MAX * (-2.0 / 3.0 + 8.0 * r2 / 15.0)
-        z = np.array([u, v], dtype=float)
-        jac = factor * np.eye(2) + derivative * np.outer(z, z)
-        return factor * z, jac
+    scale = max(abs(u), abs(v))
+    if scale < 1e-5:
+        radius = math.hypot(u, v)
+        if radius < 1e-5:
+            r2 = radius * radius
+            factor = ECC_MAX * (1.0 - r2 / 3.0 + 2.0 * r2 * r2 / 15.0)
+            derivative = ECC_MAX * (-2.0 / 3.0 + 8.0 * r2 / 15.0)
+            z = np.array([u, v], dtype=float)
+            jac = factor * np.eye(2) + derivative * np.outer(z, z)
+            return factor * z, jac
 
+    su = u / scale
+    sv = v / scale
+    norm_s = math.hypot(su, sv)
+    unit = np.array([su / norm_s, sv / norm_s], dtype=float)
+    radius = scale * norm_s
     t = math.tanh(radius)
-    factor = ECC_MAX * t / radius
+    factor = 0.0 if math.isinf(radius) else ECC_MAX * t / radius
     radial_deriv = ECC_MAX * (1.0 - t * t)
-    unit = np.array([u / radius, v / radius], dtype=float)
     jac = factor * np.eye(2) + (radial_deriv - factor) * np.outer(unit, unit)
     return (ECC_MAX * t) * unit, jac
 
@@ -319,24 +325,26 @@ def period_peaks(
             "expected 0 < min_period < max_period)."
         )
 
+    min_freq = 1.0 / upper
+    max_freq = 1.0 / float(min_period)
     with np.errstate(divide="ignore", invalid="ignore"):
         frequency, power = LombScargle(t_arr, y_arr, s_arr).autopower(
-            minimum_frequency=1.0 / upper,
-            maximum_frequency=1.0 / float(min_period),
+            minimum_frequency=min_freq,
+            maximum_frequency=max_freq,
             samples_per_peak=8,
         )
-    valid = (frequency > 0.0) & np.isfinite(frequency) & np.isfinite(power)
+    valid = (
+        (frequency >= min_freq)
+        & (frequency <= max_freq)
+        & np.isfinite(frequency)
+        & np.isfinite(power)
+    )
     frequency = frequency[valid]
     power = power[valid]
-    if frequency.size == 0:
-        return []
-
-    periods = 1.0 / frequency
-    in_bounds = (periods >= float(min_period)) & (periods <= upper)
-    periods = periods[in_bounds]
-    power = power[in_bounds]
     if power.size == 0:
         return []
+
+    periods = np.clip(1.0 / frequency, float(min_period), upper)
 
     if power.size == 1:
         local_max = np.array([0], dtype=int)

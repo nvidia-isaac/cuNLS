@@ -38,14 +38,12 @@ _PUBLIC_SUCCESS_DETAIL_KEYS = (
     "ok_delta_bic",
     "ok_rms",
     "ok_match",
-    "ok_count",
     "delta_bic_per_point",
     "rms_ms",
     "median_sigma_ms",
     "min_delta_bic_per_point",
     "max_rms_ms",
     "min_match_score",
-    "require_count_match",
 )
 _PUBLIC_COMPONENT_KEYS = ("likelihood", "delta_bic", "neg_rms")
 _PUBLIC_RESIDUAL_KEYS = ("rms", "mae")
@@ -265,8 +263,7 @@ class SafeSubmissionFeedback:
             except json.JSONDecodeError:
                 sanitized = {"rejected": True, "errors": ["Plan rejected by semantic validator."]}
         elif isinstance(text, str) and text.startswith(self._FORMAT_PREFIX):
-            first_line = text.splitlines()[0][:240]
-            sanitized = {"rejected": True, "errors": [first_line]}
+            sanitized = {"rejected": True, "errors": ["Plan rejected due to invalid submission format."]}
         else:
             sanitized = {
                 "done": bool(done),

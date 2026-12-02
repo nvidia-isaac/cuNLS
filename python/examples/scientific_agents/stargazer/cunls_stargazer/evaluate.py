@@ -28,6 +28,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -81,6 +82,18 @@ def _infer_tier(task_id: str, raw_json: Dict[str, Any]) -> str:
     return "hard"
 
 
+def _infer_tier_from_stem(stem: str, is_real_folder: bool = False) -> str:
+    if is_real_folder or stem.startswith("real_"):
+        return "real"
+    match = re.search(r"diff(\d+)", stem)
+    diff = int(match.group(1)) if match else 0
+    if diff <= 2:
+        return "easy"
+    if diff <= 6:
+        return "medium"
+    return "hard"
+
+
 def _is_loopback_host(hostname: Optional[str]) -> bool:
     if not hostname:
         return False
@@ -94,13 +107,18 @@ def _is_loopback_host(hostname: Optional[str]) -> bool:
 
 
 def _validate_endpoint_security(base_url: str, api_key: str) -> None:
-    """Require HTTPS for real credentials or remote hosts; allow HTTP only on loopback with a dummy/empty key."""
+    """Require HTTPS for real credentials or remote hosts; reject embedded URL credentials unconditionally."""
     parsed = urllib.parse.urlsplit(base_url)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(
             f"OpenAICompatibleClient: invalid base_url {base_url!r} (expected http(s)://host[:port]/...). "
             "Fix: pass a valid HTTPS endpoint or loopback HTTP URL."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            "OpenAICompatibleClient: embedded userinfo credentials in base_url are not allowed. "
+            "Fix: remove user:password@ from --base-url and pass credentials via --api-key or OPENAI_API_KEY."
         )
     key_norm = (api_key or "").strip().lower()
     is_dummy_key = key_norm in _DUMMY_API_KEYS
@@ -115,12 +133,28 @@ def _validate_endpoint_security(base_url: str, api_key: str) -> None:
     )
 
 
+def _normalize_endpoint_id(base_url: str) -> str:
+    """Return a canonical, credential-free scheme://host[:port]/path identifier for fingerprinting."""
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    host_fmt = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = 80 if scheme == "http" else (443 if scheme == "https" else None)
+    netloc = f"{host_fmt}:{port}" if (port is not None and port != default_port) else host_fmt
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
 def _reject_nonfinite_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant '{token}' is not allowed in tool arguments.")
 
 
 def discover_tasks(stargazer_root: Path) -> List[Dict[str, Any]]:
-    """Discover all synthetic and real benchmark tasks from a Stargazer repository checkout."""
+    """Discover all synthetic and real benchmark tasks, retaining malformed files for setup-failure accounting."""
     try:
         import rebound  # noqa: F401
     except ImportError as exc:
@@ -141,17 +175,32 @@ def discover_tasks(stargazer_root: Path) -> List[Dict[str, Any]]:
         )
 
     entries: List[Dict[str, Any]] = []
-    for folder in (synth_dir, real_dir):
+    seen_ids: set[str] = set()
+    for folder, is_real in ((synth_dir, False), (real_dir, True)):
         for path in sorted(folder.glob("*.json")):
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            task_id = raw.get("task_id", path.stem)
-            entries.append(
-                {
-                    "task_id": task_id,
-                    "tier": _infer_tier(task_id, raw),
-                    "task_file": path,
-                }
-            )
+            discovery_error: Optional[str] = None
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError(f"Expected JSON object in {path.name}, got {type(raw).__name__}.")
+                raw_id = raw.get("task_id")
+                task_id = str(raw_id).strip() if isinstance(raw_id, str) and raw_id.strip() else path.stem
+                tier = _infer_tier(task_id, raw)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                task_id = path.stem
+                tier = _infer_tier_from_stem(path.stem, is_real_folder=is_real)
+                discovery_error = f"{type(exc).__name__}: {exc}"
+            if task_id in seen_ids:
+                task_id = f"{folder.name}__{path.stem}"
+            seen_ids.add(task_id)
+            entry: Dict[str, Any] = {
+                "task_id": task_id,
+                "tier": tier,
+                "task_file": path,
+            }
+            if discovery_error is not None:
+                entry["discovery_error"] = discovery_error
+            entries.append(entry)
     return entries
 
 
@@ -168,6 +217,7 @@ class OpenAICompatibleClient:
 
     CONNECT_TIMEOUT_SECONDS = 10.0
     READ_INACTIVITY_TIMEOUT_SECONDS = 180.0
+    MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
     def __init__(
         self,
@@ -255,10 +305,16 @@ class OpenAICompatibleClient:
             response.raise_for_status()
 
             chunks: List[bytes] = []
+            buffered_bytes = 0
             for chunk in response.iter_content(chunk_size=65536):
                 if deadline_tripped.is_set() or time.monotonic() >= effective_deadline:
                     raise EpisodeBudgetExceeded("max_execution_time")
                 if chunk:
+                    buffered_bytes += len(chunk)
+                    if buffered_bytes > self.MAX_RESPONSE_BYTES:
+                        raise RuntimeError(
+                            f"OpenAICompatibleClient.create: response exceeded {self.MAX_RESPONSE_BYTES} bytes."
+                        )
                     chunks.append(chunk)
             if deadline_tripped.is_set() or time.monotonic() >= effective_deadline:
                 raise EpisodeBudgetExceeded("max_execution_time")
@@ -374,6 +430,7 @@ def _build_episode_fingerprint(
     task_sha256: str,
     run_idx: int,
     seed: int,
+    base_url: str,
     model: str,
     adequacy_guidance: bool,
     temperature: float = 0.1,
@@ -383,6 +440,7 @@ def _build_episode_fingerprint(
 ) -> Tuple[str, Dict[str, Any]]:
     spec: Dict[str, Any] = {
         "harness": HARNESS_NAME,
+        "endpoint": _normalize_endpoint_id(base_url),
         "model": model,
         "run": int(run_idx),
         "seed": int(seed),
@@ -415,6 +473,7 @@ def run_episode(
     adequacy_guidance: bool = True,
 ) -> Dict[str, Any]:
     """Execute a single Stargazer episode and record public traces + offline verification."""
+    _validate_endpoint_security(base_url, api_key)
     case = str(task_meta["task_id"])
     tier = str(task_meta["tier"])
     task_file = Path(task_meta["task_file"])
@@ -432,6 +491,7 @@ def run_episode(
         task_sha256=task_sha256,
         run_idx=run_idx,
         seed=seed,
+        base_url=base_url,
         model=model,
         adequacy_guidance=adequacy_guidance,
     )
@@ -441,7 +501,7 @@ def run_episode(
         if existing.get("config_fingerprint") != fingerprint:
             raise ValueError(
                 f"run_episode: existing episode result at {result_path} does not match the requested "
-                "run configuration (model, seed, task contents, or harness options differ). "
+                "run configuration (endpoint, model, seed, task contents, or harness options differ). "
                 "Fix: pass a new --output directory or remove stale episode directories before re-running."
             )
         if existing.get("error") is None and existing.get("stop_reason") not in {
@@ -450,7 +510,18 @@ def run_episode(
             "usage_accounting_error",
         }:
             return existing
-        for stale_name in ("result.json", "tool_events.jsonl", "gpu_calls.jsonl", "trace.json", "private_verification.json"):
+
+    # Always clear any partial or failed per-attempt artifacts before starting a fresh attempt,
+    # including interrupted attempts that wrote event logs without reaching result.json.
+    if ep_dir.exists():
+        for stale_name in (
+            "result.json",
+            "tool_events.jsonl",
+            "gpu_calls.jsonl",
+            "trace.json",
+            "private_verification.json",
+            "public_observation.json",
+        ):
             stale_file = ep_dir / stale_name
             if stale_file.exists():
                 stale_file.unlink()
@@ -463,6 +534,8 @@ def run_episode(
         from stargazer.bank import TaskBank
         from stargazer.env import RvEnv
 
+        if task_meta.get("discovery_error"):
+            raise ValueError(f"Malformed task file {task_file}: {task_meta['discovery_error']}")
         if task_sha256 == "unreadable":
             raise FileNotFoundError(f"Task file {task_file} could not be read.")
         task = TaskBank(str(task_file.parent)).load_task(case)
@@ -568,6 +641,7 @@ def run_episode(
                     "remaining_issued_tools": MAX_ISSUED_TOOLS - client.issued_tools,
                     "remaining_tokens": max(0, tokens - sum(client.usage.values())),
                 }
+                prev_sub_count = len(feedback.private_history)
                 try:
                     raw_args = (
                         json.loads(call.function.arguments, parse_constant=_reject_nonfinite_json_constant)
@@ -578,6 +652,9 @@ def run_episode(
                 except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
                     harness.last_arguments = None
                     tool_result = {"error": f"{type(exc).__name__}: {exc}"}
+                finished_after_deadline = time.monotonic() >= client.deadline
+                for sub_entry in feedback.private_history[prev_sub_count:]:
+                    sub_entry["completed_before_deadline"] = not finished_after_deadline
                 invalid_actions += int(bool(tool_result.get("error")))
 
                 messages.append(
@@ -600,6 +677,9 @@ def run_episode(
                         )
                         + "\n"
                     )
+                if finished_after_deadline:
+                    stop_reason = "max_execution_time"
+                    break
                 if harness.done:
                     break
             if stop_reason is not None:
@@ -635,8 +715,11 @@ def run_episode(
     )
 
     n_truth = len(environment.task.config.planets)
+    in_time_submissions = [
+        sub for sub in feedback.private_history if sub.get("completed_before_deadline", True)
+    ]
     strict_passes: List[bool] = []
-    for sub in feedback.private_history:
+    for sub in in_time_submissions:
         pairs = (((sub.get("metrics") or {}).get("matching") or {}).get("assignment") or {}).get("pairs", [])
         strict_score = (
             sum(math.exp(-float(pair[2])) for pair in pairs) / n_truth if n_truth > 0 else 1.0
@@ -657,7 +740,7 @@ def run_episode(
         "seed": seed,
         "task_id": case,
         "tier": tier,
-        "native_success": any(bool(r.get("success")) for r in feedback.private_history),
+        "native_success": any(bool(r.get("success")) for r in in_time_submissions),
         "strict_success": any(strict_passes),
         "native_env_done": harness.done,
         "submission_count": len(feedback.private_history),
