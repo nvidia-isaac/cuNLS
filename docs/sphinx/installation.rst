@@ -124,6 +124,8 @@ Notes
   for a static archive with bundled dependencies.
 - ``BUILD_TESTING`` is off by default.
 - ``ENABLE_PROFILING=ON`` adds NVTX support.
+- cuNLS's own targets compile with ``-Wall -Wextra`` (nvcc passes them to the
+  host compiler).
 - cuDSS is an **optional runtime dependency**. cunls never links against
   ``libcudss.so``; instead it loads it with ``dlopen()`` the first time
   ``SparseLinearSolverType::cuDSS`` is used (see ``cmake/AddCUDSS.cmake`` and

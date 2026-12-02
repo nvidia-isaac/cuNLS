@@ -22,7 +22,7 @@
 /**
  * @file lie_device.cuh
  * @brief Per-element device math shared by the batched math kernels
- * (cunls/math/*.cu) and the factor kernels that derive inverses / adjoints of
+ * (the .cu files in cunls/math/) and the factor kernels that derive inverses / adjoints of
  * their measurements inline. Header-inline: the library does not use
  * relocatable device code. Internal; not installed with the public headers.
  *

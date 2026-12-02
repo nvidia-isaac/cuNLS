@@ -111,7 +111,7 @@ void ExtractDiagonalAt(cudaStream_t stream, const CSRSparseMatrix &matrix,
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
-void MultiplyCSRByDenseVector(cudaStream_t stream, void *handle, const CSRSparseMatrix &matrix,
+void MultiplyCSRByDenseVector(cudaStream_t /*stream*/, void *handle, const CSRSparseMatrix &matrix,
                               int num_rows, int num_cols, int num_nonzeros, const dvector<float> &x,
                               dvector<float> &y, dvector<uint8_t> &buffer) {
   auto cusparse_handle = static_cast<cusparseHandle_t>(handle);

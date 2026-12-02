@@ -24,6 +24,13 @@ option(BUILD_SHARED_LIBS "Build shared library (OFF for static)" ON)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# Warnings for cuNLS's own targets (library, tests, bindings), not for the fetched dependencies.
+# nvcc reports its own warnings by default and passes -Wall -Wextra to the host compiler.
+set(CUNLS_WARNING_OPTIONS
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+  $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+
 find_package(CUDAToolkit REQUIRED)
 
 include(FetchContent)
@@ -267,6 +274,7 @@ if(BUILD_TESTING)
   if(CUNLS_BUILD_NUMERIC_DIFF_E2E_PERF_TEST)
     target_compile_definitions(nls_tests PRIVATE CUNLS_NUMERIC_DIFF_E2E_PERF_TEST)
   endif()
+  target_compile_options(nls_tests PRIVATE ${CUNLS_WARNING_OPTIONS})
 
   set_target_properties(nls_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"

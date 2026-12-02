@@ -27,6 +27,7 @@ target_include_directories(_pycunls_core PRIVATE
   ${PROJECT_SOURCE_DIR}
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
 )
+target_compile_options(_pycunls_core PRIVATE ${CUNLS_WARNING_OPTIONS})
 
 target_link_libraries(_pycunls_core PRIVATE cunls CUDA::cudart)
 

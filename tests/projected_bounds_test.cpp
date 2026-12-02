@@ -153,7 +153,9 @@ void SolveCoupledChains(int num_chains, JacobianMode jacobians, double tolerance
   const auto expected = Reference(num_chains, n, w, t, lo, hi, x0, constant);
   for (int i = 0; i < total; ++i) {
     EXPECT_GE(result[i], lo[i]) << "component " << i;
-    if (!constant[i]) EXPECT_LE(result[i], hi[i]) << "component " << i;
+    if (!constant[i]) {
+      EXPECT_LE(result[i], hi[i]) << "component " << i;
+    }
     EXPECT_NEAR(result[i], expected[i], tolerance) << "component " << i;
   }
   EXPECT_EQ(result[0], 3.f);  // constant, outside the box, untouched

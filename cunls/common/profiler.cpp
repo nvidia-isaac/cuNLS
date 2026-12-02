@@ -100,7 +100,7 @@ namespace internal {
  * @param name The name to display in the profiler for this range
  * @param color The color for this range (ARGB format, default is 0)
  */
-DomainRange::DomainRange(void *handle, const std::string &name, uint32_t color) {}
+DomainRange::DomainRange(void * /*handle*/, const std::string & /*name*/, uint32_t /*color*/) {}
 
 /**
  * @brief Destructor that pops the range from the domain stack
@@ -108,7 +108,7 @@ DomainRange::DomainRange(void *handle, const std::string &name, uint32_t color) 
 DomainRange::~DomainRange() {}
 }  // namespace internal
 
-ScopedRange::ScopedRange(const std::string &name) {}
+ScopedRange::ScopedRange(const std::string & /*name*/) {}
 
 /**
  * @brief Destructor that pops the range from the NVTX stack
@@ -119,7 +119,7 @@ ScopedRange::~ScopedRange() {}
  * @brief Constructs a new profiling domain with a random color
  * @param name The name of the domain (visible in profiling tools)
  */
-Domain::Domain(const std::string &name) {}
+Domain::Domain(const std::string & /*name*/) {}
 
 /**
  * @brief Destructor that destroys the NVTX domain

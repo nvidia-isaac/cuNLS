@@ -146,9 +146,9 @@ class SparseLinearSolver {
   virtual bool SupportsBlockStorage() const { return false; }
 
   /** @brief BSR counterpart of Initialize; only called when supported. */
-  virtual bool Initialize(cudaStream_t stream, const Problem &problem,
-                          const BSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-                          dvector<float> &result) {
+  virtual bool Initialize(cudaStream_t /*stream*/, const Problem & /*problem*/,
+                          const BSRSparseMatrix & /*spd_matrix*/, const dvector<float> & /*rhs*/,
+                          dvector<float> & /*result*/) {
     return false;
   }
 
@@ -189,7 +189,7 @@ class SparseLinearSolver {
    * BlockSparseCholeskySolver skips its panels whose rows are all idle
    * (factorization, updates and substitutions); the other backends ignore it.
    */
-  virtual void SetRowActivity(const int *row_active) {}
+  virtual void SetRowActivity(const int * /*row_active*/) {}
 
   /**
    * @brief The solver's storage of the matrix and the map from the values of

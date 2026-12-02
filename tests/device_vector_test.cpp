@@ -428,8 +428,9 @@ TEST_F(DeviceVectorTest, SelfMoveAssignment) {
   DeviceVector<float> vec(host_data);
   float *original_ptr = vec.data();
 
-  // Self move assignment (use std::move to silence warning)
-  vec = std::move(vec);
+  // Self move assignment, through a reference: GCC flags `vec = std::move(vec)` (-Wself-move).
+  DeviceVector<float> &same_vec = vec;
+  vec = std::move(same_vec);
 
   // Vector should be unchanged
   EXPECT_EQ(vec.size(), num_elements);

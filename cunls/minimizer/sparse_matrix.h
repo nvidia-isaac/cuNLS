@@ -46,7 +46,10 @@ void FindDiagonalPositions(cudaStream_t stream, const CSRSparseMatrix &matrix,
 void ExtractDiagonalAt(cudaStream_t stream, const CSRSparseMatrix &matrix,
                        const dvector<int> &positions, dvector<float> &diagonal);
 
-/** @brief y = A * x for scalar CSR storage (cuSPARSE SpMV; y is resized). */
+/**
+ * @brief y = A * x for scalar CSR storage (cuSPARSE SpMV; y is resized). The SpMV runs on the
+ * stream the cuSPARSE `handle` is bound to, which must be `stream`.
+ */
 void MultiplyCSRByDenseVector(cudaStream_t stream, void *handle, const CSRSparseMatrix &matrix,
                               int num_rows, int num_cols, int num_nonzeros, const dvector<float> &x,
                               dvector<float> &y, dvector<uint8_t> &buffer);

@@ -97,7 +97,7 @@ void MultiplyCSRMatrixByVector(const std::vector<int> &row_ptr, const std::vecto
  */
 void ExtractDiagonalCPU(const std::vector<int> &row_ptr, const std::vector<int> &col_idx,
                         const std::vector<float> &values, std::vector<float> &diagonal) {
-  size_t rows = row_ptr.size() - 1;
+  const int rows = static_cast<int>(row_ptr.size()) - 1;
 
   diagonal.clear();
   diagonal.resize(rows, 0);

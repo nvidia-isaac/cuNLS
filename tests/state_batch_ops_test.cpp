@@ -111,7 +111,7 @@ TEST_F(StateBatchOpsTest, Map) {
 
     num_reduced_states += tangent_size * (num_active_states - num_const_blocks);
 
-    for (int i = num_const_blocks * tangent_size; i < num_active_states * tangent_size; i++) {
+    for (size_t i = num_const_blocks * tangent_size; i < num_active_states * tangent_size; i++) {
       gt_map.push_back(N + i);
     }
     N += num_active_states * tangent_size;
@@ -123,7 +123,7 @@ TEST_F(StateBatchOpsTest, Map) {
   this->map_.CopyToHost(predicted_map.data(), predicted_map.size());
 
   // Check the mapping is right
-  for (int i = 0; i < num_reduced_states; i++) {
+  for (size_t i = 0; i < num_reduced_states; i++) {
     ASSERT_EQ(gt_map[i], predicted_map[i]);
   }
 }

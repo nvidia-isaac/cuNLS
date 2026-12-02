@@ -127,8 +127,8 @@ class InformationFactorBatch : public T::sized_layout {
   template <class... Args>
   InformationFactorBatch(const InformationMatrix *sqrt_information_matrices_ptr, size_t capacity,
                          Args &&...sized_factor_batch_args)
-      : sqrt_information_matrices_ptr_(sqrt_information_matrices_ptr),
-        factor_batch_(std::forward<Args>(sized_factor_batch_args)...) {
+      : factor_batch_(std::forward<Args>(sized_factor_batch_args)...),
+        sqrt_information_matrices_ptr_(sqrt_information_matrices_ptr) {
     if (capacity != factor_batch_.Capacity()) {
       std::stringstream ss;
       ss << "Capacity of the sqrt information matrices (" << capacity
