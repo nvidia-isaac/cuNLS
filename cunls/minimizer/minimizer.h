@@ -28,8 +28,6 @@
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/backward/backward.h"
-#include "cunls/minimizer/backward/implicit_gradient.h"
 #include "cunls/minimizer/linearization/linear_system.h"
 #include "cunls/minimizer/linearization/numeric_diff_jacobian.h"
 #include "cunls/minimizer/minimizer_state.h"
@@ -316,14 +314,6 @@ struct MinimizerOptions {
   bool disable_safety_checks = true;
 
   /**
-   * @brief μ of the backward pass's system (H + μ diag H) λ = x̄ (see
-   * Minimizer::Backward). 0 (default) gives the exact implicit gradient; a
-   * small positive value gives a gradient for problems whose H is singular at
-   * the solution (a gauge freedom), at the cost of a bias.
-   */
-  float backward_damping = 0.0f;
-
-  /**
    * @brief Global default Jacobian strategy for every residual batch.
    *
    * `kAnalytic` (default) uses each FactorBatch's own hand-derived Jacobian.
@@ -436,13 +426,45 @@ MinimizerSummary InnerMinimize(Minimizer &minimizer, cudaStream_t stream, Proble
                                const InnerSolve &inner);
 
 /**
- * @brief Minimizer::Backward on a system restricted by `restriction` (empty:
- * none), called once the system is built at the solution with the
- * steepest-descent right-hand side: AugmentedLagrangianMinimizer holds its
- * active bounds with it, so their sensitivity is zero.
+ * @brief A minimizer's linear system built at the solution of its last solve
+ * (internal): what SolutionGradient differentiates. Pointers into the
+ * minimizer, valid until its next call.
  */
-BackwardSummary InnerBackward(Minimizer &minimizer, cudaStream_t stream, const Problem &problem,
-                              const SystemRestriction &restriction);
+struct SolutionLinearization {
+  /// No free states: nothing to differentiate (the other fields are unset).
+  bool no_free_states = false;
+  /// MinimizerOptions::real_time: nothing may be read back.
+  bool real_time = false;
+  /// H at the solution, with the caller's restriction (mask) applied.
+  LinearSystem *system = nullptr;
+  /// S of ColumnScaling, or nullptr without column scaling.
+  const dvector<float> *column_scale = nullptr;
+  /// Scratch of the system's size (a right-hand side), overwritten.
+  dvector<float> *rhs = nullptr;
+  /// Scratch of the system's size (a solution), overwritten.
+  dvector<float> *step = nullptr;
+  /// The system's per-item Jacobian blocks (loss-corrected), residual batches concatenated.
+  const float *jacobians = nullptr;
+  /// The solution: the minimizer's copies of the states (their state pointers address them).
+  const MinimizerState *state = nullptr;
+  /// The subproblems; Termination() holds the last solve's reasons.
+  ProblemPartition *partition = nullptr;
+  /// Per residual batch: Jacobians in the system's evaluation order (analytic) or natural order.
+  std::vector<bool> analytic;
+};
+
+/**
+ * @brief Rebuilds `minimizer`'s linear system at the solution of its last
+ * Minimize(problem) (the problem's states) and applies `restriction` (empty:
+ * none) with the steepest-descent right-hand side, as an iteration would.
+ *
+ * @throws std::invalid_argument if the problem is not the one the minimizer
+ *         solved last (or its sizes changed), or `stream` is being captured
+ *         and the minimizer is not real time.
+ */
+SolutionLinearization LinearizeAtSolution(Minimizer &minimizer, cudaStream_t stream,
+                                          const Problem &problem,
+                                          const SystemRestriction &restriction);
 
 /**
  * @brief Whether `stream` is being captured into a CUDA graph (also an
@@ -624,69 +646,6 @@ class Minimizer {
   /** @brief Number of entries of SubproblemTerminationReasons(). */
   size_t NumSubproblems() const { return partition_.NumProblems(); }
 
-  /**
-   * @brief Gradients of a loss L(x*) on the solution of the last Minimize(problem)
-   * with respect to the problem's inputs, by implicit differentiation.
-   *
-   * Write x̄ = dL/dx* into SolutionCotangents() first; afterwards
-   * ResidualCotangents() and ConstantStateGradients() hold the results.
-   *
-   * At the solution x* the gradient of the cost vanishes, so for any input θ
-   * the residuals read (a constant state, a measurement, a weight),
-   * d(x*) / dθ = -H⁻¹ ∂²F/∂x∂θ with the Gauss-Newton H = JᵀJ of the forward pass.
-   * The call re-linearizes at x* (one residual and Jacobian evaluation),
-   * solves (H + μ diag H) λ = x̄ once with the minimizer's linear solver
-   * (μ = MinimizerOptions::backward_damping), and writes per factor the
-   * residual cotangent r̄ = dL/dr of its raw residuals and per constant state
-   * dL/d(state). The gradient of any input z of a factor is then
-   * (∂r/∂z)ᵀ r̄. A free state's initial value has no gradient (the solution
-   * does not depend on it); structure (connectivity, active counts) neither.
-   *
-   * Exact for linear least squares and at zero residual; otherwise it drops
-   * the second-order residual terms, as the forward pass does. Robust losses:
-   * the gradient with the robust weights frozen at the solution (the forward
-   * system drops a loss's negative curvature, as Ceres does).
-   *
-   * Initialize() sizes every buffer: the call allocates nothing and, with
-   * MinimizerOptions::real_time, reads nothing back, so it can be captured
-   * into a CUDA graph. It reads the problem; it does not change it.
-   *
-   * @param stream CUDA stream for all device work.
-   * @param problem The problem of the last Minimize() call on this minimizer,
-   *        with its solution in the states and the same structure.
-   * @return Status per subproblem (counts, the most severe, message); with
-   *         MinimizerOptions::real_time nothing is read back (status kOk, no counts).
-   * @throws std::invalid_argument if the problem is not the one last solved
-   *         (or its sizes changed), or the stream is being captured and the
-   *         call would read back (real_time off).
-   */
-  BackwardSummary Backward(cudaStream_t stream, const Problem &problem);
-
-  /**
-   * @brief x̄ = dL/dx* for the next Backward(), state batch `k` (problem
-   * order): a device array of NumActiveStates() x TangentSize() floats, one
-   * row per state in tangent coordinates (the state's Plus convention, e.g.
-   * [ω, v] for SE(3)). Rows of constant states are ignored. Zero after
-   * Initialize(); valid until the structure changes.
-   */
-  float *SolutionCotangents(size_t k) { return gradient_.SolutionCotangents(k); }
-
-  /**
-   * @brief After Backward(): r̄ = dL/dr of residual batch `i` (problem
-   * order), NumActiveFactors() x ResidualsSize() floats in natural factor
-   * order: the cotangent of the factors' raw residuals (before the robust
-   * loss; for a constraint batch, of its constraint values).
-   */
-  const float *ResidualCotangents(size_t i) const { return gradient_.ResidualCotangents(i); }
-
-  /**
-   * @brief After Backward(): dL/d(state) of state batch `k`'s constant states,
-   * NumActiveStates() x TangentSize() floats (rows of free states are 0).
-   */
-  const float *ConstantStateGradients(size_t k) const {
-    return gradient_.ConstantStateGradients(k);
-  }
-
  protected:
   /**
    * @brief For subclasses: stores the options and creates the linear system.
@@ -747,9 +706,9 @@ class Minimizer {
   friend MinimizerSummary internal::InnerMinimize(Minimizer &minimizer, cudaStream_t stream,
                                                   Problem &problem,
                                                   const internal::InnerSolve &inner);
-  friend BackwardSummary internal::InnerBackward(Minimizer &minimizer, cudaStream_t stream,
-                                                 const Problem &problem,
-                                                 const internal::SystemRestriction &restriction);
+  friend internal::SolutionLinearization internal::LinearizeAtSolution(
+      Minimizer &minimizer, cudaStream_t stream, const Problem &problem,
+      const internal::SystemRestriction &restriction);
 
   // Implementation state; the behaviour lives in minimizer.cu.
   const MinimizerOptions options_;
@@ -758,7 +717,6 @@ class Minimizer {
   internal::MinimizerScratch scratch_;      ///< Buffers and read-back slots.
   StateBatchOps state_ops_;                 ///< Manifold plus and tangent layout.
   ProblemPartition partition_;              ///< Subproblems and their step bookkeeping.
-  internal::ImplicitGradient gradient_;     ///< The backward pass: its buffers and steps.
   MinimizerState current_state_;            ///< States before the step.
   MinimizerState updated_state_;            ///< States at the trial point.
   int device_ = -1;  ///< Device of the buffers above (that of the first problem solved).

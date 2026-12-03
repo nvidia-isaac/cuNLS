@@ -6,7 +6,7 @@ add_library(cunls_minimizer OBJECT
   minimizer.cu
   minimizer_state.cu
   problem_partition.cu
-  backward/implicit_gradient.cu
+  backward/solution_gradient.cu
   linearization/block_hessian_assembler.cu
   linearization/bsr_matrix.cu
   linearization/hessian_structure.cu

@@ -24,7 +24,7 @@
 namespace cunls {
 
 /**
- * @brief Per-subproblem outcome of Minimizer::Backward, ordered by severity:
+ * @brief Per-subproblem outcome of SolutionGradient::Backward, ordered by severity:
  * BackwardSummary::status is the largest value over the subproblems.
  */
 enum class BackwardStatus : int {
@@ -43,7 +43,7 @@ enum class BackwardStatus : int {
    * H at the solution could not be factored, or gave a non-finite solution
    * (a gauge freedom no constant state fixes, a state no factor constrains);
    * the subproblem's gradients are zero. Fix: hold a state constant, add a
-   * prior, or set MinimizerOptions::backward_damping > 0.
+   * prior, or set SolutionGradientOptions::damping > 0.
    */
   kSingularSystem = 3,
 };
@@ -54,7 +54,7 @@ constexpr int kNumBackwardStatuses = 4;
 /** @brief Name of a BackwardStatus ("Ok", "NotConverged", ...). */
 const char *ToString(BackwardStatus status);
 
-/** @brief Result of Minimizer::Backward. */
+/** @brief Result of SolutionGradient::Backward. */
 struct BackwardSummary {
   /** Most severe status over the subproblems (kOk in real time: nothing is read back). */
   BackwardStatus status = BackwardStatus::kOk;

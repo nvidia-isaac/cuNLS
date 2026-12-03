@@ -193,6 +193,18 @@ struct ConstraintBatchState {
 
 }  // namespace internal
 
+class AugmentedLagrangianMinimizer;
+
+namespace internal {
+/**
+ * @brief LinearizeAtSolution of the minimizer's inner solver, with its active
+ * bounds held (zero sensitivity at a bound): what SolutionGradient
+ * differentiates for an AugmentedLagrangianMinimizer (internal).
+ */
+SolutionLinearization LinearizeAtSolution(AugmentedLagrangianMinimizer &minimizer,
+                                          cudaStream_t stream, const Problem &problem);
+}  // namespace internal
+
 /**
  * @brief Solves problems with constraint factor batches
  * (ConstraintFactorBatchBase: ConstraintFactorBatch, BoundFactorBatch) or
@@ -285,32 +297,6 @@ class AugmentedLagrangianMinimizer {
    */
   void Initialize(cudaStream_t stream, const Problem &problem);
 
-  /**
-   * @brief Gradients of a loss on the solution of the last Minimize(problem),
-   * by implicit differentiation: Minimizer::Backward of the inner solver, with
-   * its buffers (SolutionCotangents(), ResidualCotangents(),
-   * ConstantStateGradients()), statuses and capture rules.
-   *
-   * Box bounds: the components held at a bound at the solution (where the
-   * steepest-descent direction points out of the box) have zero sensitivity;
-   * they are held in the system as in the inner solves. Constraint batches
-   * are differentiated through their augmented-Lagrangian rows at the final
-   * multipliers and penalties: the KKT sensitivity of the active constraints
-   * up to O(1/ρ). Their residual cotangents are those of the constraint
-   * values (ConstraintFactorBatchBase::PullBackCotangents).
-   *
-   * @throws std::invalid_argument if the problem is not the one last solved,
-   *         or as Minimizer::Backward.
-   */
-  BackwardSummary Backward(cudaStream_t stream, const Problem &problem);
-  /** @brief See Minimizer::SolutionCotangents. */
-  float *SolutionCotangents(size_t k) { return minimizer_.SolutionCotangents(k); }
-  /** @brief See Minimizer::ResidualCotangents. */
-  const float *ResidualCotangents(size_t i) const { return minimizer_.ResidualCotangents(i); }
-  /** @brief See Minimizer::ConstantStateGradients. */
-  const float *ConstantStateGradients(size_t k) const {
-    return minimizer_.ConstantStateGradients(k);
-  }
   /** @brief Options of the following Minimize() calls. */
   const AugmentedLagrangianMinimizerOptions &Options() const { return options_; }
 
@@ -341,6 +327,8 @@ class AugmentedLagrangianMinimizer {
   size_t NumSubproblems() const { return minimizer_.NumSubproblems(); }
 
  private:
+  friend internal::SolutionLinearization internal::LinearizeAtSolution(
+      AugmentedLagrangianMinimizer &minimizer, cudaStream_t stream, const Problem &problem);
   /**
    * @brief Initialize() without its checks and final synchronization: the
    * constraint batches and signatures of `problem`, its bounded states

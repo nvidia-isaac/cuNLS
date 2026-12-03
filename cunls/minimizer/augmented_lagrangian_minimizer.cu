@@ -608,21 +608,22 @@ void AugmentedLagrangianMinimizer::Initialize(cudaStream_t stream, const Problem
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 }
 
-BackwardSummary AugmentedLagrangianMinimizer::Backward(cudaStream_t stream,
-                                                       const Problem &problem) {
-  if (problem_ != &problem) {
+internal::SolutionLinearization internal::LinearizeAtSolution(AugmentedLagrangianMinimizer &al,
+                                                              cudaStream_t stream,
+                                                              const Problem &problem) {
+  if (al.problem_ != &problem) {
     throw std::invalid_argument(
-        "AugmentedLagrangianMinimizer::Backward: the problem is not the one this minimizer solved "
-        "last. Fix: call Minimize(stream, problem) on this minimizer first.");
+        "SolutionGradient::Backward: the problem is not the one the augmented-Lagrangian "
+        "minimizer solved last. Fix: call Minimize(stream, problem) first.");
   }
-  internal::SystemRestriction hold_bounds;
-  if (!bounded_.empty()) {
-    hold_bounds = [this](cudaStream_t s, const MinimizerState &state, LinearSystem &system,
-                         dvector<float> &rhs, const dvector<float> *step) {
-      return HoldActiveBounds(s, state, system, rhs, step);
+  SystemRestriction hold_bounds;
+  if (!al.bounded_.empty()) {
+    hold_bounds = [&al](cudaStream_t s, const MinimizerState &state, LinearSystem &system,
+                        dvector<float> &rhs, const dvector<float> *step) {
+      return al.HoldActiveBounds(s, state, system, rhs, step);
     };
   }
-  return internal::InnerBackward(minimizer_, stream, problem, hold_bounds);
+  return LinearizeAtSolution(al.minimizer_, stream, problem, hold_bounds);
 }
 
 AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream,

@@ -10,7 +10,7 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 | `.` | The iteration loop and the minimizers: `minimizer.h`, `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h`, `augmented_lagrangian_minimizer.h`, the loop's state (`minimizer_state.h`, `problem_partition.h`, `device_reduction.h`) |
 | `problem/` | What is solved: `problem.h`, `residual_batch.h`, `jacobian_mode.h`, `problem_kernels.h` |
 | `linearization/` | The linear system of an iteration: `linear_system.h`, `normal_equations.h`, `schur_system.h`, `block_hessian_assembler.h`, `hessian_structure.h`, `bsr_matrix.h`, `sparse_matrix.h`, `numeric_diff_jacobian.h` |
-| `backward/` | Differentiating a solution: `backward.h` (public results), `implicit_gradient.h` (internal) |
+| `backward/` | Differentiating a solution: `solution_gradient.h` (`SolutionGradient`), `backward.h` (its results) |
 | `ransac/` | `ransac_minimizer.h` and its internals |
 
 ## Files
@@ -28,13 +28,15 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   structure is not set up, the AL's `SetUp` for its inner solver; it accepts constraint batches
   and bounds, `Minimize` rejects them for GN / LM); `internal::SetUpStructure` / `BuildSystem`
   also serve tests.
-- `Minimizer::Backward(stream, problem)`: the gradient of a loss on the last solution by implicit
-  differentiation. The caller writes dL/dx* into `SolutionCotangents(k)`; the call fills
-  `ResidualCotangents(i)` (dL/dr of every factor's raw residuals) and `ConstantStateGradients(k)`.
-  All three are buffers of the minimizer, sized in `Initialize` (capturable, nothing allocated per
-  call); `MinimizerOptions::backward_damping` regularizes. `internal::InnerBackward` re-linearizes
-  at the solution, applies an optional `SystemRestriction`, and runs `backward/`'s
-  `internal::ImplicitGradient` (solve, propagate, summarize; it owns the buffers).
+- `backward/solution_gradient.h`: `SolutionGradient`, the gradient of a loss on a minimizer's
+  solution by implicit differentiation, kept out of the minimizers. Constructed on a `Minimizer &`
+  or an `AugmentedLagrangianMinimizer &`; `Initialize(stream, problem)` sizes its buffers; the
+  caller writes dL/dx* into `SolutionCotangents(k)`, `Backward(stream, problem)` fills
+  `ResidualCotangents(i)` (dL/dr of every factor's raw residuals) and `ConstantStateGradients(k)`
+  (capturable, nothing allocated per call); `SolutionGradientOptions::damping` regularizes. Its one
+  channel into a minimizer is `internal::LinearizeAtSolution` (declared in `minimizer.h` and
+  `augmented_lagrangian_minimizer.h`): re-linearize at the solution, apply the restriction, and
+  hand out the system, scaling, Jacobians and partition as an `internal::SolutionLinearization`.
 - `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h` (per-subproblem λ, fused
   λ-update + damping kernel; all LM state lives there).
 - `problem_partition.h`: `ProblemPartition` (subproblem maps and sums, the device step decision
@@ -43,9 +45,10 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   constraint batches by type; per-subproblem penalties and stopping on the device. The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
-  active-set refinements. GN / LM / RANSAC reject bounded problems. Its `Backward` passes
-  `HoldActiveBounds` as the restriction (zero sensitivity at active bounds) and differentiates
-  constraint batches through their AL rows (`ConstraintFactorBatchBase::PullBackCotangents`).
+  active-set refinements. GN / LM / RANSAC reject bounded problems. Its `LinearizeAtSolution` passes
+  `HoldActiveBounds` as the restriction (zero sensitivity at active bounds); `SolutionGradient`
+  differentiates constraint batches through their AL rows
+  (`ConstraintFactorBatchBase::PullBackCotangents`).
 - `linearization/normal_equations.h`: `NormalEquations` owns H and its layout (BSR when tangent
   sizes share a factor and the solver supports it, else CSR; chosen here only) and writes the
   working LHS (scale, damping, mask) into the solver's `MatrixStorage()` in one kernel.

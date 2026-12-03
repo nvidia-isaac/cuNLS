@@ -64,14 +64,17 @@ class SolveLayer(torch.nn.Module):
             for trajectories (needs ``stages`` on every state); default ``"BlockSparseCholesky"``.
         compile: ``torch.compile`` the PyTorch factors' residuals and Jacobians.
         record: Record each PyTorch factor evaluation once as a CUDA graph that C++ replays.
+        backward_damping: μ of the backward pass's (H + μ diag H) λ = x̄: 0 (default) gives the
+            exact gradient, a small positive value a gradient for problems with a gauge freedom
+            no fixed state removes (at the cost of a bias).
         **options: Minimizer options by name (``max_num_iterations``, ``cost_tolerance``,
-            ``initial_lambda``, ``max_outer_iterations``, ``backward_damping``: μ of the
-            backward pass's (H + μ diag H) λ = x̄, 0 for the exact gradient, ...).
+            ``initial_lambda``, ``max_outer_iterations``, ...).
     """
 
     def __init__(self, problem: Problem, batch_size: int, *, method: str = "lm",
                  iterations: Optional[int] = None, linear_solver: Optional[str] = None,
-                 compile: bool = True, record: bool = True, **options):
+                 compile: bool = True, record: bool = True, backward_damping: float = 0.0,
+                 **options):
         super().__init__()
         self.factors = torch.nn.ModuleList(problem.modules)
         device = torch.device("cuda", torch.cuda.current_device())
@@ -81,7 +84,7 @@ class SolveLayer(torch.nn.Module):
         if linear_solver is not None:
             options["sparse_linear_solver_type"] = getattr(_core.SparseLinearSolverType,
                                                            linear_solver)
-        self._solver = Solver(self._batched, method, options)
+        self._solver = Solver(self._batched, method, options, backward_damping)
         self._gradients = GradientMap(self._batched, compile)
         self.state_names = tuple(self._batched.states)
         _LAYERS[id(self)] = self

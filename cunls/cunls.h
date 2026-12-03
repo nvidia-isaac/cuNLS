@@ -88,6 +88,7 @@
 #include "cunls/factor/symmetric_point_to_plane_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
 #include "cunls/minimizer/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/backward/solution_gradient.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/minimizer.h"

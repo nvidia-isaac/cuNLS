@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// Minimizer::Backward against closed forms (linear least squares), per
+// SolutionGradient::Backward against closed forms (linear least squares), per
 // subproblem, and its statuses.
 
 #include <gtest/gtest.h>
@@ -31,6 +31,7 @@
 #include "cunls/factor/halfspace_factor_batch.h"
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/minimizer/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/backward/solution_gradient.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/problem/problem.h"
@@ -133,10 +134,9 @@ std::vector<float> Read(const float *device, size_t n) {
   return out;
 }
 
-/** Writes x̄ of state batch k into a minimizer's SolutionCotangents(k). */
-template <typename M>
-void SetCotangent(M &minimizer, size_t k, const std::vector<float> &xbar) {
-  THROW_ON_CUDA_ERROR(cudaMemcpy(minimizer.SolutionCotangents(k), xbar.data(),
+/** Writes x̄ of state batch k into SolutionCotangents(k). */
+void SetCotangent(SolutionGradient &gradient, size_t k, const std::vector<float> &xbar) {
+  THROW_ON_CUDA_ERROR(cudaMemcpy(gradient.SolutionCotangents(k), xbar.data(),
                                  xbar.size() * sizeof(float), cudaMemcpyHostToDevice));
 }
 
@@ -145,16 +145,18 @@ void ExpectLinearGradients(LinearProblem &lp, Minimizer &minimizer) {
   const auto summary = minimizer.Minimize(stream.GetStream(), lp.problem);
   ASSERT_TRUE(summary.Converged()) << summary.message;
   const size_t b = lp.num;
-  SetCotangent(minimizer, 0, LinearProblem::Cotangent(b));
-  const auto back = minimizer.Backward(stream.GetStream(), lp.problem);
+  SolutionGradient gradient(minimizer);
+  gradient.Initialize(stream.GetStream(), lp.problem);
+  SetCotangent(gradient, 0, LinearProblem::Cotangent(b));
+  const auto back = gradient.Backward(stream.GetStream(), lp.problem);
   EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
   ASSERT_EQ(back.num_problems_by_status.size(), static_cast<size_t>(kNumBackwardStatuses));
   EXPECT_EQ(back.num_problems_by_status[0], b);
 
   const auto a = LinearProblem::Cotangent(b);
-  const auto g = Read(minimizer.ConstantStateGradients(0), 4 * b);
-  const auto rp = Read(minimizer.ResidualCotangents(0), 2 * b);
-  const auto rb = Read(minimizer.ResidualCotangents(1), 2 * b);
+  const auto g = Read(gradient.ConstantStateGradients(0), 4 * b);
+  const auto rp = Read(gradient.ResidualCotangents(0), 2 * b);
+  const auto rb = Read(gradient.ResidualCotangents(1), 2 * b);
   const auto x = Host(lp.states);
   const auto z = LinearProblem::Values(b, 1.f);
   const auto d = LinearProblem::Values(b, 0.5f);
@@ -208,20 +210,21 @@ TEST(Backward, EveryLinearSolverGivesTheSameGradients) {
 // freedom). BlockSparseCholesky pins the unknown of a zero pivot, so the
 // backward solve returns a particular solution, which gives the exact gradient
 // of any gauge-invariant loss: here L = a · (x* - c*), dL/dd = -a. With
-// backward_damping the system is regular and the result the same.
+// SolutionGradientOptions::damping the system is regular and the result the same.
 TEST(Backward, GaugeInvariantLossOnAGaugeFreeProblem) {
   for (const float damping : {0.f, 1e-3f}) {
     SCOPED_TRACE(damping);
     LinearProblem lp(1, /*prior=*/false);
     LevenbergMarquardtMinimizerOptions options;
-    options.base_options.backward_damping = damping;
     LevenbergMarquardtMinimizer lm(options);
     CudaStream stream;
     lm.Minimize(stream.GetStream(), lp.problem);
-    SetCotangent(lm, 0, {1.f, 2.f, -1.f, -2.f});  // a on x, -a on c
-    const auto back = lm.Backward(stream.GetStream(), lp.problem);
+    SolutionGradient gradient(lm, {damping});
+    gradient.Initialize(stream.GetStream(), lp.problem);
+    SetCotangent(gradient, 0, {1.f, 2.f, -1.f, -2.f});  // a on x, -a on c
+    const auto back = gradient.Backward(stream.GetStream(), lp.problem);
     EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
-    const auto r = Read(lm.ResidualCotangents(0), 2);
+    const auto r = Read(gradient.ResidualCotangents(0), 2);
     EXPECT_NEAR(r[0], 1.f, 1e-3f);  // dL/dd = (∂r/∂d)ᵀ r̄ = -r̄ = -a
     EXPECT_NEAR(r[1], 2.f, 1e-3f);
   }
@@ -239,18 +242,25 @@ TEST(Backward, IterationCapIsNotConverged) {
   CudaStream stream;
   const auto forward = lm.Minimize(stream.GetStream(), lp.problem);
   ASSERT_EQ(forward.termination_reason, TerminationReason::MaxIterations) << forward.message;
-  SetCotangent(lm, 0, LinearProblem::Cotangent(2));
-  const auto back = lm.Backward(stream.GetStream(), lp.problem);
+  SolutionGradient gradient(lm);
+  gradient.Initialize(stream.GetStream(), lp.problem);
+  SetCotangent(gradient, 0, LinearProblem::Cotangent(2));
+  const auto back = gradient.Backward(stream.GetStream(), lp.problem);
   EXPECT_EQ(back.status, BackwardStatus::kNotConverged) << back.message;
   EXPECT_NE(back.message.find("max_num_iterations"), std::string::npos) << back.message;
 }
 
-TEST(Backward, RequiresTheProblemLastSolved) {
+TEST(Backward, RequiresTheProblemSetUpAndLastSolved) {
   LinearProblem lp(1), other(1);
   GaussNewtonMinimizer gn;
   CudaStream stream;
   gn.Minimize(stream.GetStream(), lp.problem);
-  EXPECT_THROW(gn.Backward(stream.GetStream(), other.problem), std::invalid_argument);
+  SolutionGradient gradient(gn);
+  EXPECT_THROW(gradient.Backward(stream.GetStream(), lp.problem), std::invalid_argument);
+  gradient.Initialize(stream.GetStream(), other.problem);
+  EXPECT_THROW(gradient.Backward(stream.GetStream(), other.problem), std::invalid_argument);
+  gradient.Initialize(stream.GetStream(), lp.problem);
+  EXPECT_EQ(gradient.Backward(stream.GetStream(), lp.problem).status, BackwardStatus::kOk);
 }
 
 /**
@@ -277,12 +287,14 @@ TEST(Backward, RobustLossFreezesTheWeightsAtTheSolution) {
   problem.AddFactorBatch(&pb, {x.data()});
   auto lm = test_utils::MakeLevenbergMarquardt(test_utils::ConvergedSolveOptions(), 1e-12f);
   ASSERT_TRUE(lm->Minimize(stream.GetStream(), problem).Converged());
-  SetCotangent(*lm, 0, a);
-  EXPECT_EQ(lm->Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
+  SolutionGradient gradient(*lm);
+  gradient.Initialize(stream.GetStream(), problem);
+  SetCotangent(gradient, 0, a);
+  EXPECT_EQ(gradient.Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
   const auto xs = Host(x);
   const float s = (xs[0] - 2.f) * (xs[0] - 2.f) + (xs[1] + 1.f) * (xs[1] + 1.f);
   const float w = 1.f / (1.f + s);
-  const auto rb = Read(lm->ResidualCotangents(0), 2);
+  const auto rb = Read(gradient.ResidualCotangents(0), 2);
   for (int k = 0; k < 2; ++k) EXPECT_NEAR(-rb[k], w / (w + 1.f) * a[k], 1e-4f) << k;
 }
 
@@ -306,9 +318,11 @@ TEST(Backward, ActiveBoundsHaveZeroSensitivity) {
   const auto xs = Host(x);
   EXPECT_NEAR(xs[0], 1.f, 1e-5f);
   EXPECT_NEAR(xs[1], 0.5f, 1e-5f);
-  SetCotangent(al, 0, {0.7f, -1.3f});
-  EXPECT_EQ(al.Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
-  const auto rb = Read(al.ResidualCotangents(0), 2);
+  SolutionGradient gradient(al);
+  gradient.Initialize(stream.GetStream(), problem);
+  SetCotangent(gradient, 0, {0.7f, -1.3f});
+  EXPECT_EQ(gradient.Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
+  const auto rb = Read(gradient.ResidualCotangents(0), 2);
   EXPECT_NEAR(-rb[0], 0.f, 1e-6f);    // held at the bound
   EXPECT_NEAR(-rb[1], -1.3f, 1e-5f);  // free: dx*/dz = 1
 }
@@ -342,10 +356,12 @@ TEST(Backward, EqualityConstraintMatchesKkt) {
   EXPECT_NEAR(xs[0], 2.f - 0.75f, 1e-4f);
   EXPECT_NEAR(xs[1], 0.5f - 0.75f, 1e-4f);
   const std::vector<float> w{0.7f, -1.3f};
-  SetCotangent(al, 0, w);
-  EXPECT_EQ(al.Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
-  const auto p = Read(al.ResidualCotangents(0), 2);
-  const auto c = Read(al.ResidualCotangents(1), 1);
+  SolutionGradient gradient(al);
+  gradient.Initialize(stream.GetStream(), problem);
+  SetCotangent(gradient, 0, w);
+  EXPECT_EQ(gradient.Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
+  const auto p = Read(gradient.ResidualCotangents(0), 2);
+  const auto c = Read(gradient.ResidualCotangents(1), 1);
   const float aw = w[0] + w[1];
   // O(1/ρ) of the AL penalty: a loose tolerance.
   EXPECT_NEAR(-p[0], w[0] - aw / 2, 2e-2f);
