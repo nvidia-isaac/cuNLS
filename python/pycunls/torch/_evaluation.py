@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import types
 from typing import Dict, List, Tuple
 
 import torch
@@ -36,22 +37,21 @@ from .._arrays import borrow_stream
 from ._factors import Factor, FactorSpec
 
 
-def _bucket(n: int) -> int:
+def compiled(fn, name: str):
+    """``torch.compile(fn)`` on a copy of fn with its own code object: torch.compile counts its
+    recompilation limit per code object, and the closures of many factors share one."""
+    code = fn.__code__.replace(co_name=name, co_qualname=name)
+    own = types.FunctionType(code, fn.__globals__, name, fn.__defaults__, fn.__closure__)
+    return torch.compile(own)
+
+
+def bucket(n: int) -> int:
     """The smallest size >= n of the form k * 2^(e - 3): at most 12.5% more items, eight sizes
     per octave."""
     if n <= 16:
         return n
     step = 1 << (n.bit_length() - 4)
     return -(-n // step) * step
-
-
-def mark_items(tensors, dim: int = 0) -> None:
-    """Marks the item dimension of tensors dynamic for ``torch.compile``: one compilation
-    serves every number of items (batch structures change it; automatic dynamic shapes do not
-    catch it through ``vmap``)."""
-    for t in tensors:
-        if t.dim() > dim:
-            torch._dynamo.maybe_mark_dynamic(t, dim)
 
 
 class Linearizer:
@@ -91,9 +91,10 @@ class Linearizer:
 
             return r, torch.func.vmap(column)(*basis).permute(1, 2, 0)
 
-        if compile:   # automatic dynamic shapes: one compilation serves every batch size
-            residual = torch.compile(residual)
-            linearize = torch.compile(linearize)
+        if compile:
+            tag = f"{type(factor).__name__}_{id(self)}"
+            residual = compiled(residual, f"residual_{tag}")
+            linearize = compiled(linearize, f"linearize_{tag}")
         self.residual, self.linearize = residual, linearize
 
     def basis(self, n: int, device) -> List[torch.Tensor]:
@@ -141,7 +142,7 @@ class _CallSite:
                     else torch.arange(n, device=device) % batch.num_active_factors)
         # PyTorch evaluates m >= n items (a bucket size, so batches of many structures reuse a
         # few compiled shapes); rows n..m-1 repeat real items and are dropped.
-        self.m = _bucket(n)
+        self.m = bucket(n)
         self.states = [torch.empty((self.m,) + spec.slots[k].shape, device=device)
                        for k in spec.reads]
         self.pad = torch.arange(self.m, device=device) % n if self.m > n else None

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Learning a dynamics correction end to end through a batched MPC (pycunls.torch).
+"""Learning a model inside a factor through a batched MPC (pycunls.torch, pattern 2; for
+learning the inputs of factors see learned_registration.py).
 
 Every drone of a batch plans N thrust commands to reach its goal with cuNLS (one subproblem per
 drone). The planner's model is cuNLS's QuadrotorFactorBatch (no air
@@ -166,9 +167,7 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--mixed", type=int, default=0, metavar="H_MIN",
                     help="train with a random horizon in [H_MIN, --horizon] per drone and step "
-                         "(batches of different structures); evaluate at several horizons. "
-                         "Short horizons leave the goal unreachable: the Gauss-Newton implicit "
-                         "gradient is then biased and training does not converge yet")
+                         "(batches of different structures); evaluate at several horizons")
     a = ap.parse_args()
     torch.manual_seed(0)
     planner = Planner(a.horizon, LearnedQuadrotor(a.hidden)).cuda()

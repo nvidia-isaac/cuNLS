@@ -40,50 +40,60 @@ PyTorch: a solve as a layer
 ---------------------------
 
 ``pycunls.torch`` builds problems from tensors inside a model's ``forward`` and solves them with
-``pt.Solver``, an ``nn.Module`` (``torch.compile`` and CUDA graphs supported):
+``pt.Solver``, an ``nn.Module`` (``torch.compile`` and CUDA graphs supported). Two ways to learn
+through a solve, each with an example:
+
+* **The network predicts the factors' inputs** (measurements, targets, weights):
+  ``python/examples/learned_registration.py`` predicts a confidence and a correction for every
+  point correspondence of a registration.
+* **The network is inside a factor** (its residual): ``python/examples/neural_dynamics_mpc.py``
+  learns a dynamics correction through a batched MPC.
 
 .. code-block:: python
 
    import torch
    import pycunls.torch as pt
 
-   class Range(pt.Factor):                         # an nn.Module: its parameters train
+   class Registration(torch.nn.Module):
        def __init__(self):
            super().__init__()
-           self.scale = torch.nn.Parameter(torch.tensor(1.0))
+           self.net = torch.nn.Linear(7, 4)            # (q, p, score) -> weight, correction
+           self.solver = pt.Solver(iterations=10)
 
-       def residual(self, p: pt.Vector(2), anchor: pt.Vector(2), r):   # batched [n, ...]
-           return ((p - anchor).norm(dim=-1) - self.scale * r)[:, None]
-
-   class Locator(torch.nn.Module):
-       def __init__(self):
-           super().__init__()
-           self.range, self.solver = Range(), pt.Solver()
-
-       def forward(self, anchors, ranges):         # [B, 3, 2], [B, 3]
-           p = pt.Problem(batch_size=anchors.shape[0])
-           pos = p.add_state(pt.Vector(2), 1)
-           anchor = p.add_state(pt.Vector(2), 3, init=anchors, fixed=[0, 1, 2])
-           p.add_factor(self.range, pos, anchor, r=ranges)
-           return self.solver(p)[pos]              # [B, 1, 2]
-
-   loss(Locator().cuda()(anchors, ranges)).backward()   # anchors.grad, ranges.grad, scale
+       def forward(self, q, p, score):                 # [B, K, 3], [B, K, 3], [B, K]
+           out = self.net(torch.cat([q, p, score[..., None]], -1))
+           weight = torch.nn.functional.softplus(out[..., 0])
+           prob = pt.Problem(batch_size=q.shape[0])
+           pose = prob.add_state(pt.SE3, 1)
+           prob.add_factor(pt.PointToPoint(), pose, target=p - out[..., 1:], source=q,
+                           weight=weight)              # K factors of one pose, per scene
+           return self.solver(prob)[pose]              # [B, 1, 4, 4], differentiable
 
 * **Building.** ``add_state(kind, count, init=, fixed=, bounds=, name=)`` returns states that
   slice like tensors to connect factors (``x[:-1]``, ``x[1:]``); ``add_factor(factor, *states,
   weight=, loss=, **data)`` takes the factor's data by name; ``add_constraint`` adds equality or
   inequality constraints. Values are ``[count, ...]`` / ``[n, ...]`` for one instance and get a
-  leading ``B`` with ``Problem(batch_size=B)``; size-1 dimensions broadcast.
+  leading ``B`` with ``Problem(batch_size=B)``; size-1 dimensions broadcast. The number of
+  factors n is the most states a slot connects, or the data's factor dimension (one state
+  broadcasts to every factor).
+* **Weights** (a number or per factor ``[n]`` / ``[B, n]``) are values like the data: they get
+  gradients (learned confidences), and new weight values never set the problem up again.
 * **Factors.** A ``pt.Factor``'s ``residual`` declares its states by annotation (``pt.SE3``,
   ``pt.SO3``, ``pt.Vector(d)``); the other arguments are its data (``pt.Data(*shape)`` lets
-  numbers broadcast). Built-ins: ``pt.SE3Prior()``, ``pt.SE3Between()``, ``pt.VectorPrior()``,
-  ``pt.VectorBetween()``, and any ``pycunls`` factor batch through ``pt.Builtin``. A hybrid factor
-  adds a PyTorch correction to a built-in (its ``base``). Write per-item matrix products with
+  numbers broadcast). Built-ins with differentiable data: ``pt.SE3Prior()``,
+  ``pt.SE3Between()``, ``pt.VectorPrior()``, ``pt.VectorBetween()``, ``pt.PointToPoint()``,
+  ``pt.PointToPlane()``, ``pt.Reprojection()``, ``pt.PnP()``; any other ``pycunls`` factor batch
+  through ``pt.Builtin`` (its weights differentiate, its data not). A hybrid factor adds a
+  PyTorch correction to a built-in (its ``base``). Write per-item matrix products with
   ``pt.mm`` / ``pt.mv``, not ``@``. Create factors once (as submodules), not per call.
 * **Batches of different structures.** Build one problem per instance (or per group of identical
   instances) and join them with ``pt.Problem.batch([...])``; read the solution with
-  ``sol.split(x)``, or ``sol.flat(x)`` with ``sol.counts(x)`` / ``sol.instance_index(x)``.
-  ``pt.Solver`` sets each structure up once; identical instances share one analysis.
+  ``sol.padded(x)`` (values and mask), ``sol.split(x)``, or ``sol.flat(x)`` with
+  ``sol.counts(x)`` / ``sol.instance_index(x)``. ``pt.Solver`` sets each structure up once;
+  identical instances share one analysis.
+* **Exactness.** For factors without a robust loss or constraint the gradient includes the
+  part through the factors' Jacobians: it is then exact up to the Gauss-Newton Hessian of the
+  solve, at any residual (weights are exact).
 
 C++ and the low-level Python API
 --------------------------------
@@ -107,8 +117,9 @@ the minimizer itself knows nothing about gradients:
    :class:`pycunls.BackwardStatus` over the subproblems (``Ok``, ``NoFreeStates``,
    ``NotConverged``, ``SingularSystem``) and a message with the fix.
 3. Read ``residual_cotangents(i)``: ``dL/dr`` of every factor's raw residuals. The gradient of any
-   input ``z`` of a factor is ``(∂r/∂z)ᵀ r̄``. Read ``constant_state_gradients(k)`` for the
-   constant states.
+   input ``z`` of a factor is ``(∂r/∂z)ᵀ r̄`` plus, at a nonzero residual, ``-rᵀ ∂(Jλ)/∂z``
+   with ``adjoints(k)`` (λ per state; ``pycunls.torch`` adds this term). Read
+   ``constant_state_gradients(k)`` for the constant states.
 
 The buffers belong to the ``SolutionGradient`` and are sized by ``initialize``: a backward pass
 allocates nothing and, with ``real_time``, reads nothing back, so it can be captured in a CUDA

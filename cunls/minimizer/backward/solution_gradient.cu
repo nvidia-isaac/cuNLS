@@ -88,6 +88,17 @@ __global__ void GatherCotangentKernel(int count, int tangent, const int *column_
   if (col >= 0) rhs[col + static_cast<int>(k - static_cast<size_t>(i) * tangent)] = xbar[k];
 }
 
+/** The inverse of GatherCotangentKernel: λ per state (tangent rows), 0 for constant states. */
+__global__ void ScatterAdjointKernel(int count, int tangent, const int *column_offset,
+                                     const float *lambda, float *adjoint) {
+  const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (k >= static_cast<size_t>(count) * tangent) return;
+  const int i = static_cast<int>(k / tangent);
+  const int col = column_offset[i];
+  adjoint[k] =
+      col >= 0 ? lambda[col + static_cast<int>(k - static_cast<size_t>(i) * tangent)] : 0.f;
+}
+
 __global__ void ScaleKernel(size_t n, float mu, float *v) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i < n) v[i] *= mu;
@@ -245,12 +256,14 @@ void SolutionGradient::Initialize(cudaStream_t stream, const Problem &problem) {
   column_offsets_.resize(state_batches.size());
   solution_cotangents_.resize(state_batches.size());
   constant_gradients_.resize(state_batches.size());
+  adjoints_.resize(state_batches.size());
   int num_columns = 0;
   for (size_t k = 0; k < state_batches.size(); ++k) {
     const StateBatch *batch = state_batches[k];
     const size_t floats = batch->NumActiveStates() * batch->TangentSize();
     solution_cotangents_[k].resize(floats);
     constant_gradients_[k].resize(floats);
+    adjoints_[k].resize(floats);
     THROW_ON_CUDA_ERROR(
         cudaMemsetAsync(solution_cotangents_[k].data(), 0, floats * sizeof(float), stream));
     ComputeStateColumnOffsets(stream, num_columns, batch, column_offsets_[k]);
@@ -362,6 +375,15 @@ void SolutionGradient::Propagate(cudaStream_t stream, const Problem &problem,
                                  const internal::SolutionLinearization &at) {
   const MinimizerState &state = *at.state;
   const auto &state_batches = problem.GetStateBatches();
+  for (size_t k = 0; k < adjoints_.size(); ++k) {
+    const size_t n = adjoints_[k].size();
+    const int count = static_cast<int>(column_offsets_[k].size());
+    if (n == 0 || count == 0) continue;
+    ScatterAdjointKernel<<<Blocks(n), kThreads, 0, stream>>>(count, static_cast<int>(n / count),
+                                                             column_offsets_[k].data(),
+                                                             at.step->data(), adjoints_[k].data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
   BatchTable table{};
   table.num_batches = static_cast<int>(state_batches.size());
   for (size_t k = 0; k < state_batches.size(); ++k) {
@@ -408,6 +430,8 @@ float *SolutionGradient::SolutionCotangents(size_t k) { return solution_cotangen
 const float *SolutionGradient::ConstantStateGradients(size_t k) const {
   return constant_gradients_.at(k).data();
 }
+
+const float *SolutionGradient::Adjoints(size_t k) const { return adjoints_.at(k).data(); }
 
 const float *SolutionGradient::ResidualCotangents(size_t i) const {
   return residual_cotangents_.at(i).data();

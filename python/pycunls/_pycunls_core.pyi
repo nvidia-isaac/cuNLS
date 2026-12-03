@@ -2701,6 +2701,11 @@ class SolutionGradient:
         After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of num_active_factors x residuals_size floats owned by this object.
         """
 
+    def adjoints(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        After backward(): lambda = (H + mu diag H)^-1 xbar of state batch k, a CUDA array (DLPack) of num_active_states x tangent_size floats owned by this object (constant rows are 0). dL/dtheta = -lambda^T d(grad F)/dtheta for any input theta: residual_cotangents gives the part through the residual values; the part through the Jacobians (sum r^T d(J lambda)/dtheta, zero at zero residual) needs lambda.
+        """
+
     def constant_state_gradients(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
         """
         After backward(): dL/d(state) of state batch k's constant states, a CUDA array (DLPack) of num_active_states x tangent_size floats owned by this object (free rows are 0).

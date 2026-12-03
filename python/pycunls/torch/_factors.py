@@ -175,6 +175,53 @@ class VectorPrior(Builtin):
         return {"target": slots[0].shape}
 
 
+class PointToPoint(Builtin):
+    """Aligns a pose's ``source`` point (body frame, ``[3]``) with ``target`` (world, ``[3]``):
+    r = target - (R source + t)."""
+
+    def __init__(self):
+        super().__init__(_core.PointToPointFactorBatch, slots=("pose",),
+                         data=("target", "source"))
+
+    def item_shapes(self, slots):
+        return {"target": (3,), "source": (3,)}
+
+
+class PointToPlane(Builtin):
+    """Point-to-plane distance: r = normal · (target - (R source + t)), the normal (``[3]``) in
+    the world frame."""
+
+    def __init__(self):
+        super().__init__(_core.PointToPlaneFactorBatch, slots=("pose",),
+                         data=("target", "source", "normal"))
+
+    def item_shapes(self, slots):
+        return {"target": (3,), "source": (3,), "normal": (3,)}
+
+
+class Reprojection(Builtin):
+    """A world point seen by a camera pose (world_from_camera) at ``observation`` (normalized
+    image coordinates, ``[2]``): P_c = R^T (point - t), r = P_c.xy / P_c.z - observation (zero for
+    P_c.z < 1e-3). Slots: pose, point (a Vector(3) state)."""
+
+    def __init__(self):
+        super().__init__(_core.ReprojectionFactorBatch, slots=("pose", "point"),
+                         data=("observation",))
+
+    def item_shapes(self, slots):
+        return {"observation": (2,)}
+
+
+class PnP(Builtin):
+    """Reprojection of a known world ``point`` (``[3]``, data): the pose's only state."""
+
+    def __init__(self):
+        super().__init__(_core.PnPFactorBatch, slots=("pose",), data=("observation", "point"))
+
+    def item_shapes(self, slots):
+        return {"observation": (2,), "point": (3,)}
+
+
 class VectorBetween(Builtin):
     """Relates vector states a and b by ``delta``: r = a - b - delta."""
 
@@ -278,4 +325,23 @@ REFERENCE_RESIDUALS: Dict[str, Callable[..., torch.Tensor]] = {
     "SE3PriorFactorBatch": lambda X, Z: se3_log(mm(se3_inverse(Z), X)),
     # Delta = B⁻¹ A (the inverse relative pose); residual Log(Delta A⁻¹ B).
     "SE3BetweenFactorBatch": lambda A, B, D: se3_log(mm(D, mm(se3_inverse(A), B))),
+    "PointToPointFactorBatch": lambda T, p, q: p - _transform(T, q),
+    "PointToPlaneFactorBatch": lambda T, p, q, n: (n * (p - _transform(T, q))).sum(-1, True),
+    "ReprojectionFactorBatch": lambda T, P, z: _project(T, P) - z,
+    "PnPFactorBatch": lambda T, z, P: _project(T, P) - z,
 }
+
+
+def _transform(T: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    """R q + t per item."""
+    return (T[:, :3, :3] * q[:, None, :]).sum(-1) + T[:, :3, 3]
+
+
+def _project(T: torch.Tensor, P: torch.Tensor, z_threshold: float = 1e-3) -> torch.Tensor:
+    """P_c = R^T (P - t) projected, xy / z; 0 where P_c.z < z_threshold (as the kernels)."""
+    d = P - T[:, :3, 3]
+    pc = (T[:, :3, :3] * d[:, :, None]).sum(-2)
+    z = pc[:, 2:]
+    valid = z >= z_threshold
+    return torch.where(valid, pc[:, :2] / torch.where(valid, z, torch.ones_like(z)),
+                       torch.zeros_like(pc[:, :2]))
