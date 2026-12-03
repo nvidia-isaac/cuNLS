@@ -81,7 +81,8 @@ __device__ void SegmentedAdd(float *out, int key, float v) {
 
 __global__ void factor_problem_kernel(float *const *pointers, size_t num_items, size_t slots,
                                       const BatchView *batches, int num_batches, int num_problems,
-                                      int *factor_problem, int *error) {
+                                      int residual_batch, int *factor_problem, int *error,
+                                      int *where) {
   const size_t f = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (f >= num_items) return;
   int problem = -1;
@@ -104,6 +105,12 @@ __global__ void factor_problem_kernel(float *const *pointers, size_t num_items, 
       problem = id;
     } else if (id != problem) {
       atomicOr(error, kMixedFactor);
+      // The first mixed factor, for the error message: {batch, factor, subproblem, subproblem}.
+      if (where != nullptr && atomicCAS(&where[1], -1, static_cast<int>(f)) == -1) {
+        where[0] = residual_batch;
+        where[2] = problem;
+        where[3] = id;
+      }
     }
   }
   factor_problem[f] = problem;
@@ -372,12 +379,12 @@ std::vector<BatchView> MakeViews(const Problem &problem,
  */
 void LaunchFactorProblem(cudaStream_t stream, const Problem &problem, size_t i,
                          float *const *pointers, const BatchView *views, int num_views,
-                         int *factor_problem, int *error) {
+                         int *factor_problem, int *error, int *where = nullptr) {
   const size_t n = problem.GetResidualBatches()[i].GetFactorBatch()->NumActiveFactors();
   if (n == 0) return;
   factor_problem_kernel<<<Blocks(n), kThreads, 0, stream>>>(
       pointers, n, problem.NumStatePointers(i) / n, views, num_views,
-      static_cast<int>(problem.NumProblems()), factor_problem, error);
+      static_cast<int>(problem.NumProblems()), static_cast<int>(i), factor_problem, error, where);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
@@ -444,8 +451,9 @@ void ProblemPartition::Build(cudaStream_t stream, const Problem &problem,
   // validate. A partition must have one id array per state batch.
   if (!HasPartition(problem)) return;
 
-  error_.resize(1);
+  error_.resize(5);  // flags, then where a factor mixes subproblems (-1: none)
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(error_.data(), 0, sizeof(int), stream));
+  THROW_ON_CUDA_ERROR(cudaMemsetAsync(error_.data() + 1, 0xFF, 4 * sizeof(int), stream));
   const std::vector<BatchView> views =
       MakeViews(problem, [&](size_t b) { return states[b].data(); });
   // Reused across solves (no allocation once sized); the copy is ordered on
@@ -460,7 +468,7 @@ void ProblemPartition::Build(cudaStream_t stream, const Problem &problem,
   for (size_t i = 0; i < residual_batches.size(); ++i) {
     LaunchFactorProblem(stream, problem, i, state.GetStatePointers()[i].data(), d_views,
                         static_cast<int>(views.size()), factor_problem_.data() + offset,
-                        error_.data());
+                        error_.data(), error_.data() + 1);
     offset += residual_batches[i].GetFactorBatch()->NumActiveFactors();
   }
 
@@ -478,15 +486,18 @@ void ProblemPartition::Build(cudaStream_t stream, const Problem &problem,
     first_column += static_cast<int>((count - batch->NumConstStates()) * batch->TangentSize());
   }
 
-  int error = 0;
+  int report[5] = {0, -1, -1, -1, -1};
   THROW_ON_CUDA_ERROR(
-      cudaMemcpyAsync(&error, error_.data(), sizeof(int), cudaMemcpyDeviceToHost, stream));
+      cudaMemcpyAsync(report, error_.data(), sizeof(report), cudaMemcpyDeviceToHost, stream));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  const int error = report[0];
   if (error & kMixedFactor) {
     throw std::invalid_argument(
-        "Problem partition: a factor connects states of different subproblems. Fix: every "
-        "factor must read states of one subproblem only; give the states it connects the same "
-        "subproblem id (or solve without a partition).");
+        "Problem partition: a factor connects states of different subproblems (factor " +
+        std::to_string(report[2]) + " of residual batch " + std::to_string(report[1]) +
+        " reads subproblems " + std::to_string(report[3]) + " and " + std::to_string(report[4]) +
+        "). Fix: every factor must read states of one subproblem only; give the states it "
+        "connects the same subproblem id (or solve without a partition).");
   }
   if (error & kIdOutOfRange) {
     throw std::invalid_argument("Problem partition: a subproblem id is outside [0, " +
