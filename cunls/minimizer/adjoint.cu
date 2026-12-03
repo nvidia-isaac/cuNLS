@@ -24,7 +24,6 @@
 #include "cunls/common/helper.h"
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/adjoint.h"
-#include "cunls/minimizer/factor_states.h"
 #include "cunls/minimizer/minimizer.h"
 #include "cunls/minimizer/residual_batch.h"
 #include "cunls/minimizer/sparse_matrix.h"
@@ -50,8 +49,8 @@ namespace internal {
 namespace {
 
 constexpr int kThreads = 256;
-/** State batches of the item kernel's table (LocateFactorStates' limit). */
-constexpr int kMaxBatches = kMaxLocatedStateBatches;
+/** State batches the item kernel resolves pointers against (a kernel parameter). */
+constexpr int kMaxBatches = 32;
 /** State slots of one factor (a kernel parameter). */
 constexpr int kMaxSlots = 16;
 
@@ -59,6 +58,9 @@ unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kT
 
 /** One state batch as the item kernel sees it. */
 struct BatchView {
+  const float *base;         ///< The minimizer's copy of the batch's states.
+  int count;                 ///< Active states.
+  int ambient;               ///< Floats per state.
   const int *column_offset;  ///< Reduced column per state, -1 if constant.
   float *gradient;           ///< Constant-state gradients (tangent rows), or nullptr.
 };
@@ -119,11 +121,12 @@ __global__ void ZeroSingularRowsKernel(size_t num_rows, const int *row_problem, 
 /**
  * One thread per item t (factor f = order[t], or t): v = J̃ λ over the free
  * slots, r̄_f = -v (natural order), and J̃ᵀ r̄ accumulated into the gradients
- * of the constant slots. `states` locates every slot's state
- * (LocateFactorStates, natural order).
+ * of the constant slots. A slot's state is found from its pointer into the
+ * minimizer's state copies.
  */
 __global__ void ItemAdjointKernel(int num_items, int m, int num_columns, const int *order,
-                                  const int2 *states, const __grid_constant__ SlotTable slots,
+                                  float *const *state_pointers,
+                                  const __grid_constant__ SlotTable slots,
                                   const __grid_constant__ BatchTable batches, const float *lambda,
                                   const float *jacobians, float *residual_cotangents) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -133,10 +136,20 @@ __global__ void ItemAdjointKernel(int num_items, int m, int num_columns, const i
   int batch_of[kMaxSlots];
   int index[kMaxSlots];
   for (int b = 0; b < slots.num_slots; ++b) {
-    const int2 at = states[static_cast<size_t>(f) * slots.num_slots + b];
-    batch_of[b] = at.x;
-    index[b] = at.y;
-    column[b] = at.x >= 0 ? batches.batch[at.x].column_offset[at.y] : -1;
+    const float *p = state_pointers[static_cast<size_t>(f) * slots.num_slots + b];
+    column[b] = -1;
+    batch_of[b] = -1;
+    index[b] = 0;
+    for (int k = 0; k < batches.num_batches; ++k) {
+      const BatchView &v = batches.batch[k];
+      const ptrdiff_t offset = p - v.base;
+      if (offset >= 0 && offset < static_cast<ptrdiff_t>(v.count) * v.ambient) {
+        batch_of[b] = k;
+        index[b] = static_cast<int>(offset / v.ambient);
+        column[b] = v.column_offset[index[b]];
+        break;
+      }
+    }
   }
   const float *J = jacobians + static_cast<size_t>(t) * m * num_columns;
   for (int r = 0; r < m; ++r) {
@@ -241,7 +254,6 @@ void Adjoint::SetUp(cudaStream_t stream, const Problem &problem, const ProblemPa
   }
   raw_residuals_.resize(raw);
   workspace_.resize(workspace);
-  factor_states_ = LocateFactorStates(stream, problem);
   const size_t num_problems = partition.NumProblems();
   lambda_squared_.resize(num_problems);
   status_.resize(num_problems);
@@ -299,9 +311,10 @@ void Adjoint::Propagate(cudaStream_t stream, const Problem &problem, const Minim
   BatchTable table{};
   table.num_batches = static_cast<int>(state_batches.size());
   for (size_t k = 0; k < state_batches.size(); ++k) {
-    table.batch[k] = {column_offsets_[k].data(), buffers.constant_state_gradients.empty()
-                                                     ? nullptr
-                                                     : buffers.constant_state_gradients[k]};
+    table.batch[k] = {
+        state.GetStates()[k].data(), count_[k], static_cast<int>(state_batches[k]->AmbientSize()),
+        column_offsets_[k].data(),
+        buffers.constant_state_gradients.empty() ? nullptr : buffers.constant_state_gradients[k]};
   }
   const auto &residual_batches = problem.GetResidualBatches();
   for (size_t i = 0; i < residual_batches.size(); ++i) {
@@ -317,9 +330,8 @@ void Adjoint::Propagate(cudaStream_t stream, const Problem &problem, const Minim
     float *const *pointers = state.GetStatePointers()[i].data();
     if (n > 0) {
       const int *order = analytic[i] ? system.EvaluationOrder(i) : nullptr;
-      ItemAdjointKernel<<<Blocks(n), kThreads, 0, stream>>>(n, m, num_columns, order,
-                                                            factor_states_[i].data(), slots, table,
-                                                            lambda.data(), jacobians, rbar);
+      ItemAdjointKernel<<<Blocks(n), kThreads, 0, stream>>>(
+          n, m, num_columns, order, pointers, slots, table, lambda.data(), jacobians, rbar);
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       if (rbar != nullptr) {
         // r̄ of the rows the system holds -> r̄ of the batch's raw residuals.
