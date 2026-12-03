@@ -26,6 +26,7 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/block_tridiagonal_solver.h"
+#include "cunls/linear_solver/stage_layout.h"
 #include "cunls/minimizer/problem.h"
 #include "cunls/state/state_batch.h"
 
@@ -338,110 +339,57 @@ bool Fail(const std::string &msg) {
 bool BlockTridiagonalSolver::Initialize(cudaStream_t stream, const Problem &problem,
                                         const CSRSparseMatrix &spd_matrix,
                                         const dvector<float> &rhs, dvector<float> &result) {
-  num_rows_ = spd_matrix.NumRows();
-  if (rhs.size() != num_rows_ || result.size() != num_rows_) {
+  const size_t num_rows = spd_matrix.NumRows();
+  if (rhs.size() != num_rows || result.size() != num_rows) {
     return Fail("rhs / result size does not match the matrix");
   }
-  const auto &batches = problem.GetStateBatches();
-  const auto &stage_ids = problem.StateStages();
-  const auto &problem_ids = problem.StateProblemIds();
-  if (stage_ids.size() != batches.size()) {
-    return Fail("the problem has no state stages (Problem::SetStateStages)");
+  StageLayout layout;
+  const std::string error = StageLayout::Build(stream, problem, num_rows, kMaxStageSize, &layout);
+  if (!error.empty()) return Fail(error);
+  // The CSR entries' slots in the stage blocks: the upper blocks only (D, C_k).
+  const int K = layout.num_stages, m = layout.stage_size;
+  const size_t mm = static_cast<size_t>(m) * m, c_offset = layout.BlockFloats();
+  const std::vector<int> offsets = Download(spd_matrix.row_offsets.data(), num_rows + 1);
+  const std::vector<int> cols = Download(spd_matrix.col_ids.data(), spd_matrix.NumNonZeros());
+  std::vector<int> entry_slot(cols.size(), -1);
+  for (size_t r = 0; r < num_rows; ++r) {
+    const int a = layout.column_slot[r];
+    const int pk_a = a / m, off_a = a % m;
+    for (int e = offsets[r]; e < offsets[r + 1]; ++e) {
+      const int c = layout.column_slot[cols[e]];
+      const int pk_c = c / m, off_c = c % m;
+      if (pk_a / K != pk_c / K) return Fail("the matrix couples two subproblems");
+      const size_t base = static_cast<size_t>(pk_a) * mm + static_cast<size_t>(off_a) * m + off_c;
+      if (pk_c == pk_a) {
+        entry_slot[e] = static_cast<int>(base);
+      } else if (pk_c == pk_a + 1) {
+        entry_slot[e] = static_cast<int>(c_offset + base);
+      } else if (pk_c != pk_a - 1) {
+        return Fail("the matrix couples stages " + std::to_string(pk_a % K) + " and " +
+                    std::to_string(pk_c % K) + ": it is not block tridiagonal in stage order");
+      }
+    }
   }
-  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  entry_slot_ = dvector<int>(entry_slot);
+  Initialize(stream, layout);
+  return true;
+}
 
-  // Every unknown (reduced row) in the order of the normal equations: state
-  // batches in order, their non-constant states in order, tangent components.
-  struct Unknown {
-    int problem, stage, offset;
-  };
-  std::vector<Unknown> unknowns;
-  unknowns.reserve(num_rows_);
-  num_problems_ = static_cast<int>(problem.NumProblems());
+void BlockTridiagonalSolver::Initialize(cudaStream_t stream, const StageLayout &layout) {
+  num_rows_ = layout.column_slot.size();
+  num_problems_ = layout.num_problems;
+  num_stages_ = layout.num_stages;
+  stage_size_ = layout.stage_size;
   int device = 0;
   THROW_ON_CUDA_ERROR(cudaGetDevice(&device));
   THROW_ON_CUDA_ERROR(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device));
-  std::vector<std::vector<int>> sizes(num_problems_);  // [p][k]
-  for (size_t b = 0; b < batches.size(); ++b) {
-    const StateBatch *batch = batches[b];
-    const size_t n = batch->NumActiveStates();
-    const int tangent = static_cast<int>(batch->TangentSize());
-    std::vector<char> constant(n, 0);
-    for (int id : Download(batch->ConstStateIds(), batch->NumConstStates())) {
-      if (id >= 0 && static_cast<size_t>(id) < n) constant[id] = 1;
-    }
-    const std::vector<int> stages = Download(stage_ids[b], n);
-    const std::vector<int> ids =
-        problem_ids.size() == batches.size() ? Download(problem_ids[b], n) : std::vector<int>(n, 0);
-    for (size_t s = 0; s < n; ++s) {
-      if (constant[s]) continue;
-      const int p = ids[s], k = stages[s];
-      if (p < 0 || p >= num_problems_ || k < 0) {
-        return Fail("invalid subproblem id or stage of state " + std::to_string(s) +
-                    " of state batch " + std::to_string(b));
-      }
-      if (static_cast<int>(sizes[p].size()) <= k) sizes[p].resize(k + 1, 0);
-      for (int c = 0; c < tangent; ++c) unknowns.push_back({p, k, sizes[p][k]++});
-    }
-  }
-  if (unknowns.size() != num_rows_) {
-    return Fail("the unknowns of the problem do not match the matrix rows");
-  }
-  num_stages_ = 1;
-  stage_size_ = 1;
-  for (const auto &s : sizes) {
-    num_stages_ = std::max(num_stages_, static_cast<int>(s.size()));
-    for (int v : s) stage_size_ = std::max(stage_size_, v);
-  }
-  if (stage_size_ > kMaxStageSize) {
-    return Fail("a stage has " + std::to_string(stage_size_) + " unknowns; at most " +
-                std::to_string(kMaxStageSize) + " are supported");
-  }
-  const int P = num_problems_, K = num_stages_, m = stage_size_;
-  const size_t mm = static_cast<size_t>(m) * m;
-  const size_t c_offset = static_cast<size_t>(P) * K * mm;
-
-  std::vector<int> stage_sizes(static_cast<size_t>(P) * K, 0);
-  for (int p = 0; p < P; ++p) {
-    for (size_t k = 0; k < sizes[p].size(); ++k) stage_sizes[p * K + k] = sizes[p][k];
-  }
-  std::vector<int> row_slot(num_rows_);
-  for (size_t r = 0; r < num_rows_; ++r) {
-    const Unknown &u = unknowns[r];
-    row_slot[r] = (u.problem * K + u.stage) * m + u.offset;
-  }
-  const std::vector<int> offsets = Download(spd_matrix.row_offsets.data(), num_rows_ + 1);
-  const std::vector<int> cols = Download(spd_matrix.col_ids.data(), spd_matrix.NumNonZeros());
-  std::vector<int> entry_slot(cols.size(), -1);
-  for (size_t r = 0; r < num_rows_; ++r) {
-    const Unknown &a = unknowns[r];
-    for (int e = offsets[r]; e < offsets[r + 1]; ++e) {
-      const Unknown &c = unknowns[cols[e]];
-      if (a.problem != c.problem) {
-        return Fail("the matrix couples two subproblems");
-      }
-      const size_t base = static_cast<size_t>(a.problem * K + a.stage) * mm;
-      if (c.stage == a.stage) {
-        entry_slot[e] = static_cast<int>(base + a.offset * m + c.offset);
-      } else if (c.stage == a.stage + 1) {
-        entry_slot[e] = static_cast<int>(c_offset + base + a.offset * m + c.offset);
-      } else if (c.stage != a.stage - 1) {
-        return Fail("the matrix couples stages " + std::to_string(a.stage) + " and " +
-                    std::to_string(c.stage) + ": it is not block tridiagonal in stage order");
-      }
-    }
-  }
-  if (2 * c_offset > static_cast<size_t>(INT32_MAX)) {
-    return Fail("the block storage exceeds 2^31 floats");
-  }
-  entry_slot_ = dvector<int>(entry_slot);
-  row_slot_ = dvector<int>(row_slot);
-  stage_sizes_ = dvector<int>(stage_sizes);
-  blocks_.resize(2 * c_offset);
-  vectors_.resize(static_cast<size_t>(P) * K * m);
+  row_slot_ = dvector<int>(layout.column_slot);
+  stage_sizes_ = dvector<int>(layout.stage_sizes);
+  blocks_.resize(2 * layout.BlockFloats());
+  vectors_.resize(layout.VectorFloats());
   num_singular_.resize(1);  // here, not in Solve: Solve may run under CUDA-graph capture
-  LogMessage("BlockTridiagonalSolver: {} subproblems, {} stages, stage blocks of {}", P, K, m);
-  return true;
+  LogMessage("BlockTridiagonalSolver: {} subproblems, {} stages, stage blocks of {}", num_problems_,
+             num_stages_, stage_size_);
 }
 
 void BlockTridiagonalSolver::ClearMatrixStorage(cudaStream_t stream) {

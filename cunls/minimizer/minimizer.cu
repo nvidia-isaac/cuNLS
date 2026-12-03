@@ -36,6 +36,7 @@
 #include "cunls/minimizer/residual_batch.h"
 #include "cunls/minimizer/schur_system.h"
 #include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/stage_block_system.h"
 
 namespace cunls {
 namespace {
@@ -284,6 +285,10 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
   };
   switch (options.linear_system) {
     case LinearSystemType::Assembled:
+      // Trajectories: H in the block-tridiagonal solver's own stage blocks.
+      if (options.sparse_linear_solver_type == SparseLinearSolverType::BlockTridiagonal) {
+        return std::make_unique<StageBlockSystem>(!options.disable_safety_checks);
+      }
       return std::make_unique<NormalEquations>(create_solver(options.sparse_linear_solver_type));
     case LinearSystemType::SchurComplement:
       // The reduced system has a sparse block pattern (dense covisibility
