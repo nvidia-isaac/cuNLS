@@ -29,6 +29,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -402,6 +403,31 @@ TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
 }
 
 /**
+ * Connected components are analyzed apart and identical ones share one analysis: B copies of a
+ * structure have B times the panels, factor and flops of one copy, and the schedule of one
+ * (the copies are independent: the same number of levels).
+ */
+TEST(BlockSparseCholeskyPlanTest, CopiesShareTheAnalysisOfOne) {
+  auto plan_of = [](const BlockPattern &pattern) {
+    const HostSystem s = MakeSystem(pattern, 1);
+    DeviceSystem d(s);
+    CudaStream stream;
+    BlockSparseCholeskySolver solver;
+    EXPECT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+    return solver.Plan();
+  };
+  for (const BlockPattern &one : {BlockChain(40, 6), Grid(4, 4, 2)}) {
+    const internal::CholeskyPlan single = plan_of(one);
+    const internal::CholeskyPlan copies = plan_of(Replicate(one, 7));
+    EXPECT_EQ(copies.panels.size(), 7 * single.panels.size());
+    EXPECT_EQ(copies.factor_size, 7 * single.factor_size);
+    EXPECT_NEAR(copies.flops, 7 * single.flops, 1e-6 * copies.flops);
+    EXPECT_EQ(copies.num_levels, single.num_levels);
+    EXPECT_STREQ(copies.ordering, single.ordering);
+  }
+}
+
+/**
  * SetRowActivity: a block-diagonal system of three independent chains with
  * the middle chain declared idle. Its panels are skipped (an indefinite
  * matrix there does not fail the solve), its solution entries are 0, and the
@@ -668,6 +694,58 @@ TEST(BlockSparseCholeskyBenchmark, DISABLED_SolveTime) {
   }
   THROW_ON_CUDA_ERROR(cudaEventDestroy(start));
   THROW_ON_CUDA_ERROR(cudaEventDestroy(stop));
+}
+
+/**
+ * Host time of the symbolic analysis (internal::AnalyzeCholesky) of batches: B copies of one
+ * structure (one analysis shared) and B copies of eleven structures, the setup of a new batch.
+ * Run: nls_tests --gtest_also_run_disabled_tests --gtest_filter='*AnalysisTime'.
+ */
+TEST(BlockSparseCholeskyBenchmark, DISABLED_AnalysisTime) {
+  auto graph_of = [](const BlockPattern &p, std::vector<int> &start, std::vector<int> &offsets,
+                     std::vector<int> &adjacency) {
+    const int nb = static_cast<int>(p.sizes.size());
+    std::vector<std::vector<int>> adj(nb);
+    for (const auto &[i, j] : p.pairs) {
+      adj[i].push_back(j);
+      adj[j].push_back(i);
+    }
+    start.assign(1, 0);
+    offsets.assign(1, 0);
+    adjacency.clear();
+    for (int v = 0; v < nb; ++v) {
+      start.push_back(start.back() + p.sizes[v]);
+      adjacency.insert(adjacency.end(), adj[v].begin(), adj[v].end());
+      offsets.push_back(static_cast<int>(adjacency.size()));
+    }
+  };
+  for (const int copies : {1024, 4096}) {
+    BlockPattern uniform = Replicate(BlockChain(84, 6), copies), mixed;
+    for (int c = 0; c < copies; ++c) {
+      const BlockPattern one = BlockChain(44 + 4 * (c % 11), 6);
+      const int base = static_cast<int>(mixed.sizes.size());
+      mixed.sizes.insert(mixed.sizes.end(), one.sizes.begin(), one.sizes.end());
+      for (const auto &[i, j] : one.pairs) mixed.pairs.insert({base + i, base + j});
+    }
+    for (const auto &[name, pattern] :
+         {std::make_pair("uniform", &uniform), std::make_pair("mixed", &mixed)}) {
+      std::vector<int> start, offsets, adjacency;
+      graph_of(*pattern, start, offsets, adjacency);
+      double best = 1e30;
+      for (int rep = 0; rep < 3; ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const internal::CholeskyPlan plan =
+            internal::AnalyzeCholesky(start.back(), start, offsets, adjacency);
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        best = std::min(best, ms);
+        ASSERT_EQ(plan.n, start.back());
+      }
+      std::printf("BENCH chol_analysis %-8s copies=%5d supervariables=%7zu ms=%8.2f\n", name,
+                  copies, pattern->sizes.size(), best);
+    }
+  }
 }
 
 }  // namespace

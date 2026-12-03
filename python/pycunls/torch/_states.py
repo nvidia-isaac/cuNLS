@@ -18,7 +18,6 @@ states that factors connect to by slicing, like tensors)."""
 
 from __future__ import annotations
 
-import functools
 from typing import Any, Optional, Tuple
 
 import numpy as np
@@ -71,6 +70,12 @@ class StateType:
 
     def __repr__(self) -> str:
         return f"pycunls.torch.{self.name}"
+
+    def __eq__(self, other) -> bool:   # by value: Vector(3) == Vector(3), also under dynamo
+        return isinstance(other, StateType) and other.name == self.name
+
+    def __hash__(self) -> int:
+        return hash(self.name)
 
 
 class _VectorType(StateType):
@@ -141,7 +146,6 @@ SE3: StateType = _SE3Type()
 SO3: StateType = _SO3Type()
 
 
-@functools.lru_cache(maxsize=None)
 def Vector(dim: int) -> StateType:
     """Vectors of ``dim`` components (``VectorStateBatch``)."""
     return _VectorType(int(dim))
@@ -149,7 +153,7 @@ def Vector(dim: int) -> StateType:
 
 class States:
     """A named set of states of one problem instance, returned by
-    :meth:`pycunls.torch.Problem.state`. Index it like a tensor to connect factors:
+    :meth:`pycunls.torch.Problem.add_state`. Index it like a tensor to connect factors:
     ``pose[:-1]``, ``pose[1:]``, ``pose[0]``, ``pose[[0, 3]]`` or ``pose`` itself (all)."""
 
     def __init__(self, name: str, kind: StateType, count: int):

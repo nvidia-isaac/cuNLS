@@ -14,8 +14,9 @@
 # limitations under the License.
 
 """The PyTorch part of the backward pass: from the residual cotangents and constant-state
-gradients the C++ pass returns, to the gradients of the layer's inputs (data, state values) and
-of the PyTorch factors' parameters, by ``torch.func`` VJPs of the factors' residuals."""
+gradients the C++ pass returns, to the gradients of the problem's values (factor data, fixed
+states' values) and of the PyTorch factors' parameters, by ``torch.func`` VJPs of the factors'
+residuals."""
 
 from __future__ import annotations
 
@@ -23,92 +24,94 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from ._batched import BatchedProblem, FactorBlock
+from ._evaluation import mark_items
+from ._structure import FactorBlock, Structure
 
 _VjpFn = Callable[..., Tuple[torch.Tensor, ...]]
 
 
 class GradientMap:
-    """Maps the C++ backward pass's outputs to input and parameter gradients.
+    """Maps the C++ backward pass's outputs to value and parameter gradients.
 
-    One VJP function per factor batch and set of differentiated data arrays, built on first
-    use and (with ``compile``) ``torch.compile``'d: the VJPs are many small kernels, so eager
-    PyTorch would spend more time launching them than the solver spends differentiating.
+    One VJP function per factor set and set of differentiated data arrays, built on first use
+    and (with ``compile``) ``torch.compile``'d with automatic dynamic shapes: the VJPs are many
+    small kernels, so eager PyTorch would spend more time launching them than the solver spends
+    differentiating. The functions are shared by every structure (batch) the factor set is in.
     """
 
-    def __init__(self, batched: BatchedProblem, compile: bool):
-        self.batched, self.compile = batched, compile
-        self._fns: Dict[Tuple[int, Tuple[int, ...]], _VjpFn] = {}
+    def __init__(self, compile: bool):
+        self.compile = compile
+        self._fns: Dict[tuple, _VjpFn] = {}
 
-    def __call__(self, rbars: List[torch.Tensor], constant: List[Optional[torch.Tensor]],
-                 names: Sequence[str], params: Sequence[torch.Tensor]
-                 ) -> Tuple[Dict[str, torch.Tensor], List[torch.Tensor]]:
-        """Gradients of the inputs ``names`` (buffer layouts, ``[B * rows, ...]``) and of
-        ``params``. Free states' rows get zero (the solution does not depend on the initial
-        guess); inputs no gradient reaches get zeros."""
-        batched, wanted = self.batched, set(names)
-        grads: Dict[str, torch.Tensor] = {}
-        for (name, block), g in zip(batched.states.items(), constant):
-            if name in wanted:
-                grads[name] = (block.kind.to_ambient(block.buffer, g) if g is not None
-                               else torch.zeros_like(block.buffer))
+    def __call__(self, structure: Structure, rbars: List[torch.Tensor],
+                 constant: List[Optional[torch.Tensor]], wanted: Sequence[bool],
+                 params: Sequence[torch.Tensor]
+                 ) -> Tuple[List[Optional[torch.Tensor]], List[torch.Tensor]]:
+        """Gradients of the values ``wanted`` (``Problem.values()`` order; None for the others)
+        and of ``params``. Free states' rows get zero (the solution does not depend on the
+        initial guess)."""
+        grads: List[Optional[torch.Tensor]] = [None] * len(wanted)
+        for k, (block, g) in enumerate(zip(structure.states, constant)):
+            if wanted[k]:
+                grads[k] = (block.kind.to_ambient(block.buffer, g) if g is not None
+                            else torch.zeros_like(block.buffer))
         param_grads = [torch.zeros_like(p) for p in params]
         index = {id(p): i for i, p in enumerate(params)}
-        for k, (block, rbar) in enumerate(zip(batched.factors, rbars)):
-            needed = tuple(i for i, name in enumerate(block.decl.data) if name in wanted)
+        for block, rbar, positions in zip(structure.factors, rbars, structure.value_index()):
+            needed = tuple(i for i, pos in enumerate(positions) if wanted[pos])
             if block.module is not None:
-                self._module(k, block, rbar, needed, grads, param_grads, index)
+                out = self._module(structure, block, rbar, needed, param_grads, index)
             elif needed:
-                self._builtin(k, block, rbar, needed, grads)
-        for name in names:
-            if name not in grads:
-                grads[name] = torch.zeros_like(batched.data[name])
+                out = self._builtin(structure, block, rbar, needed)
+            else:
+                out = {}
+            for i, g in out.items():
+                grads[positions[i]] = g
         return grads, param_grads
 
     # -- built-in factors: VJP of the reference residual ----------------------------------------
 
-    def _builtin(self, k: int, block: FactorBlock, rbar: torch.Tensor, needed: Tuple[int, ...],
-                 grads: Dict[str, torch.Tensor]) -> None:
+    def _builtin(self, structure: Structure, block: FactorBlock, rbar: torch.Tensor,
+                 needed: Tuple[int, ...]) -> Dict[int, torch.Tensor]:
         if block.reference is None:
             raise NotImplementedError(
-                f"SolveLayer: the data {[block.decl.data[i] for i in needed]} of "
-                f"{block.decl.factor.__name__} has no gradient (a built-in factor without a "
-                "PyTorch reference residual). Fix: pass it without requires_grad, model the "
-                "parameter as a fixed state, or write the factor as a pycunls.torch.Factor.")
-        fn = self._function((k, needed), lambda: _builtin_vjp(block, needed))
-        data = [self.batched.data[name] for name in block.decl.data]
-        out = fn(self.batched.factor_states(block), data, rbar * block.decl.weight)
-        for i, g in zip(needed, out):
-            grads[block.decl.data[i]] = g
+                f"pycunls.torch: the data {[block.set.data[i] for i in needed]} of "
+                f"{block.set.factor!r} has no gradient (a built-in factor without a PyTorch "
+                "reference residual). Fix: pass it without requires_grad, model the parameter "
+                "as a fixed state, or write the factor as a pycunls.torch.Factor.")
+        fn = self._function((block.set.ident(), needed), lambda: _builtin_vjp(block, needed))
+        states, rbar = structure.factor_states(block), rbar * block.set.weight
+        mark_items(states + block.data + [rbar])
+        out = fn(states, block.data, rbar)
+        return dict(zip(needed, out))
 
     # -- PyTorch factors: VJP of the module ----------------------------------------------------
 
-    def _module(self, k: int, block: FactorBlock, rbar: torch.Tensor, needed: Tuple[int, ...],
-                grads: Dict[str, torch.Tensor], param_grads: List[torch.Tensor],
-                index: Dict[int, int]) -> None:
+    def _module(self, structure: Structure, block: FactorBlock, rbar: torch.Tensor,
+                needed: Tuple[int, ...], param_grads: List[torch.Tensor],
+                index: Dict[int, int]) -> Dict[int, torch.Tensor]:
         needed = tuple(i for i in needed if i in block.spec.data)
         named = {n: p for n, p in block.module.named_parameters() if p.requires_grad}
         if not needed and not named:
-            return
-        fn = self._function((k, needed), lambda: _module_vjp(block, needed))
-        data = [self.batched.data[name] for name in block.decl.data]
+            return {}
+        fn = self._function((block.set.ident(), needed), lambda: _module_vjp(block, needed))
         r0, r1 = block.spec.rows
-        g_params, g_data = fn(named, dict(block.module.named_buffers()),
-                              self.batched.factor_states(block), data,
-                              (rbar[:, r0:r1] * block.decl.weight).contiguous())
-        for i, g in zip(needed, g_data):
-            grads[block.decl.data[i]] = g
+        states = structure.factor_states(block)
+        rbar = (rbar[:, r0:r1] * block.set.weight).contiguous()
+        mark_items(states + block.data + [rbar])
+        g_params, g_data = fn(named, dict(block.module.named_buffers()), states, block.data, rbar)
         for n, g in g_params.items():
             j = index.get(id(named[n]))
             if j is not None:
                 param_grads[j] = param_grads[j] + g
+        return dict(zip(needed, g_data))
 
     def _function(self, key, build: Callable[[], _VjpFn]) -> _VjpFn:
         fn = self._fns.get(key)
         if fn is None:
             fn = build()
             if self.compile:
-                fn = torch.compile(fn, dynamic=False)
+                fn = torch.compile(fn)
             self._fns[key] = fn
         return fn
 

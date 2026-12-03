@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 
 namespace cunls {
@@ -527,22 +528,6 @@ double EstimatedMicroseconds(const Symbolic &s) {
 
 namespace {
 
-/** The supervariable graph from its CSR adjacency. */
-Graph MakeGraph(const std::vector<int> &supervariable_start,
-                const std::vector<int> &adjacency_offsets, const std::vector<int> &adjacency) {
-  Graph g;
-  g.start = supervariable_start;
-  const int nb = static_cast<int>(g.start.size()) - 1;
-  g.weight.resize(nb);
-  g.adj.resize(nb);
-  for (int v = 0; v < nb; ++v) {
-    g.weight[v] = g.start[v + 1] - g.start[v];
-    g.adj[v].assign(adjacency.begin() + adjacency_offsets[v],
-                    adjacency.begin() + adjacency_offsets[v + 1]);
-  }
-  return g;
-}
-
 /**
  * The symbolic factorization of the cheaper of two orderings by
  * EstimatedMicroseconds(): nested dissection, and minimum degree unless the
@@ -695,6 +680,57 @@ void Schedule(const std::vector<int> &col_panel, CholeskyPlan &plan) {
   for (int l = num_levels - 1; l >= 0; --l) emit(Phase::kBackward, levels[l], levels[l].backward);
 }
 
+/** The analysis of one connected component, in its own (local) columns. */
+struct ComponentPlan {
+  CholeskyPlan plan;           ///< perm, panels, below_rows, sizes, flops (local columns).
+  std::vector<int> col_panel;  ///< Per local permuted column: its panel.
+  const char *ordering = "";   ///< The ordering ChooseOrdering kept.
+};
+
+ComponentPlan AnalyzeComponent(const Graph &g, int64_t num_edges) {
+  ComponentPlan c;
+  c.plan.n = g.start.back();
+  const Symbolic s = ChooseOrdering(g, num_edges, &c.ordering);
+  c.plan.flops = s.flops;
+  c.plan.num_supernodes = static_cast<int>(s.supernodes.size());
+  c.col_panel = BuildPanels(g, s, c.plan);
+  return c;
+}
+
+struct KeyHash {
+  size_t operator()(const std::vector<int> &key) const {
+    uint64_t h = key.size();
+    for (int x : key) h = Mix(h ^ static_cast<uint64_t>(static_cast<uint32_t>(x)));
+    return static_cast<size_t>(h);
+  }
+};
+
+/**
+ * Appends component `c` to `plan` (and its panels' columns to `col_panel`): its columns,
+ * rows, panels and storage after those already there. `columns` maps its local columns to
+ * the matrix's.
+ */
+void Append(const ComponentPlan &c, const std::vector<int> &columns, CholeskyPlan &plan,
+            std::vector<int> &col_panel) {
+  const int col_base = static_cast<int>(plan.perm.size());
+  const int row_base = static_cast<int>(plan.below_rows.size());
+  const int panel_base = static_cast<int>(plan.panels.size());
+  for (int col : c.plan.perm) plan.perm.push_back(columns[col]);
+  for (int row : c.plan.below_rows) plan.below_rows.push_back(row + col_base);
+  for (CholeskyPlan::Panel panel : c.plan.panels) {
+    panel.col += col_base;
+    panel.rows_offset += row_base;
+    panel.offset += plan.factor_size;
+    if (panel.diagonal_offset >= 0) panel.diagonal_offset += plan.diagonal_size;
+    plan.panels.push_back(panel);
+  }
+  for (int p : c.col_panel) col_panel.push_back(p + panel_base);
+  plan.factor_size += c.plan.factor_size;
+  plan.diagonal_size += c.plan.diagonal_size;
+  plan.flops += c.plan.flops;
+  plan.num_supernodes += c.plan.num_supernodes;
+}
+
 }  // namespace
 
 CholeskyPlan AnalyzeCholesky(int n, const std::vector<int> &supervariable_start,
@@ -703,12 +739,75 @@ CholeskyPlan AnalyzeCholesky(int n, const std::vector<int> &supervariable_start,
   CholeskyPlan plan;
   plan.n = n;
   if (n == 0) return plan;
-  const Graph g = MakeGraph(supervariable_start, adjacency_offsets, adjacency);
-  plan.num_supervariables = g.Size();
-  const Symbolic s = ChooseOrdering(g, static_cast<int64_t>(adjacency.size()), &plan.ordering);
-  plan.flops = s.flops;
-  plan.num_supernodes = static_cast<int>(s.supernodes.size());
-  Schedule(BuildPanels(g, s, plan), plan);
+  // Each connected component apart (the factor of a block-diagonal matrix is block diagonal);
+  // components of one structure (weights and adjacency) are analyzed once and their panels
+  // copied with offsets: a batch of instances costs the analysis of its distinct instances.
+  const int nb = static_cast<int>(supervariable_start.size()) - 1;
+  plan.num_supervariables = nb;
+  plan.perm.reserve(n);
+  std::vector<int> col_panel;
+  col_panel.reserve(n);
+  std::unordered_map<std::vector<int>, ComponentPlan, KeyHash> analyses;
+  std::vector<int> local(nb, -1), vertices, stack, columns;
+  for (int root = 0; root < nb; ++root) {
+    if (local[root] >= 0) continue;
+    vertices.clear();
+    local[root] = 0;
+    stack.push_back(root);
+    while (!stack.empty()) {
+      const int v = stack.back();
+      stack.pop_back();
+      vertices.push_back(v);
+      for (int e = adjacency_offsets[v]; e < adjacency_offsets[v + 1]; ++e) {
+        if (local[adjacency[e]] < 0) {
+          local[adjacency[e]] = 0;
+          stack.push_back(adjacency[e]);
+        }
+      }
+    }
+    std::sort(vertices.begin(), vertices.end());
+    const int size = static_cast<int>(vertices.size());
+    std::vector<int> key;  // the weights, then per vertex its degree and local neighbors
+    key.reserve(4 * static_cast<size_t>(size));
+    columns.clear();
+    for (int i = 0; i < size; ++i) {
+      const int v = vertices[i];
+      local[v] = i;
+      key.push_back(supervariable_start[v + 1] - supervariable_start[v]);
+      for (int c = supervariable_start[v]; c < supervariable_start[v + 1]; ++c) {
+        columns.push_back(c);
+      }
+    }
+    for (int v : vertices) {
+      key.push_back(adjacency_offsets[v + 1] - adjacency_offsets[v]);
+      for (int e = adjacency_offsets[v]; e < adjacency_offsets[v + 1]; ++e) {
+        key.push_back(local[adjacency[e]]);
+      }
+    }
+    auto it = analyses.find(key);
+    if (it == analyses.end()) {
+      Graph g;
+      g.start.assign(1, 0);
+      g.weight.resize(size);
+      g.adj.resize(size);
+      int64_t edges = 0;
+      for (int i = 0; i < size; ++i) {
+        const int v = vertices[i];
+        g.weight[i] = supervariable_start[v + 1] - supervariable_start[v];
+        g.start.push_back(g.start.back() + g.weight[i]);
+        for (int e = adjacency_offsets[v]; e < adjacency_offsets[v + 1]; ++e) {
+          g.adj[i].push_back(local[adjacency[e]]);
+        }
+        edges += static_cast<int64_t>(g.adj[i].size());
+      }
+      it = analyses.emplace(std::move(key), AnalyzeComponent(g, edges)).first;
+    }
+    const ComponentPlan &c = it->second;
+    plan.ordering =
+        (plan.perm.empty() || plan.ordering == c.ordering) ? c.ordering : "per component";
+    Append(c, columns, plan, col_panel);
+  }
+  Schedule(col_panel, plan);
   return plan;
 }
 

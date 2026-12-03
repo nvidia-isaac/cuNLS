@@ -3,7 +3,7 @@
 """Learning a dynamics correction end to end through a batched MPC (pycunls.torch).
 
 Every drone of a batch plans N thrust commands to reach its goal with cuNLS (one subproblem per
-drone, block-tridiagonal solver). The planner's model is cuNLS's QuadrotorFactorBatch (no air
+drone). The planner's model is cuNLS's QuadrotorFactorBatch (no air
 drag) plus a small MLP correction of the acceleration written in PyTorch: a hybrid factor, the
 analytic part in C++, only the MLP differentiated by PyTorch. The "real" drones (a
 differentiable PyTorch simulator) have drag. Training minimizes the real distance to the goal
@@ -19,7 +19,6 @@ import argparse
 import math
 import time
 
-import numpy as np
 import torch
 
 import pycunls
@@ -51,39 +50,64 @@ def mlp(hidden: int) -> torch.nn.Module:
 class LearnedQuadrotor(pt.Factor):
     """QuadrotorFactorBatch (C++, analytic) + a learned acceleration on the velocity rows:
     r_v = v1 - v0 - dt (a_nominal + a_learned)."""
+    base = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=SLOTS, data=("dt",),
+                      parameters=parameters())
     rows = slice(6, 9)
 
     def __init__(self, hidden: int = 64):
         super().__init__()
-        self.base = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=SLOTS, data=("dt",),
-                               parameters=parameters())
         self.net = mlp(hidden)
 
     def residual(self, v0, w0, f, dt):
         return -dt[:, None] * self.net(torch.cat([v0, w0, f / (MASS * G)], -1))
 
 
-def mpc_problem(horizon: int, dynamics, **dynamics_kwargs) -> pt.Problem:
-    """One drone: poses, velocities and body rates 0..N (state 0 fixed: the measured state),
+class Planner(torch.nn.Module):
+    """The MPC of a batch of drones as a layer: (start pose, velocity, goal) -> thrusts.
+
+    Per drone: poses, velocities and body rates 0..N (state 0 fixed: the measured state),
     thrusts 0..N-1, the dynamics, and costs that are weak next to the dynamics (whose residuals
     are O(dt)): approach the goal, reach it at the end, stay near hover thrust."""
-    S = horizon + 1
-    prob = pt.Problem()
-    stages = np.arange(S)
-    pose = prob.state("pose", pt.SE3, S, fixed=[0], stages=stages)
-    vel = prob.state("vel", pt.Vector(3), S, fixed=[0], stages=stages)
-    rate = prob.state("rate", pt.Vector(3), S, fixed=[0], stages=stages)
-    thrust = prob.state("thrust", pt.Vector(4), horizon, init=torch.full((horizon, 4), HOVER),
-                        stages=np.arange(horizon))
-    prob.factor(dynamics, pose[:-1], vel[:-1], rate[:-1], thrust, pose[1:], vel[1:], rate[1:],
-                data={"dt": torch.full((horizon,), DT)}, **dynamics_kwargs)
-    prob.factor(pycunls.SE3PriorFactorBatch, pose, data={"goal": torch.eye(4)[None]},
-                weight=0.02)
-    prob.factor(pycunls.SE3PriorFactorBatch, pose[-1], data={"goal_final": torch.eye(4)[None]},
-                weight=0.2)
-    prob.factor(pycunls.PriorVectorFactorBatch, thrust, data={"hover": torch.full((1, 4), HOVER)},
-                weight=0.01)
-    return prob
+
+    def __init__(self, horizon: int, dynamics: pt.Factor, iterations: int = 15):
+        super().__init__()
+        self.horizon, self.dynamics = horizon, dynamics
+        self.solver = pt.Solver(iterations=iterations, linear_solver="BlockTridiagonal")
+
+    def build(self, start, velocity, goal, horizon: int):
+        """The MPC problem of a batch of drones with one horizon; returns it and its pose and
+        thrust handles. start, goal [B, 4, 4], velocity [B, 3]."""
+        N = horizon
+        p = pt.Problem(batch_size=start.shape[0])
+        pose = p.add_state(pt.SE3, N + 1, init=start[:, None], fixed=0, name="pose")
+        vel = p.add_state(pt.Vector(3), N + 1, init=velocity[:, None], fixed=0, name="vel")
+        rate = p.add_state(pt.Vector(3), N + 1, fixed=0, name="rate")
+        thrust = p.add_state(pt.Vector(4), N, init=HOVER, name="thrust")
+        p.add_factor(self.dynamics, pose[:-1], vel[:-1], rate[:-1], thrust, pose[1:], vel[1:],
+                     rate[1:], dt=DT)
+        p.add_factor(pt.SE3Prior(), pose, target=goal[:, None], weight=0.02)
+        p.add_factor(pt.SE3Prior(), pose[-1], target=goal[:, None], weight=0.2)
+        p.add_factor(pt.VectorPrior(), thrust, target=HOVER, weight=0.01)
+        return p, pose, thrust
+
+    def forward(self, start, velocity, goal, horizons=None):
+        """Plans every drone: (pose [B, H + 1, 4, 4], thrust [B, H, 4]), H the longest horizon.
+
+        ``horizons`` ([B] ints, optional) gives every drone its own horizon: the drones of one
+        horizon form one problem, and pt.Problem.batch joins them into one solve of a batch of
+        different structures. A drone's plan is padded after its horizon."""
+        if horizons is None:
+            p, pose, thrust = self.build(start, velocity, goal, self.horizon)
+            sol = self.solver(p)
+            return sol[pose], sol[thrust]
+        groups = [(int(h), torch.nonzero(horizons == h).flatten())
+                  for h in torch.unique(horizons)]
+        parts = [self.build(start[i], velocity[i], goal[i], h)[0] for h, i in groups]
+        sol = self.solver(pt.Problem.batch(parts))
+        back = torch.argsort(torch.cat([i for _, i in groups]))    # back to the drones' order
+        pose, _ = sol.padded("pose")
+        thrust, _ = sol.padded("thrust")
+        return pose[back], thrust[back]
 
 
 def real_step(T, v, w, f):
@@ -102,29 +126,34 @@ def real_step(T, v, w, f):
     return T1, v + DT * acc, w + DT * wdot
 
 
-def scenario(B: int, horizon: int, gen: torch.Generator):
-    """Random starts (with velocity) and goals: the layer's inputs, and the goal positions."""
-    start = torch.rand(B, 3, generator=gen, device="cuda") * 2 - 1
-    goal = start + torch.rand(B, 3, generator=gen, device="cuda") * 2 - 1
-    v0 = torch.rand(B, 3, generator=gen, device="cuda") * 4 - 2
-    pose = torch.eye(4, device="cuda").repeat(B, horizon + 1, 1, 1)
-    pose[:, :, :3, 3] = start[:, None]
-    goals = torch.eye(4, device="cuda").repeat(B, 1, 1, 1)
-    goals[:, :, :3, 3] = goal[:, None]
-    return dict(pose=pose, vel=v0[:, None].expand(B, horizon + 1, 3), goal=goals,
-                goal_final=goals), goal
+def scenario(B: int, gen: torch.Generator):
+    """Random starts (with velocity) and goals: start and goal poses, initial velocities."""
+    start = torch.eye(4, device="cuda").repeat(B, 1, 1)
+    start[:, :3, 3] = torch.rand(B, 3, generator=gen, device="cuda") * 2 - 1
+    goal = start.clone()
+    goal[:, :3, 3] += torch.rand(B, 3, generator=gen, device="cuda") * 2 - 1
+    velocity = torch.rand(B, 3, generator=gen, device="cuda") * 4 - 2
+    return start, velocity, goal
 
 
-def episode(layer: pt.SolveLayer, horizon: int, gen: torch.Generator):
-    """Plan, then execute the plan on the real drones: (real, planned) squared final errors."""
-    inputs, goal = scenario(layer.batch_size, horizon, gen)
-    sol = layer(**inputs)
-    T, v = sol.pose[:, 0], sol.vel[:, 0]
+def episode(planner: Planner, B: int, gen: torch.Generator, horizons=None):
+    """Plan, then execute each drone's plan on the real drones: (real, planned) mean squared
+    final errors. ``horizons``: per drone (else the planner's)."""
+    start, velocity, goal = scenario(B, gen)
+    pose, thrust = planner(start, velocity, goal, horizons)
+    steps = (horizons if horizons is not None
+             else torch.full((B,), planner.horizon, device="cuda"))
+    T, v = start, velocity
     w = torch.zeros_like(v)
-    for k in range(horizon):
-        T, v, w = real_step(T, v, w, sol.thrust[:, k])
-    real = (T[:, :3, 3] - goal).square().sum(-1).mean()
-    planned = (sol.pose[:, -1, :3, 3] - goal).square().sum(-1).mean()
+    for k in range(thrust.shape[1]):                  # a drone stops after its horizon
+        T1, v1, w1 = real_step(T, v, w, thrust[:, k])
+        flying = (k < steps)[:, None]
+        T = torch.where(flying[:, :, None], T1, T)
+        v, w = torch.where(flying, v1, v), torch.where(flying, w1, w)
+    target = goal[:, :3, 3]
+    final_plan = pose[torch.arange(B, device="cuda"), steps]
+    real = (T[:, :3, 3] - target).square().sum(-1).mean()
+    planned = (final_plan[:, :3, 3] - target).square().sum(-1).mean()
     return real, planned
 
 
@@ -135,19 +164,32 @@ def main():
     ap.add_argument("--steps", type=int, default=200, help="training steps")
     ap.add_argument("--hidden", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--mixed", type=int, default=0, metavar="H_MIN",
+                    help="train with a random horizon in [H_MIN, --horizon] per drone and step "
+                         "(batches of different structures); evaluate at several horizons. "
+                         "Short horizons leave the goal unreachable: the Gauss-Newton implicit "
+                         "gradient is then biased and training does not converge yet")
     a = ap.parse_args()
     torch.manual_seed(0)
-    layer = pt.SolveLayer(mpc_problem(a.horizon, LearnedQuadrotor(a.hidden)), a.drones,
-                          iterations=15, linear_solver="BlockTridiagonal")
-    opt = torch.optim.Adam(layer.parameters(), lr=a.lr)
+    planner = Planner(a.horizon, LearnedQuadrotor(a.hidden)).cuda()
+    opt = torch.optim.Adam(planner.parameters(), lr=a.lr)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.steps, eta_min=a.lr / 30)
     test = torch.Generator(device="cuda")
 
-    def evaluate():
+    def evaluate(horizon=None):
         test.manual_seed(1234)
+        h = None if horizon is None else torch.full((a.drones,), horizon, device="cuda")
         with torch.no_grad():
-            real, planned = episode(layer, a.horizon, test)
+            real, planned = episode(planner, a.drones, test, h)
         return math.sqrt(real.item()), math.sqrt(planned.item())
+
+    def sample_horizons():
+        if not a.mixed:
+            return None
+        return torch.randint(a.mixed, a.horizon + 1, (a.drones,), device="cuda")
+
+    tested = sorted({a.mixed, (a.mixed + a.horizon) // 2, a.horizon}) if a.mixed else [None]
+    errors = {h: evaluate(h)[0] for h in tested}
 
     real, planned = evaluate()
     print(f"before training: real final error {real:.3f} m (the plan predicts {planned:.3f} m)")
@@ -156,7 +198,7 @@ def main():
     torch.cuda.synchronize()
     start = time.perf_counter()
     for step in range(a.steps):
-        loss, _ = episode(layer, a.horizon, gen)
+        loss, _ = episode(planner, a.drones, gen, sample_horizons())
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -168,6 +210,9 @@ def main():
     real, planned = evaluate()
     print(f"after training:  real final error {real:.3f} m (the plan predicts {planned:.3f} m); "
           f"{per_step * 1e3:.1f} ms per training step ({a.drones} drones x {a.horizon} steps)")
+    if a.mixed:
+        for h in tested:
+            print(f"  horizon {h:2d}: real final error {errors[h]:.3f} -> {evaluate(h)[0]:.3f} m")
 
 
 if __name__ == "__main__":

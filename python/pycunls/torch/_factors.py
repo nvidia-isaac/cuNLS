@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Factors written in PyTorch (:class:`Factor`), built-in analytic parts of hybrid factors
-(:class:`Builtin`), and what the rest of the front end reads about a factor
+"""Factors written in PyTorch (:class:`Factor`), built-in factors (:class:`Builtin` and the
+common ones by name: :class:`SE3Prior`, :class:`SE3Between`, :class:`VectorPrior`,
+:class:`VectorBetween`), and what the rest of the front end reads about a factor
 (:class:`FactorSpec`)."""
 
 from __future__ import annotations
@@ -25,8 +26,24 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from .. import _pycunls_core as _core
 from ._lie import mm, se3_inverse, se3_log
 from ._states import StateType
+
+
+class Data:
+    """Annotates a :class:`Factor`'s data argument with the shape of one factor's item, so
+    its values broadcast like tensors in ``Problem.add_factor`` (a number fills it)::
+
+        def residual(self, x: pt.Vector(3), target: pt.Data(3), scale: pt.Data()):
+
+    Without it a data value is given per factor (``[n, *item]``, batched ``[B, n, *item]``)."""
+
+    def __init__(self, *shape: int):
+        self.shape = tuple(int(d) for d in shape)
+
+    def __repr__(self) -> str:
+        return f"pt.Data{self.shape}"
 
 
 class Factor(torch.nn.Module):
@@ -35,11 +52,11 @@ class Factor(torch.nn.Module):
 
     The signature declares the factor. Parameters annotated with a state type (:data:`SE3`,
     :func:`Vector`, ...) are the states one factor reads, in slot order; the others are the
-    factor's data, one tensor per factor. Every argument comes batched: ``[n, *shape]``. The
-    residual returns ``[n, m]``::
+    factor's data (``Problem.add_factor`` keywords, optionally annotated with :class:`Data`).
+    Every argument comes batched: ``[n, *shape]``. The residual returns ``[n, m]``::
 
         class Spring(pt.Factor):
-            def residual(self, a: pt.Vector(3), b: pt.Vector(3), rest_length):
+            def residual(self, a: pt.Vector(3), b: pt.Vector(3), rest_length: pt.Data()):
                 d = b - a
                 return d - rest_length[:, None] * d / d.norm(dim=-1, keepdim=True)
 
@@ -68,28 +85,104 @@ class Factor(torch.nn.Module):
     def residual(self, *args) -> torch.Tensor:  # pragma: no cover - abstract
         raise NotImplementedError(f"{type(self).__name__}: implement residual().")
 
+    def data_names(self) -> Tuple[str, ...]:
+        """The names of the factor's data (``Problem.add_factor`` keywords): the residual's
+        arguments that are not states; for a hybrid, the base's data first."""
+        params = list(inspect.signature(self.residual).parameters.values())
+        if self.base is not None:
+            own = [p.name for p in params if p.name not in self.base.slots]
+            return tuple(self.base.data) + tuple(n for n in own if n not in self.base.data)
+        hints = _annotations(self.residual)
+        return tuple(p.name for p in params if not isinstance(hints.get(p.name), StateType))
+
+    def item_shapes(self, slots: Sequence[StateType]) -> Dict[str, Tuple[int, ...]]:
+        """The item shapes its :class:`Data` annotations declare."""
+        hints = _annotations(self.residual)
+        return {name: hint.shape for name, hint in hints.items() if isinstance(hint, Data)}
+
     def forward(self, *args) -> torch.Tensor:
         """Same as :meth:`residual` (so ``torch.func.functional_call`` can call it)."""
         return self.residual(*args)
 
 
-@dataclasses.dataclass
 class Builtin:
-    """A built-in factor batch class as the analytic part of a hybrid :class:`Factor`.
+    """A built-in (C++, analytic Jacobians) factor: pass it to ``Problem.add_factor``, or use it
+    as the ``base`` of a hybrid :class:`Factor`. The common ones have their own names
+    (:class:`SE3Prior`, :class:`VectorBetween`, ...)::
+
+        quad = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=("T0", "v0", "w0", "f", "T1",
+                          "v1", "w1"), data=("dt",), parameters=params)
+        p.add_factor(quad, pose[:-1], vel[:-1], rate[:-1], thrust, pose[1:], vel[1:], rate[1:],
+                     dt=0.05)
 
     Args:
         cls: The ``pycunls`` factor batch class.
-        slots: A name for each of its state slots (the hybrid's correction refers to them).
-        data: The names of the factor data its constructor takes, in order.
-        **kwargs: Other constructor arguments (e.g. ``parameters``).
+        slots: A name for each of its state slots (a hybrid's correction reads them by name).
+        data: Names for the data arrays its constructor takes, in order.
+        **kwargs: Other constructor arguments (e.g. ``parameters``). Two built-ins are the same
+            factor (one factor set in a batch, one setup) when their class, names and these
+            objects are: create a built-in with such arguments once, not per forward pass.
     """
-    cls: Any
-    slots: Tuple[str, ...]
-    data: Tuple[str, ...]
-    kwargs: Dict[str, Any]
 
     def __init__(self, cls, slots: Sequence[str], data: Sequence[str] = (), **kwargs):
         self.cls, self.slots, self.data, self.kwargs = cls, tuple(slots), tuple(data), kwargs
+
+    def data_names(self) -> Tuple[str, ...]:
+        return self.data
+
+    def item_shapes(self, slots: Sequence[StateType]) -> Dict[str, Tuple[int, ...]]:
+        """The shape of one factor's item of each data array, where known (its values then
+        broadcast like tensors, e.g. a number to a whole vector)."""
+        return {}
+
+    def key(self) -> tuple:
+        """Equal for equal built-ins (class, names, the identity of the other arguments)."""
+        return (self.cls, self.slots, self.data,
+                tuple(sorted((k, id(v)) for k, v in self.kwargs.items())))
+
+    def __repr__(self) -> str:
+        return f"pt.Builtin({self.cls.__name__}, slots={self.slots}, data={self.data})"
+
+
+class SE3Prior(Builtin):
+    """Pulls an SE(3) pose to ``target`` (``[4, 4]``): r = Log(target⁻¹ pose), [ω, v]."""
+
+    def __init__(self):
+        super().__init__(_core.SE3PriorFactorBatch, slots=("pose",), data=("target",))
+
+    def item_shapes(self, slots):
+        return {"target": (4, 4)}
+
+
+class SE3Between(Builtin):
+    """Relates SE(3) poses a and b by ``delta`` (``[4, 4]``, the inverse relative pose
+    b⁻¹ a): r = Log(delta a⁻¹ b)."""
+
+    def __init__(self):
+        super().__init__(_core.SE3BetweenFactorBatch, slots=("a", "b"), data=("delta",))
+
+    def item_shapes(self, slots):
+        return {"delta": (4, 4)}
+
+
+class VectorPrior(Builtin):
+    """Pulls a vector state to ``target``: r = x - target."""
+
+    def __init__(self):
+        super().__init__(_core.PriorVectorFactorBatch, slots=("x",), data=("target",))
+
+    def item_shapes(self, slots):
+        return {"target": slots[0].shape}
+
+
+class VectorBetween(Builtin):
+    """Relates vector states a and b by ``delta``: r = a - b - delta."""
+
+    def __init__(self):
+        super().__init__(_core.VectorBetweenFactorBatch, slots=("a", "b"), data=("delta",))
+
+    def item_shapes(self, slots):
+        return {"delta": slots[0].shape}
 
 
 @dataclasses.dataclass
@@ -137,16 +230,13 @@ def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequen
             raise TypeError(f"{owner}: residual() reads {declared} but is connected to "
                             f"{list(slot_types)}. Fix: connect one state set per annotated "
                             "state parameter, in order.")
-    if len(rest) != len(data_names):
-        raise TypeError(f"{owner}.residual takes {len(rest)} data argument(s) "
-                        f"{[p.name for p in rest]} but {len(data_names)} data array(s) "
-                        f"{list(data_names)} were given. Fix: pass data={{name: tensor}} in the "
-                        "order of the residual's data arguments.")
+    data_read = [list(data_names).index(p.name) for p in rest]
     # The residual size: one evaluation on one item at identity states.
     device = data[0].device if data else next(
         (p.device for p in factor.parameters()), torch.device("cuda"))
     with torch.no_grad():
-        args = [slot_types[k].identity(1, device) for k in read_slots] + [d[:1] for d in data]
+        args = ([slot_types[k].identity(1, device) for k in read_slots]
+                + [data[i][:1] for i in data_read])
         out = factor.residual(*args)
     if out.dim() != 2 or out.shape[0] != 1:
         raise TypeError(f"{owner}.residual must return [n, m] (got shape {tuple(out.shape)} for "
@@ -161,8 +251,7 @@ def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequen
         size = base_residual_size
     else:
         r0, r1, size = 0, m, m
-    spec = FactorSpec(list(slot_types), read_slots, list(range(len(data_names))), (r0, r1), size,
-                      "forward")
+    spec = FactorSpec(list(slot_types), read_slots, data_read, (r0, r1), size, "forward")
     mode = factor.jacobian
     if mode == "auto":
         mode = "reverse" if (r1 - r0) < len(spec.read_columns) else "forward"

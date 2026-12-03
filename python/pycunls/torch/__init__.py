@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""cuNLS for PyTorch: factors written in PyTorch, and batched solves as differentiable layers.
+"""cuNLS for PyTorch: nonlinear least-squares solves as differentiable layers, with factors
+written in PyTorch.
 
-Declare the problem of one instance, then solve it for a batch of instances inside a model::
+Build the problem from tensors in your model's ``forward`` and solve it with a
+:class:`Solver`, a submodule like any layer::
 
-    import torch, pycunls
+    import torch
     import pycunls.torch as pt
 
     class Dynamics(pt.Factor):                      # an nn.Module: its parameters train
@@ -28,30 +30,34 @@ Declare the problem of one instance, then solve it for a batch of instances insi
         def residual(self, x0: pt.Vector(2), u: pt.Vector(2), x1: pt.Vector(2), dt):
             return x1 - x0 - dt[:, None] * self.net(torch.cat([x0, u], -1))
 
-    prob = pt.Problem()
-    x = prob.state("x", pt.Vector(2), N + 1, fixed=[0])
-    u = prob.state("u", pt.Vector(2), N)
-    prob.factor(Dynamics(), x[:-1], u, x[1:], data={"dt": torch.full((N,), 0.1)})
-    prob.factor(pycunls.PriorVectorFactorBatch, x[-1], data={"goal": torch.zeros(1, 2)})
+    class Planner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dynamics = Dynamics()
+            self.solver = pt.Solver(iterations=10)
 
-    layer = pt.SolveLayer(prob, batch_size=1024, iterations=10)
-    sol = layer(x=x_init, goal=goals)               # x_init [1024, N + 1, 2], goals [1024, 1, 2]
-    loss = cost(sol.u)
-    loss.backward()                                 # -> goals.grad, x_init.grad (fixed rows),
-                                                    #    the Dynamics parameters
+        def forward(self, x0, goal):                # [B, 2], [B, 2]
+            p = pt.Problem(batch_size=x0.shape[0])
+            x = p.add_state(pt.Vector(2), N + 1, init=x0[:, None], fixed=0)
+            u = p.add_state(pt.Vector(2), N)
+            p.add_factor(self.dynamics, x[:-1], u, x[1:], dt=0.1)
+            p.add_factor(pt.VectorPrior(), x[-1], target=goal[:, None], weight=10.0)
+            return self.solver(p)[u]                # [B, N, 2], differentiable
 
-The solution is differentiable with respect to every input (factor data, fixed states' values)
-and the factors' parameters, by implicit differentiation at the solution (one extra linear solve).
+Instances of different structures (counts, connections) form one batch with
+``pt.Problem.batch([...])``. The solution is differentiable with respect to every tensor the
+problem was built from (factor data, fixed states' values) and the factors' parameters, by
+implicit differentiation at the solution (one extra linear solve).
 """
 
-from ._factors import Builtin, Factor
-from ._layer import Solution, SolveLayer
+from ._factors import Builtin, Data, Factor, SE3Between, SE3Prior, VectorBetween, VectorPrior
 from ._lie import mm, mv, se3_exp, se3_hat, se3_inverse, se3_log, so3_exp, so3_hat, so3_log
 from ._problem import Problem
+from ._solver import Solution, Solver
 from ._states import SE3, SO3, States, StateType, Vector
 
 __all__ = [
-    "Problem", "SolveLayer", "Solution", "Factor", "Builtin", "States", "StateType", "SE3",
-    "SO3", "Vector", "mm", "mv", "so3_hat", "so3_exp", "so3_log", "se3_hat", "se3_exp",
-    "se3_log", "se3_inverse",
+    "Problem", "Solver", "Solution", "Factor", "Data", "Builtin", "SE3Prior", "SE3Between",
+    "VectorPrior", "VectorBetween", "States", "StateType", "SE3", "SO3", "Vector", "mm", "mv",
+    "so3_hat", "so3_exp", "so3_log", "se3_hat", "se3_exp", "se3_log", "se3_inverse",
 ]

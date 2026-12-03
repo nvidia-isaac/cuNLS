@@ -33,18 +33,18 @@ disagree strongly at the solution.
 * **Constraints**: differentiated through their augmented-Lagrangian rows at the final multipliers
   and penalties, the KKT sensitivity up to O(1/penalty).
 * **Gauge freedom**: the gradient of a gauge-invariant loss is exact; otherwise hold a state
-  constant, or set a damping (``SolutionGradient(minimizer, damping=...)``, ``SolveLayer(...,
-  backward_damping=...)``).
+  constant, or set a damping (``SolutionGradient(minimizer, damping=...)``,
+  ``pt.Solver(backward_damping=...)``).
 
 PyTorch: a solve as a layer
 ---------------------------
 
-``pycunls.torch`` declares the problem of one instance and solves it for a batch as a
-differentiable layer (``torch.compile`` and CUDA graphs supported):
+``pycunls.torch`` builds problems from tensors inside a model's ``forward`` and solves them with
+``pt.Solver``, an ``nn.Module`` (``torch.compile`` and CUDA graphs supported):
 
 .. code-block:: python
 
-   import torch, pycunls
+   import torch
    import pycunls.torch as pt
 
    class Range(pt.Factor):                         # an nn.Module: its parameters train
@@ -55,19 +55,35 @@ differentiable layer (``torch.compile`` and CUDA graphs supported):
        def residual(self, p: pt.Vector(2), anchor: pt.Vector(2), r):   # batched [n, ...]
            return ((p - anchor).norm(dim=-1) - self.scale * r)[:, None]
 
-   prob = pt.Problem()                             # one instance
-   p = prob.state("p", pt.Vector(2), 1)
-   a = prob.state("a", pt.Vector(2), 3, fixed=[0, 1, 2])
-   prob.factor(Range(), p, a, data={"r": torch.ones(3)})
+   class Locator(torch.nn.Module):
+       def __init__(self):
+           super().__init__()
+           self.range, self.solver = Range(), pt.Solver()
 
-   layer = pt.SolveLayer(prob, batch_size=256)
-   sol = layer(a=anchors, r=ranges)                # [256, 3, 2], [256, 3]
-   loss(sol.p).backward()                          # anchors.grad, ranges.grad, the factor's scale
+       def forward(self, anchors, ranges):         # [B, 3, 2], [B, 3]
+           p = pt.Problem(batch_size=anchors.shape[0])
+           pos = p.add_state(pt.Vector(2), 1)
+           anchor = p.add_state(pt.Vector(2), 3, init=anchors, fixed=[0, 1, 2])
+           p.add_factor(self.range, pos, anchor, r=ranges)
+           return self.solver(p)[pos]              # [B, 1, 2]
 
-States slice like tensors to connect factors (``pose[:-1]``, ``pose[1:]``). A factor's
-``residual`` declares its states by annotation (``pt.SE3``, ``pt.SO3``, ``pt.Vector(d)``); the
-other arguments are its data. A hybrid factor adds a PyTorch correction to a built-in factor
-(``pt.Builtin``). Write per-item matrix products with ``pt.mm`` / ``pt.mv``, not ``@``.
+   loss(Locator().cuda()(anchors, ranges)).backward()   # anchors.grad, ranges.grad, scale
+
+* **Building.** ``add_state(kind, count, init=, fixed=, bounds=, name=)`` returns states that
+  slice like tensors to connect factors (``x[:-1]``, ``x[1:]``); ``add_factor(factor, *states,
+  weight=, loss=, **data)`` takes the factor's data by name; ``add_constraint`` adds equality or
+  inequality constraints. Values are ``[count, ...]`` / ``[n, ...]`` for one instance and get a
+  leading ``B`` with ``Problem(batch_size=B)``; size-1 dimensions broadcast.
+* **Factors.** A ``pt.Factor``'s ``residual`` declares its states by annotation (``pt.SE3``,
+  ``pt.SO3``, ``pt.Vector(d)``); the other arguments are its data (``pt.Data(*shape)`` lets
+  numbers broadcast). Built-ins: ``pt.SE3Prior()``, ``pt.SE3Between()``, ``pt.VectorPrior()``,
+  ``pt.VectorBetween()``, and any ``pycunls`` factor batch through ``pt.Builtin``. A hybrid factor
+  adds a PyTorch correction to a built-in (its ``base``). Write per-item matrix products with
+  ``pt.mm`` / ``pt.mv``, not ``@``. Create factors once (as submodules), not per call.
+* **Batches of different structures.** Build one problem per instance (or per group of identical
+  instances) and join them with ``pt.Problem.batch([...])``; read the solution with
+  ``sol.split(x)``, or ``sol.flat(x)`` with ``sol.counts(x)`` / ``sol.instance_index(x)``.
+  ``pt.Solver`` sets each structure up once; identical instances share one analysis.
 
 C++ and the low-level Python API
 --------------------------------

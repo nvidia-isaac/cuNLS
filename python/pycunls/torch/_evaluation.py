@@ -36,6 +36,24 @@ from .._arrays import borrow_stream
 from ._factors import Factor, FactorSpec
 
 
+def _bucket(n: int) -> int:
+    """The smallest size >= n of the form k * 2^(e - 3): at most 12.5% more items, eight sizes
+    per octave."""
+    if n <= 16:
+        return n
+    step = 1 << (n.bit_length() - 4)
+    return -(-n // step) * step
+
+
+def mark_items(tensors, dim: int = 0) -> None:
+    """Marks the item dimension of tensors dynamic for ``torch.compile``: one compilation
+    serves every number of items (batch structures change it; automatic dynamic shapes do not
+    catch it through ``vmap``)."""
+    for t in tensors:
+        if t.dim() > dim:
+            torch._dynamo.maybe_mark_dynamic(t, dim)
+
+
 class Linearizer:
     """Residuals and Jacobians of a :class:`Factor` on gathered states (``[n, *shape]`` per
     read slot) and data rows.
@@ -73,9 +91,9 @@ class Linearizer:
 
             return r, torch.func.vmap(column)(*basis).permute(1, 2, 0)
 
-        if compile:
-            residual = torch.compile(residual, dynamic=False)
-            linearize = torch.compile(linearize, dynamic=False)
+        if compile:   # automatic dynamic shapes: one compilation serves every batch size
+            residual = torch.compile(residual)
+            linearize = torch.compile(linearize)
         self.residual, self.linearize = residual, linearize
 
     def basis(self, n: int, device) -> List[torch.Tensor]:
@@ -121,8 +139,14 @@ class _CallSite:
         self.pointers = view(sp_ptr, wp.uint64, (n, len(spec.slots)))
         self.ids = (wp.to_torch(view(ids_ptr, wp.int32, (n,))).long() if ids_ptr
                     else torch.arange(n, device=device) % batch.num_active_factors)
-        self.states = [torch.empty((n,) + spec.slots[k].shape, device=device)
+        # PyTorch evaluates m >= n items (a bucket size, so batches of many structures reuse a
+        # few compiled shapes); rows n..m-1 repeat real items and are dropped.
+        self.m = _bucket(n)
+        self.states = [torch.empty((self.m,) + spec.slots[k].shape, device=device)
                        for k in spec.reads]
+        self.pad = torch.arange(self.m, device=device) % n if self.m > n else None
+        if self.pad is not None:
+            self.ids = self.ids[self.pad]
         self.columns = torch.as_tensor(spec.read_columns, device=device)
 
     def run(self, batch: "TorchFactorBatch") -> None:
@@ -133,21 +157,24 @@ class _CallSite:
         if batch.base is not None:
             batch.base.evaluate_items(res_ptr, jac_ptr, sp_ptr, stream, ids_ptr, self.n)
         wstream = borrow_stream(stream)
+        n, m = self.n, self.m
         for k, out in zip(spec.reads, self.states):
-            flat = out.view(self.n, -1)
+            flat = out[:n].view(n, -1)
             wp.launch(_gather_kernel, dim=flat.shape, inputs=[self.pointers, k],
                       outputs=[wp.from_torch(flat)], stream=wstream)
+            if m > n:
+                out[n:] = out[:m - n]
         data = [batch.data[i].index_select(0, self.ids) for i in spec.data]
         r0, r1 = spec.rows
         if self.jac is None:
-            r = batch.linearizer.residual(self.states, data)
+            r = batch.linearizer.residual(self.states, data)[:n]
             if batch.base is None:
                 self.res.copy_(r)
             else:
                 self.res[:, r0:r1] += r
             return
-        r, J = batch.linearizer.linearize(self.states, data,
-                                          batch.linearizer.basis(self.n, batch.device))
+        r, J = batch.linearizer.linearize(self.states, data, batch.linearizer.basis(m, batch.device))
+        r, J = r[:n], J[:n]
         if batch.base is None:
             self.res.copy_(r)
             self.jac.copy_(J)
@@ -160,12 +187,13 @@ class TorchFactorBatch(_core.CustomFactorBatch):
     """cuNLS's view of a :class:`Factor` (and its built-in ``base``, if any)."""
 
     def __init__(self, factor: Factor, spec: FactorSpec, data: List[torch.Tensor], capacity: int,
-                 base=None, compile: bool = True, record: bool = True):
+                 base, linearizer: Linearizer):
         super().__init__(spec.residual_size, [s.tangent for s in spec.slots], capacity)
         self.factor, self.spec, self.data, self.base = factor, spec, data, base
-        self.device = data[0].device if data else torch.device("cuda")
-        self.linearizer = Linearizer(factor, spec, compile)
-        self.record = record
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        self.linearizer = linearizer
+        #: Record call sites as CUDA graphs (set by the solver once a structure is reused).
+        self.record = False
         self._sites: Dict[Tuple[int, ...], _CallSite] = {}
         self._graphs: Dict[Tuple[int, ...], torch.cuda.CUDAGraph] = {}
 
