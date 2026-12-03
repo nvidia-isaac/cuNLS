@@ -56,7 +56,15 @@ constexpr int kNumBackwardStatuses = 4;
 /** @brief Name of a BackwardStatus ("Ok", "NotConverged", ...). */
 const char *ToString(BackwardStatus status);
 
-/** @brief Options of Minimizer::Backward. */
+/**
+ * @brief Options of Minimizer::Backward.
+ *
+ * Robust losses: the forward system drops a loss's negative curvature (ρ'' < 0,
+ * the Triggs correction is applied only for ρ'' > 0, as in Ceres), so the
+ * backward pass differentiates the solution with the robust weights ρ' frozen
+ * at the solution (the iteratively-reweighted approximation). It is exact for
+ * the trivial loss and where ρ'' = 0 (Huber's quadratic zone).
+ */
 struct BackwardOptions {
   /**
    * μ of the regularized adjoint system (H + μ diag(H)) λ = x̄. 0 (default)

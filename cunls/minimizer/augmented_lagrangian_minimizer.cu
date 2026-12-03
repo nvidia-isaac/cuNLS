@@ -608,6 +608,24 @@ void AugmentedLagrangianMinimizer::Initialize(cudaStream_t stream, const Problem
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 }
 
+BackwardSummary AugmentedLagrangianMinimizer::Backward(cudaStream_t stream, Problem &problem,
+                                                       const BackwardBuffers &buffers,
+                                                       const BackwardOptions &options) {
+  if (problem_ != &problem) {
+    throw std::invalid_argument(
+        "AugmentedLagrangianMinimizer::Backward: the problem is not the one this minimizer solved "
+        "last. Fix: call Minimize(stream, problem) on this minimizer first.");
+  }
+  internal::SystemRestriction hold_bounds;
+  if (!bounded_.empty()) {
+    hold_bounds = [this](cudaStream_t s, const MinimizerState &state, LinearSystem &system,
+                         dvector<float> &rhs, const dvector<float> *step) {
+      return HoldActiveBounds(s, state, system, rhs, step);
+    };
+  }
+  return internal::InnerBackward(minimizer_, stream, problem, buffers, options, hold_bounds);
+}
+
 AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream,
                                                                            Problem &problem) {
   problem.CheckDevice("AugmentedLagrangianMinimizer::Minimize", stream, &device_);

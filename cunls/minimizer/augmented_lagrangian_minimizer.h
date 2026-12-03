@@ -285,6 +285,24 @@ class AugmentedLagrangianMinimizer {
    */
   void Initialize(cudaStream_t stream, const Problem &problem);
 
+  /**
+   * @brief Gradients of a loss on the solution of the last Minimize(problem),
+   * by implicit differentiation (see Minimizer::Backward: same buffers,
+   * options, statuses and capture rules).
+   *
+   * Box bounds: the components held at a bound at the solution (where the
+   * steepest-descent direction points out of the box) have zero sensitivity;
+   * they are held in the adjoint system as in the inner solves. Constraint
+   * batches are differentiated through their augmented-Lagrangian rows at the
+   * final multipliers and penalties: the same as the KKT sensitivity of the
+   * active constraints up to O(1/ρ). Their residual cotangents are those of
+   * the constraint values (ConstraintFactorBatchBase::PullBackCotangents).
+   *
+   * @throws std::invalid_argument if the problem is not the one last solved,
+   *         or as Minimizer::Backward.
+   */
+  BackwardSummary Backward(cudaStream_t stream, Problem &problem, const BackwardBuffers &buffers,
+                           const BackwardOptions &options = {});
   /** @brief Options of the following Minimize() calls. */
   const AugmentedLagrangianMinimizerOptions &Options() const { return options_; }
 

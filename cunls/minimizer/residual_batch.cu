@@ -259,6 +259,25 @@ bool ResidualBatch::ApplyLossToItems(cudaStream_t stream, float *workspace, floa
   return true;
 }
 
+void ResidualBatch::PullBackCotangents(cudaStream_t stream, float *workspace, float *raw_residuals,
+                                       float *cotangents) const {
+  if (loss_function_ == nullptr) return;
+  const int n = static_cast<int>(factor_batch_->NumActiveFactors());
+  const int m = static_cast<int>(factor_batch_->ResidualsSize());
+  if (n == 0) return;
+  float *sq_err = nullptr;
+  float3 *rho = nullptr;
+  MapRobustWorkspace(workspace, n, &sq_err, &rho);
+  const int blocks = (n + kBlockSize - 1) / kBlockSize;
+  square_error_thread_kernel<<<blocks, kBlockSize, 0, stream>>>(raw_residuals, sq_err, n, m);
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  loss_function_->Evaluate(sq_err, rho, n, stream);
+  // C applied to one column per factor: the cotangent vector.
+  scale_jacobians_kernel<<<blocks, kBlockSize, 0, stream>>>(raw_residuals, cotangents, sq_err, rho,
+                                                            n, m, 1);
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+}
+
 size_t EvaluateFactorCosts(cudaStream_t stream, const std::vector<ResidualBatch> &residual_batches,
                            const std::function<float const *const *(size_t)> &state_pointers,
                            dvector<float> &buffer) {

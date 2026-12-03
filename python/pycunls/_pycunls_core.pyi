@@ -702,6 +702,11 @@ class FactorBatch:
         Tangent size of each state slot the factor reads (one entry per connected state).
         """
 
+    def evaluate_items(self, residuals_ptr: int, jacobians_ptr: int, state_pointers_ptr: int, stream_handle: int, factor_ids_ptr: int, num_items: int) -> bool:
+        """
+        FactorBatch::Evaluate on raw device pointers (ints, 0 for null), with the item contract of CustomFactorBatch.evaluate: for composing a built-in batch inside a custom one. Asynchronous on stream_handle; no checks.
+        """
+
     def evaluate_batch(self, residuals: object, jacobians: object | None, state_pointer_table: object, stream: CudaStream) -> bool:
         """
         Evaluates the active factors at the states the table points to (asynchronous on stream). residuals: float32 device array of num_active_factors x residuals_size; jacobians: None or float32 device array of num_active_factors x residuals_size x sum(state_sizes()) (row-major per factor, the state slots side by side); state_pointer_table: uint64 device array, entry f * B + b is the state slot b of factor f (Problem.host_state_pointers gives the problem's). Returns False if the batch reports a failure. Used by pycunls.evaluate and pycunls.check_jacobians.
@@ -718,6 +723,20 @@ class CustomFactorBatch(FactorBatch):
         """
         Override in a subclass. Evaluate n = num_factor_ids items (or num_active_factors when 0): item t is factor factor_ids[t] (or t % num_active_factors when factor_ids_ptr is 0: items past the active factors repeat the measurements) at the states state_pointers[t * B + b] (B = len(state_sizes)). Write residuals[t * m + r] and, when jacobians_ptr is not 0, jacobians[(t * m + r) * J + c] (J = sum(state_sizes), derivative with respect to the tangent-space step). All pointers are ints; enqueue on stream_handle and return True. For one-call model fitting use pycunls.fit; check a custom Jacobian with pycunls.check_jacobians.
         """
+
+    def register_graph(self, residuals_ptr: int, jacobians_ptr: int, state_pointers_ptr: int, factor_ids_ptr: int, num_items: int, graph_exec: int) -> None:
+        """
+        Record that the evaluation with these arguments (as evaluate() receives them, num_items resolved) is the CUDA graph graph_exec (a cudaGraphExec_t handle the caller keeps alive): later evaluations with the same arguments launch it on the solver's stream without calling Python. Call clear_graphs() before the recorded work changes.
+        """
+
+    def clear_graphs(self) -> None:
+        """
+        Forget every registered graph: the next evaluations call evaluate() again.
+        """
+
+    @property
+    def num_graph_launches(self) -> int:
+        """Evaluations served by a registered graph (no Python call)."""
 
 class ReprojectionFactorBatch(FactorBatch):
     """
@@ -2356,6 +2375,48 @@ class ScaledLossFunctionBatch(LossFunctionBatch):
 
     def __init__(self, loss_function: LossFunctionBatch, a: float) -> None: ...
 
+class BackwardStatus(enum.IntEnum):
+    """
+    Per-subproblem outcome of Minimizer.backward, ordered by severity: Ok, NoFreeStates, NotConverged (the forward solve stopped early: gradient of the final linearization), SingularSystem (H not factorable at the solution: zero gradients).
+    """
+
+    Ok = 0
+    """Gradient at a converged (or real-time) solution."""
+
+    NoFreeStates = 1
+    """Every state constant: zero gradients."""
+
+    NotConverged = 2
+    """
+    The forward solve did not converge: gradient of the linearization at the final states.
+    """
+
+    SingularSystem = 3
+    """
+    H at the solution could not be factored: the subproblem's gradients are zero.
+    """
+
+class BackwardSummary:
+    """Result of Minimizer.backward."""
+
+    @property
+    def status(self) -> BackwardStatus:
+        """Most severe BackwardStatus over the subproblems (Ok in real time)."""
+
+    @property
+    def num_problems_by_status(self) -> list[int]:
+        """Subproblems per BackwardStatus value (empty in real time)."""
+
+    @property
+    def message(self) -> str:
+        """What happened, with the fix."""
+
+    @property
+    def time_ms(self) -> float:
+        """Host wall time [ms]."""
+
+    def __repr__(self) -> str: ...
+
 class Minimizer:
     """
     Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer. Not constructible; accepts either.
@@ -2374,6 +2435,11 @@ class Minimizer:
     def subproblem_termination_reasons(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
         """
         The last minimize() call's TerminationReason value of every subproblem (Problem.set_problem_partition), as a numpy int array: e.g. np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems that did not converge.
+        """
+
+    def backward(self, stream: CudaStream, problem: Problem, solution_cotangents: object, constant_state_gradients: object | None = None, residual_cotangents: object | None = None, damping: float = 0.0) -> BackwardSummary:
+        """
+        Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit differentiation. solution_cotangents: one float32 device array (or None) per state batch, dL/dx* in tangent coordinates (num_active_states x tangent_size). constant_state_gradients (accumulated, tangent rows of the constant states) and residual_cotangents (overwritten, one per residual batch, num_active_factors x residuals_size: dL/dr of each factor's raw residuals, or of a constraint batch's constraint values) are outputs, None to skip. damping: mu of (H + mu diag H). Robust losses: the gradient with the robust weights frozen at the solution. Returns a BackwardSummary.
         """
 
     @property
@@ -2582,6 +2648,11 @@ class AugmentedLagrangianMinimizer:
     def minimize(self, stream: CudaStream, problem: Problem) -> AugmentedLagrangianMinimizerSummary:
         """
         Minimize the objective subject to the constraint batches. Returns a AugmentedLagrangianMinimizerSummary.
+        """
+
+    def backward(self, stream: CudaStream, problem: Problem, solution_cotangents: object, constant_state_gradients: object | None = None, residual_cotangents: object | None = None, damping: float = 0.0) -> BackwardSummary:
+        """
+        AugmentedLagrangianMinimizer: active box bounds have zero sensitivity; constraint batches are differentiated through their augmented-Lagrangian rows (the KKT sensitivity up to O(1/penalty)). See Minimizer.backward.
         """
 
     def initialize(self, stream: CudaStream, problem: Problem) -> None:

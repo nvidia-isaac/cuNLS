@@ -172,6 +172,22 @@ bool ConstraintFactorBatchBase::Evaluate(float *residuals, float *jacobians,
   return true;
 }
 
+bool ConstraintFactorBatchBase::PullBackCotangents(float *cotangents,
+                                                   float const *const *state_pointers,
+                                                   float *scratch, cudaStream_t stream) const {
+  const size_t num_factors = NumActiveFactors();
+  if (num_factors == 0) return true;
+  if (!EvaluateConstraintRows(scratch, nullptr, state_pointers, stream, nullptr, num_factors)) {
+    return false;
+  }
+  // The AL transform's Jacobian factor (s √ρ on active rows, 0 elsewhere), applied to the
+  // cotangents as to a one-column Jacobian.
+  ApplyAugmentedLagrangian(kind_, scale_, multipliers_.data(), penalties_.data(), scratch,
+                           cotangents, ResidualsSize(), 1, num_factors, nullptr, num_factors,
+                           stream);
+  return true;
+}
+
 bool ConstraintFactorBatchBase::EvaluateConstraint(float *values, float *jacobians,
                                                    float const *const *state_pointers,
                                                    cudaStream_t stream, const int *factor_ids,

@@ -28,6 +28,7 @@
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
+#include "cunls/minimizer/adjoint.h"
 #include "cunls/minimizer/backward.h"
 #include "cunls/minimizer/jacobian_mode.h"
 #include "cunls/minimizer/linear_system.h"
@@ -365,6 +366,16 @@ class Minimizer;
 namespace internal {
 
 /**
+ * @brief Removes unknowns from a linear system (InnerSolve::restrict_system):
+ * declares the mask that holds them (LinearSystem::SetMask) and zeroes their
+ * right-hand side entries. Called with `step` null before a solve; after a
+ * solve with the solved `step`, returning true asks for another solve.
+ */
+using SystemRestriction =
+    std::function<bool(cudaStream_t stream, const MinimizerState &state, LinearSystem &system,
+                       dvector<float> &rhs, const dvector<float> *step)>;
+
+/**
  * @brief Settings of one inner solve of AugmentedLagrangianMinimizer (internal).
  *
  * Minimizer::Minimize() runs with the values of MinimizerOptions and no
@@ -394,9 +405,7 @@ struct InnerSolve {
   /// each solve with the solved `step`: returning true asks for another solve
   /// (it removed more unknowns), false keeps the step. `state` holds the
   /// current states. Empty: nothing is removed.
-  std::function<bool(cudaStream_t stream, const MinimizerState &state, LinearSystem &system,
-                     dvector<float> &rhs, const dvector<float> *step)>
-      restrict_system;
+  SystemRestriction restrict_system;
   /// Device array of Problem::NumProblems() ints, written: nonzero where a
   /// subproblem stopped at an iteration cap (max_num_iterations, or its own
   /// problem_iteration_cap) instead of converging.
@@ -417,6 +426,16 @@ struct InnerSolve {
 /** @brief Minimize() with the settings of `inner` (AugmentedLagrangianMinimizer, tests). */
 MinimizerSummary InnerMinimize(Minimizer &minimizer, cudaStream_t stream, Problem &problem,
                                const InnerSolve &inner);
+
+/**
+ * @brief Minimizer::Backward on a system restricted by `restriction` (empty:
+ * none), called once the system is built at the solution with the
+ * steepest-descent right-hand side: AugmentedLagrangianMinimizer holds its
+ * active bounds with it, so their sensitivity is zero.
+ */
+BackwardSummary InnerBackward(Minimizer &minimizer, cudaStream_t stream, Problem &problem,
+                              const BackwardBuffers &buffers, const BackwardOptions &options,
+                              const SystemRestriction &restriction);
 
 /**
  * @brief Whether `stream` is being captured into a CUDA graph (also an
@@ -457,16 +476,6 @@ struct MinimizerScratch {
   dvector<float *> item_state_pointers;  ///< State pointers in LinearSystem::EvaluationOrder().
   dvector<unsigned int> d_termination_counts;       ///< Subproblems per TerminationReason.
   PinnedVector<unsigned int> h_termination_counts;  ///< Host mirror of d_termination_counts.
-};
-
-/** @brief Buffers of Minimizer::Backward (sized on its first call for a structure). */
-struct BackwardScratch {
-  std::vector<dvector<int>>
-      column_offsets;  ///< Per state batch: reduced column of each state, -1 if constant.
-  dvector<float> lambda_squared;  ///< Per subproblem: ‖λ‖² (finite check).
-  dvector<int> status;            ///< Per subproblem: BackwardStatus value.
-  PinnedVector<int> h_status;     ///< Host mirror of status.
-  dvector<float> damping;         ///< μ diag(S H S) for BackwardOptions::damping.
 };
 
 /**
@@ -618,12 +627,16 @@ class Minimizer {
    * This call re-linearizes at x* (one residual and Jacobian evaluation),
    * solves H λ = x̄ once with the minimizer's linear solver (no damping
    * unless BackwardOptions::damping), and writes per factor the residual
-   * cotangent r̄ = -J λ and per constant state Σ Jᵀ r̄. The gradient of a
-   * free state's initial value is zero (the solution does not depend on it);
-   * structure (connectivity, active counts) has no gradient.
+   * cotangent r̄ = -C J̃ λ (C: the robust-loss correction, see
+   * ResidualBatch::PullBackCotangents) and per constant state Σ J̃ᵀ(-J̃ λ). The
+   * gradient of a free state's initial value is zero (the solution does not
+   * depend on it); structure (connectivity, active counts) has no gradient.
    *
    * Exact for linear least squares and at zero residual; otherwise it drops
-   * the second-order residual terms, as the forward pass does.
+   * the second-order residual terms, as the forward pass does. The setup
+   * (Initialize) sizes every buffer: a call allocates nothing and, with
+   * MinimizerOptions::real_time, reads nothing back, so it can be captured
+   * into a CUDA graph after the Minimize() call it differentiates.
    *
    * @param stream CUDA stream for all device work.
    * @param problem The problem of the last Minimize() call on this minimizer,
@@ -633,9 +646,10 @@ class Minimizer {
    * @param options See BackwardOptions.
    * @return Status per subproblem (counts, the most severe, message); with
    *         MinimizerOptions::real_time nothing is read back (status kOk, no counts).
-   * @throws std::invalid_argument if the problem is not the one last solved,
-   *         a buffer vector has the wrong length, or a residual batch has a
-   *         robust loss (not supported yet).
+   * @throws std::invalid_argument if the problem is not the one last solved
+   *         (or its sizes changed), a buffer vector has the wrong length, or
+   *         the stream is being captured and the call would read back
+   *         (real_time off).
    */
   BackwardSummary Backward(cudaStream_t stream, Problem &problem, const BackwardBuffers &buffers,
                            const BackwardOptions &options = {});
@@ -700,6 +714,10 @@ class Minimizer {
   friend MinimizerSummary internal::InnerMinimize(Minimizer &minimizer, cudaStream_t stream,
                                                   Problem &problem,
                                                   const internal::InnerSolve &inner);
+  friend BackwardSummary internal::InnerBackward(Minimizer &minimizer, cudaStream_t stream,
+                                                 Problem &problem, const BackwardBuffers &buffers,
+                                                 const BackwardOptions &options,
+                                                 const internal::SystemRestriction &restriction);
 
   // Implementation state; the behaviour lives in minimizer.cu.
   const MinimizerOptions options_;
@@ -708,7 +726,7 @@ class Minimizer {
   internal::MinimizerScratch scratch_;      ///< Buffers and read-back slots.
   StateBatchOps state_ops_;                 ///< Manifold plus and tangent layout.
   ProblemPartition partition_;              ///< Subproblems and their step bookkeeping.
-  internal::BackwardScratch backward_;      ///< Buffers of Backward().
+  internal::Adjoint adjoint_;               ///< The backward pass's layout and buffers.
   MinimizerState current_state_;            ///< States before the step.
   MinimizerState updated_state_;            ///< States at the trial point.
   int device_ = -1;  ///< Device of the buffers above (that of the first problem solved).
