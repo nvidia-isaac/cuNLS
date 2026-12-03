@@ -394,7 +394,9 @@ TEST_P(SchurSystemTest, MatchesAssembledSystem) {
     EXPECT_LT(RelativeError(steps[1], steps[0]), 2e-3) << "masked " << masked;
     if (masked) {
       for (size_t i = 0; i < n; ++i) {
-        if (mask[i] == 0.f) EXPECT_EQ(steps[1][i], 0.f) << "held column " << i;
+        if (mask[i] == 0.f) {
+          EXPECT_EQ(steps[1][i], 0.f) << "held column " << i;
+        }
       }
     }
   }

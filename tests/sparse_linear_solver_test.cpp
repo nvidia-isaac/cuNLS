@@ -126,7 +126,7 @@ void MultiplySymmetricCSRMatrixByVector(const std::vector<int> &row_ptr,
   y.assign(size, 0.0);
 
   // Standard CSR matrix-vector multiplication: y[i] = sum(A[i,j] * x[j])
-  for (int i = 0; i < size; ++i) {
+  for (size_t i = 0; i < size; ++i) {
     for (int idx = row_ptr[i]; idx < row_ptr[i + 1]; ++idx) {
       int j = col_ind[idx];
       auto val = values[idx];

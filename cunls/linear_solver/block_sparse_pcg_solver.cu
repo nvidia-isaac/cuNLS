@@ -1110,7 +1110,8 @@ bool BlockSparsePCGSolver::InitializeCommon(cudaStream_t stream, const Problem *
     p_.resize(n);
     Ap_.resize(n);
   }
-  const size_t scratch_size = options_.deterministic_mode ? kScratchSize : kNumPcgScalars;
+  const size_t scratch_size =
+      options_.deterministic_mode ? kScratchSize : static_cast<size_t>(kNumPcgScalars);
   if (d_scratch_.size() < scratch_size) {
     d_scratch_.resize(scratch_size);
   }

@@ -27,13 +27,8 @@
 namespace cunls {
 namespace test_utils {
 
-void CreateCSRSparseMatrix(const std::vector<int> &row_ptr,
-                           const std::vector<int> &col_idx,
-                           const std::vector<float> &values,
-                           CSRSparseMatrix &matrix) {
-  size_t rows = row_ptr.size() - 1;
-  size_t num_nonzeros = values.size();
-
+void CreateCSRSparseMatrix(const std::vector<int> &row_ptr, const std::vector<int> &col_idx,
+                           const std::vector<float> &values, CSRSparseMatrix &matrix) {
   // Allocate device memory for the sparse matrix arrays
   matrix.row_offsets.resize(row_ptr.size());
   matrix.col_ids.resize(col_idx.size());
@@ -140,5 +135,5 @@ float3 ScaledLossCPU(float a, const float3 &inner_rho) {
   return {a * inner_rho.x, a * inner_rho.y, a * inner_rho.z};
 }
 
-} // namespace test_utils
-} // namespace cunls
+}  // namespace test_utils
+}  // namespace cunls

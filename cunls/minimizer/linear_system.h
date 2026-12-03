@@ -101,7 +101,7 @@ class LinearSystem {
    * factor_ids), or nullptr for the natural order. Only for batches marked
    * reorderable in Initialize().
    */
-  virtual const int *EvaluationOrder(size_t batch) const { return nullptr; }
+  virtual const int *EvaluationOrder(size_t /*batch*/) const { return nullptr; }
 
   /**
    * @brief Builds H and b = -Jᵀr at the current states.

@@ -201,6 +201,12 @@ backend (the Docker build always packages cuDSS): the cuDSS archive is not
 downloaded and `SparseLinearSolverType::cuDSS` throws `std::runtime_error` when a solver is
 created. All other solvers work as usual, and the C++ tests skip the cuDSS cases.
 
+### Compiler warnings
+
+cuNLS's own targets (the library, the C++ tests and the Python bindings, not the fetched
+dependencies) compile with `-Wall -Wextra`; nvcc passes them to the host compiler and reports its
+own warnings by default.
+
 ### Use it from your project
 
 The install ships a CMake package with the imported target `cunls::cunls`:
