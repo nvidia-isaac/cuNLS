@@ -17,6 +17,11 @@
 
 #pragma once
 
+#include <cuda_runtime.h>
+
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <vector>
 
 #include "cunls/factor/factor_batch.h"
@@ -46,6 +51,24 @@ class PyFactorBatch : public cunls::FactorBatch {
 
   size_t ResidualsSize() const override;
   std::vector<size_t> StateSizes() const override;
+
+  // Call site of an evaluation: (residuals, jacobians, state pointers, factor ids, items).
+  using CallKey = std::tuple<uintptr_t, uintptr_t, uintptr_t, uintptr_t, size_t>;
+
+  // Records that the work of the evaluation at `key` is the CUDA graph `graph_exec`
+  // (a cudaGraphExec_t its framework keeps alive): later evaluations at `key` launch it
+  // on the solver's stream without calling Python. The Python side must clear the
+  // graphs (ClearGraphs) before the work they recorded changes (new buffers, new data).
+  void RegisterGraph(const CallKey &key, uintptr_t graph_exec);
+  // Forgets every registered graph (the next evaluations call Python again).
+  void ClearGraphs();
+  // Evaluations served by a registered graph since construction.
+  size_t NumGraphLaunches() const { return graph_launches_; }
+
+ private:
+  mutable std::mutex graphs_mutex_;
+  std::map<CallKey, cudaGraphExec_t> graphs_;
+  mutable size_t graph_launches_ = 0;
 };
 
 // Base of the polymorphic Python wrappers around another FactorBatch: holds

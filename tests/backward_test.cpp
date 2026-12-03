@@ -1,0 +1,235 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+ * All rights reserved. SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Minimizer::Backward against closed forms (linear least squares), per
+// subproblem, and its statuses.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <vector>
+
+#include "cunls/common/cuda_stream.h"
+#include "cunls/common/device_vector.h"
+#include "cunls/factor/between/vector_between_factor_batch.h"
+#include "cunls/factor/prior/prior_vector_factor_batch.h"
+#include "cunls/minimizer/gauss_newton_minimizer.h"
+#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/problem.h"
+#include "cunls/state/vector_state_batch.h"
+
+namespace cunls {
+namespace {
+
+/**
+ * B subproblems, each a free 2-vector x_b and a constant 2-vector c_b (states
+ * 2b and 2b + 1 of one batch): a prior x_b ≈ z_b and a between x_b - c_b ≈ d_b.
+ The between's residual is c_b - x_b - d_b, so x_b* = (z_b + c_b - d_b) / 2 and for
+ * L = Σ a_b · x_b*: dL/dc_b = a_b / 2; the prior's residual cotangent is -a_b / 2
+ * (dL/dz_b = -(∂r/∂z)ᵀ r̄ = a_b / 2) and the between's +a_b / 2
+ * (dL/dd_b = (∂r/∂d)ᵀ r̄ = -a_b / 2).
+ * With `prior` off there is no prior and no constant state: x_b and c_b both
+ * free, joined only by the between (a gauge freedom: H singular).
+ */
+struct LinearProblem {
+  size_t num;
+  DeviceVector<float> states, z, d;
+  DeviceVector<int> constant_ids, problem_ids;
+  VectorStateBatch<2> batch;
+  PriorVectorFactorBatch<2> priors;
+  VectorBetweenFactorBatch<2> betweens;
+  Problem problem;
+
+  explicit LinearProblem(size_t b, bool prior = true)
+      : num(b),
+        states(Initial(b)),
+        z(Values(b, 1.f)),
+        d(Values(b, 0.5f)),
+        constant_ids(Odd(b)),
+        problem_ids(Halves(b)),
+        batch(states.data(), 2 * b, constant_ids.data(), b),
+        priors(reinterpret_cast<const Vector<2> *>(z.data()), b),
+        betweens(reinterpret_cast<const Vector<2> *>(d.data()), b) {
+    batch.SetNumActiveStates(2 * b, prior ? b : 0);
+    problem.AddStateBatch(&batch);
+    std::vector<float *> between_ptrs;
+    std::vector<float *> prior_ptrs;
+    for (size_t i = 0; i < b; ++i) {
+      prior_ptrs.push_back(states.data() + 4 * i);
+      between_ptrs.push_back(states.data() + 4 * i + 2);  // c_b (left)
+      between_ptrs.push_back(states.data() + 4 * i);      // x_b (right)
+    }
+    if (prior) {
+      priors.SetNumActiveFactors(b);
+      problem.AddFactorBatch(&priors, prior_ptrs);
+    }
+    betweens.SetNumActiveFactors(b);
+    problem.AddFactorBatch(&betweens, between_ptrs);
+    if (b > 1) problem.SetProblemPartition(b, {problem_ids.data()});
+  }
+
+  /** x_b = 0, c_b = (b, -b). */
+  static std::vector<float> Initial(size_t b) {
+    std::vector<float> out;
+    for (size_t i = 0; i < b; ++i) {
+      out.insert(out.end(), {0.f, 0.f, static_cast<float>(i), -static_cast<float>(i)});
+    }
+    return out;
+  }
+  static std::vector<float> Values(size_t b, float scale) {
+    std::vector<float> out;
+    for (size_t i = 0; i < b; ++i) out.insert(out.end(), {scale * (i + 1), -scale});
+    return out;
+  }
+  static std::vector<int> Odd(size_t b) {
+    std::vector<int> out;
+    for (size_t i = 0; i < b; ++i) out.push_back(static_cast<int>(2 * i + 1));
+    return out;
+  }
+  static std::vector<int> Halves(size_t b) {
+    std::vector<int> out;
+    for (size_t i = 0; i < 2 * b; ++i) out.push_back(static_cast<int>(i / 2));
+    return out;
+  }
+  /** a_b = (1 + b, 2 - b) on x_b, garbage on c_b (ignored). */
+  static std::vector<float> Cotangent(size_t b) {
+    std::vector<float> out;
+    for (size_t i = 0; i < b; ++i) out.insert(out.end(), {1.f + i, 2.f - i, 100.f, 100.f});
+    return out;
+  }
+};
+
+template <typename T>
+std::vector<T> Host(const DeviceVector<T> &v) {
+  std::vector<T> out(v.size());
+  v.CopyToHost(out.data(), out.size());
+  return out;
+}
+
+void ExpectLinearGradients(LinearProblem &lp, Minimizer &minimizer) {
+  CudaStream stream;
+  const auto summary = minimizer.Minimize(stream.GetStream(), lp.problem);
+  ASSERT_TRUE(summary.Converged()) << summary.message;
+  const size_t b = lp.num;
+  DeviceVector<float> xbar(LinearProblem::Cotangent(b));
+  DeviceVector<float> grads(std::vector<float>(4 * b, 0.f));
+  DeviceVector<float> rbar_prior(std::vector<float>(2 * b, 7.f));
+  DeviceVector<float> rbar_between(std::vector<float>(2 * b, 7.f));
+  BackwardBuffers buffers;
+  buffers.solution_cotangents = {xbar.data()};
+  buffers.constant_state_gradients = {grads.data()};
+  buffers.residual_cotangents = {rbar_prior.data(), rbar_between.data()};
+  const auto back = minimizer.Backward(stream.GetStream(), lp.problem, buffers);
+  EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
+  ASSERT_EQ(back.num_problems_by_status.size(), static_cast<size_t>(kNumBackwardStatuses));
+  EXPECT_EQ(back.num_problems_by_status[0], b);
+
+  const auto a = LinearProblem::Cotangent(b);
+  const auto g = Host(grads);
+  const auto rp = Host(rbar_prior);
+  const auto rb = Host(rbar_between);
+  const auto x = Host(lp.states);
+  const auto z = LinearProblem::Values(b, 1.f);
+  const auto d = LinearProblem::Values(b, 0.5f);
+  const auto c = LinearProblem::Initial(b);
+  for (size_t i = 0; i < b; ++i) {
+    for (int k = 0; k < 2; ++k) {
+      const float half_a = 0.5f * a[4 * i + k];
+      EXPECT_NEAR(x[4 * i + k], 0.5f * (z[2 * i + k] + c[4 * i + 2 + k] - d[2 * i + k]), 1e-5f);
+      EXPECT_NEAR(g[4 * i + 2 + k], half_a, 1e-5f) << "constant state " << i;
+      EXPECT_EQ(g[4 * i + k], 0.f) << "free state rows are left unchanged";
+      EXPECT_NEAR(rp[2 * i + k], -half_a, 1e-5f) << "prior " << i;
+      EXPECT_NEAR(rb[2 * i + k], half_a, 1e-5f) << "between " << i;
+    }
+  }
+}
+
+TEST(Backward, LinearClosedFormGaussNewton) {
+  LinearProblem lp(1);
+  GaussNewtonMinimizer gn;
+  ExpectLinearGradients(lp, gn);
+}
+
+TEST(Backward, LinearClosedFormLevenbergMarquardtPartitioned) {
+  LinearProblem lp(5);
+  LevenbergMarquardtMinimizer lm;
+  ExpectLinearGradients(lp, lm);
+}
+
+TEST(Backward, ColumnScalingGivesTheSameGradients) {
+  LinearProblem lp(3);
+  LevenbergMarquardtMinimizerOptions options;
+  options.base_options.column_scaling = ColumnScaling::HessianDiagonal;
+  LevenbergMarquardtMinimizer lm(options);
+  ExpectLinearGradients(lp, lm);
+}
+
+// x and c both free, joined by the between only: H is singular (a gauge
+// freedom). BlockSparseCholesky pins the unknown of a zero pivot, so the
+// adjoint solve returns a particular solution, which gives the exact gradient
+// of any gauge-invariant loss: here L = a · (x* - c*), dL/dd = -a.
+TEST(Backward, GaugeInvariantLossOnAGaugeFreeProblem) {
+  LinearProblem lp(1, /*prior=*/false);
+  LevenbergMarquardtMinimizer lm;
+  CudaStream stream;
+  lm.Minimize(stream.GetStream(), lp.problem);
+  DeviceVector<float> xbar(std::vector<float>{1.f, 2.f, -1.f, -2.f});  // a on x, -a on c
+  DeviceVector<float> rbar(std::vector<float>(2, 7.f));
+  BackwardBuffers buffers;
+  buffers.solution_cotangents = {xbar.data()};
+  buffers.residual_cotangents = {rbar.data()};
+  const auto back = lm.Backward(stream.GetStream(), lp.problem, buffers);
+  EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
+  const auto r = Host(rbar);
+  EXPECT_NEAR(r[0], 1.f, 1e-5f);  // dL/dd = (∂r/∂d)ᵀ r̄ = -r̄ = -a
+  EXPECT_NEAR(r[1], 2.f, 1e-5f);
+  BackwardOptions damped;
+  damped.damping = 1e-3f;
+  EXPECT_EQ(lm.Backward(stream.GetStream(), lp.problem, buffers, damped).status,
+            BackwardStatus::kOk);
+}
+
+TEST(Backward, IterationCapIsNotConverged) {
+  LinearProblem lp(2);
+  LevenbergMarquardtMinimizerOptions options;
+  options.base_options.max_num_iterations = 1;
+  options.initial_lambda = 1e5f;  // a tiny first step: not converged after one
+  options.base_options.state_tolerance = 0.f;
+  options.base_options.cost_tolerance = 0.f;
+  options.relative_reduction_tolerance = 0.f;
+  LevenbergMarquardtMinimizer lm(options);
+  CudaStream stream;
+  const auto forward = lm.Minimize(stream.GetStream(), lp.problem);
+  ASSERT_EQ(forward.termination_reason, TerminationReason::MaxIterations) << forward.message;
+  DeviceVector<float> xbar(LinearProblem::Cotangent(2));
+  BackwardBuffers buffers;
+  buffers.solution_cotangents = {xbar.data()};
+  const auto back = lm.Backward(stream.GetStream(), lp.problem, buffers);
+  EXPECT_EQ(back.status, BackwardStatus::kNotConverged) << back.message;
+  EXPECT_NE(back.message.find("max_num_iterations"), std::string::npos) << back.message;
+}
+
+TEST(Backward, RequiresTheProblemLastSolved) {
+  LinearProblem lp(1), other(1);
+  GaussNewtonMinimizer gn;
+  CudaStream stream;
+  gn.Minimize(stream.GetStream(), lp.problem);
+  EXPECT_THROW(gn.Backward(stream.GetStream(), other.problem, {}), std::invalid_argument);
+}
+
+}  // namespace
+}  // namespace cunls
