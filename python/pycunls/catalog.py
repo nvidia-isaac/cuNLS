@@ -157,7 +157,9 @@ def _build() -> Dict[str, Union[StateInfo, FactorInfo]]:
     for group, (cls, amb, tan, layout, _order) in _POSE.items():
         entries.append(FactorInfo(
             f"{group}BetweenFactorBatch", [cls, cls], tan,
-            "Log(Delta * T_left^-1 * T_right)",
+            # SO(3) composes on the other side (the same zero, a conjugate residual).
+            ("Log(T_left^-1 * T_right * Delta)" if group == "SO3"
+             else "Log(Delta * T_left^-1 * T_right)"),
             {"deltas": f"Delta per factor: {layout}"}, True,
             f"Relative {lie_label[group]} measurement between two states (odometry, loop "
             "closures, pose graphs).",

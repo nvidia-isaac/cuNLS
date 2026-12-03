@@ -94,6 +94,26 @@ def test_weight_gradients_match_closed_form():
         assert torch.allclose(w.grad, expected, atol=1e-5)
 
 
+@pytest.mark.parametrize("robust", [False, True])
+def test_weights_of_a_builtin_without_reference_residual(robust):
+    """A built-in whose data has no gradient (no reference residual) still differentiates its
+    weights, from the C++ residuals and Jacobians: equal to the same factor with a reference."""
+    loss = pycunls.CauchyLossFunctionBatch(1.0, 1.0) if robust else None
+    grads = []
+    for factor in (pt.Builtin(pycunls.PriorVectorFactorBatch2, slots=("x",), data=("target",)),
+                   pt.VectorPrior()):
+        w = torch.tensor([0.8, 1.7], device="cuda", requires_grad=True)
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1)
+        p.add_factor(factor, x, target=torch.tensor([[2.0, -1.0], [0.5, 1.5]]), weight=w,
+                     loss=loss)
+        p.add_factor(pt.VectorPrior(), x, target=torch.tensor([[0.0, 0.5]]))
+        (pt.Solver(**CONVERGED)(p)[x][0] * torch.tensor([0.7, -1.3], device="cuda")).sum() \
+            .backward()
+        grads.append(w.grad)
+    assert torch.allclose(grads[0], grads[1], atol=1e-5)
+
+
 def test_new_weight_values_reuse_the_setup():
     solver = pt.Solver()
     for weight in (0.5, torch.full((3, 1), 2.0), 7.0):
@@ -138,8 +158,8 @@ def test_mixed_batch_matches_individual_solves():
     sol = solver(batch)
     parts = sol.split("x")
     assert [t.shape[0] for t in parts] == [n + 1 for n in lengths]
-    with pytest.raises(ValueError, match="split"):
-        sol["x"]
+    assert torch.equal(sol["x"], sol.padded("x")[0])
+    assert sol.mask("x").sum(1).tolist() == [n + 1 for n in lengths]
     assert torch.equal(sol.instance_index("x"),
                        torch.repeat_interleave(torch.arange(4, device="cuda"),
                                                torch.tensor([n + 1 for n in lengths],
@@ -157,6 +177,48 @@ def test_mixed_batch_matches_individual_solves():
         (alone * w).sum().backward()
         assert torch.allclose(s.grad, s1.grad, atol=1e-4)
         assert torch.allclose(g.grad, g1.grad, atol=1e-4)
+
+
+def test_per_instance_counts_match_individual_solves():
+    """One batched problem with a count per instance (no grouping): equal to solving every
+    instance alone, in values and gradients; indices apply per instance (x[-1], fixed=0)."""
+    lengths = torch.tensor([3, 5, 2, 5])
+    B, W = len(lengths), int(lengths.max()) + 1
+    starts = torch.randn(B, 2, device="cuda", requires_grad=True)
+    goals = torch.randn(B, 2, device="cuda", requires_grad=True)
+    p = pt.Problem(batch_size=B)
+    x = p.add_state(pt.Vector(2), lengths + 1, init=starts[:, None], fixed=0, name="x")
+    p.add_factor(pt.VectorBetween(), x[1:], x[:-1], delta=0.0, weight=0.5)
+    p.add_factor(PRIOR, x[-1], target=goals[:, None])
+    p.add_factor(pt.VectorPrior(), x[1:], target=0.0, weight=0.1)
+    sol = pt.Solver(**CONVERGED)(p)
+    out, mask = sol[x], sol.mask(x)
+    assert out.shape == (B, W, 2) and mask.sum(1).tolist() == (lengths + 1).tolist()
+    assert not out[~mask].any()
+    weights = torch.randn(B, W, 2, device="cuda")
+    (out * weights).sum().backward()
+    for b, n in enumerate(lengths.tolist()):
+        s1, g1 = starts[b].detach().requires_grad_(True), goals[b].detach().requires_grad_(True)
+        q, y = chain(n, s1, g1)
+        q._factors.pop()                    # chain() adds a second prior on x[-1]
+        alone = pt.Solver(**CONVERGED)(q)[y]
+        assert torch.allclose(out[b, :n + 1], alone, atol=1e-4)
+        (alone * weights[b, :n + 1]).sum().backward()
+        assert torch.allclose(starts.grad[b], s1.grad, atol=1e-4)
+        assert torch.allclose(goals.grad[b], g1.grad, atol=1e-4)
+
+
+def test_factor_count_per_instance():
+    """K correspondences of one pose per scene, K per instance, data padded."""
+    K = torch.tensor([20, 50, 35])
+    T = _poses(3)
+    q = torch.randn(3, 60, 3, device="cuda")
+    target = pt.mv(T[:, None, :3, :3].expand(3, 60, 3, 3), q) + T[:, None, :3, 3]
+    target[0, 20:] = 100.0                   # padding past an instance's count is ignored
+    p = pt.Problem(batch_size=3)
+    pose = p.add_state(pt.SE3, 1)
+    p.add_factor(pt.PointToPoint(), pose, target=target, source=q, count=K)
+    assert torch.allclose(pt.Solver(**CONVERGED)(p)[pose][:, 0], T, atol=1e-4)
 
 
 def test_structures_are_set_up_once():
@@ -251,7 +313,7 @@ def test_gradients_are_exact_at_nonzero_residual():
     exact = (a * (z1 * (t * t + 1) - (t * z1 + z2) * 2 * t) / (t * t + 1) ** 2).sum()
     errors = {}
     for term in (True, False):
-        _gradients._JACOBIAN_TERM = term
+        _gradients._EXACT = term
         factor.theta.grad = None
         p = pt.Problem()
         x = p.add_state(pt.Vector(2), 1)
@@ -259,7 +321,7 @@ def test_gradients_are_exact_at_nonzero_residual():
         p.add_factor(pt.VectorPrior(), x, target=z2)
         (solver(p)[x][0] * a).sum().backward()
         errors[term] = abs(factor.theta.grad.item() - exact.item())
-    _gradients._JACOBIAN_TERM = True
+    _gradients._EXACT = True
     assert errors[True] < 1e-4, errors
     assert errors[False] > 1e-2, errors
 
@@ -384,19 +446,33 @@ def test_hybrid_factor_equals_the_same_factor_in_pytorch():
 # ------------------------------------------------------------------------------------------------
 
 
-def test_robust_loss_gradient_freezes_the_weights():
-    """Cauchy prior (ρ' = 1 / (1 + s)) to z_a and a plain prior to z_b: with the weight w frozen
-    at the solution, dL/dz_a = w / (w + 1) a."""
+@pytest.mark.parametrize("weight", [None, 1.5])
+@pytest.mark.parametrize("use_torch", [False, True])
+def test_robust_loss_gradient_is_exact_up_to_the_hessian(use_torch, weight):
+    """Cauchy prior to z_a (ρ = log(1 + s): ρ' = 1/(1+s), ρ'' = -ρ'²) and a plain prior to z_b.
+    With the solve's Gauss-Newton H = ρ' w² I + I (it drops ρ'' < 0) and R = w (x - z_a):
+    dL/dz_a = λᵀ (ρ' w² I + 2 ρ'' w⁴ d dᵀ), λ = a / (ρ' w² + 1), d = x* - z_a; and the weight's
+    dL/dw = -λᵀ (2 ρ' w d + 2 ρ'' w³ |d|² d)."""
     za = torch.tensor([[2.0, -1.0]], device="cuda", requires_grad=True)
+    w = None if weight is None else torch.tensor([weight], device="cuda", requires_grad=True)
     p = pt.Problem()
     x = p.add_state(pt.Vector(2), 1)
-    p.add_factor(pt.VectorPrior(), x, target=za, loss=pycunls.CauchyLossFunctionBatch(1.0, 1.0))
-    p.add_factor(Prior(), x, target=torch.tensor([[0.0, 0.5]]))
+    p.add_factor(PRIOR if use_torch else pt.VectorPrior(), x, target=za, weight=w,
+                 loss=pycunls.CauchyLossFunctionBatch(1.0, 1.0))
+    p.add_factor(pt.VectorPrior(), x, target=torch.tensor([[0.0, 0.5]]))
     sol = pt.Solver(**CONVERGED)(p)[x][0]
     a = torch.tensor([0.7, -1.3], device="cuda")
     (sol * a).sum().backward()
-    w = 1 / (1 + ((sol - za[0]) ** 2).sum().item())
-    assert torch.allclose(za.grad[0], w / (w + 1) * a, atol=1e-4)
+    ww = 1.0 if weight is None else weight
+    d = (sol - za[0]).detach()
+    s = ww * ww * (d * d).sum()
+    rho1, rho2 = 1 / (1 + s), -1 / (1 + s) ** 2
+    lam = a / (rho1 * ww * ww + 1)
+    expected = rho1 * ww * ww * lam + 2 * rho2 * ww ** 4 * (d @ lam) * d
+    assert torch.allclose(za.grad[0], expected, atol=1e-4)
+    if w is not None:
+        dw = -(lam @ (2 * rho1 * ww * d + 2 * rho2 * ww ** 3 * (d * d).sum() * d))
+        assert torch.allclose(w.grad[0], dw, atol=1e-4)
 
 
 def test_active_bounds_have_zero_sensitivity():
@@ -444,12 +520,17 @@ def _reference_case(builtin, n):
     def v3():
         return torch.randn(n, 3, device="cuda")
 
+    def rotations():
+        return pt.so3_exp(0.3 * torch.randn(n, 3, device="cuda"))
+
     in_front = pt.mv(poses[:, :3, :3], torch.randn(n, 3, device="cuda") * 0.5
                      + torch.tensor([0.0, 0.0, 4.0], device="cuda")) + poses[:, :3, 3]
     obs = 0.3 * torch.randn(n, 2, device="cuda")
     unit = torch.nn.functional.normalize(v3(), dim=-1)
     return {
         "SE3Prior": ([poses], {"target": _poses(n)}),
+        "SO3Prior": ([rotations()], {"target": rotations()}),
+        "SO3Between": ([rotations(), rotations()], {"delta": rotations()}),
         "SE3Between": ([poses, _poses(n)], {"delta": _poses(n)}),
         "VectorPrior": ([v3()], {"target": v3()}),
         "VectorBetween": ([v3(), v3()], {"delta": v3()}),
@@ -460,7 +541,8 @@ def _reference_case(builtin, n):
     }[builtin.__name__]
 
 
-@pytest.mark.parametrize("builtin", [pt.SE3Prior, pt.SE3Between, pt.VectorPrior,
+@pytest.mark.parametrize("builtin", [pt.SE3Prior, pt.SE3Between, pt.SO3Prior, pt.SO3Between,
+                                     pt.VectorPrior,
                                      pt.VectorBetween, pt.PointToPoint, pt.PointToPlane,
                                      pt.Reprojection, pt.PnP])
 def test_reference_residuals_match_the_cpp_kernels(builtin):
@@ -470,8 +552,8 @@ def test_reference_residuals_match_the_cpp_kernels(builtin):
     factor, n = builtin(), 16
     states, data = _reference_case(builtin, n)
     p = pt.Problem()
-    handles = [p.add_state(pt.SE3 if x.shape[1:] == (4, 4) else pt.Vector(3), n, init=x)
-               for x in states]
+    kinds = {(4, 4): pt.SE3, (3, 3): pt.SO3, (3,): pt.Vector(3)}
+    handles = [p.add_state(kinds[tuple(x.shape[1:])], n, init=x) for x in states]
     p.add_factor(factor, *handles, **data)
     solver = pt.Solver(max_num_iterations=1)
     solver(p)

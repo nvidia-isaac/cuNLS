@@ -28,6 +28,7 @@ import warnings
 import weakref
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
+import numpy as np
 import torch
 
 from .. import _pycunls_core as _core
@@ -44,9 +45,9 @@ class Solution:
     ``add_state`` returned (or the set's name).
 
     ``sol[x]`` is ``[count, *shape]`` for a single problem and ``[B, count, *shape]`` for a
-    batch whose instances all have the same count; for a batch of different counts use
-    :meth:`padded` (with a mask), :meth:`split` (one tensor per instance), or :meth:`flat` with
-    :meth:`counts` / :meth:`instance_index`."""
+    batch, count the largest: instances with fewer states are padded with zeros, and
+    :meth:`mask` tells the real rows. :meth:`split` gives one tensor per instance, :meth:`flat`
+    all states in a row (with :meth:`counts` / :meth:`instance_index`)."""
 
     def __init__(self, problem: Problem, flats: Sequence[torch.Tensor]):
         self._problem = problem
@@ -91,11 +92,15 @@ class Solution:
         if not self._problem.batched:
             return x
         counts = s.counts()
-        if (counts != counts[0]).any():
-            raise ValueError(f"Solution: the instances have different numbers of {s.name!r} "
-                             f"states ({sorted(set(counts.tolist()))}). Fix: use "
-                             "sol.split(states) or sol.flat(states).")
-        return x.view((len(counts), int(counts[0])) + s.kind.shape)
+        if (counts == counts[0]).all():
+            return x.view((len(counts), int(counts[0])) + s.kind.shape)
+        return self.padded(states)[0]
+
+    def mask(self, states: Union[States, str]) -> torch.Tensor:
+        """``[B, max count]`` bool: the real rows of ``sol[x]``."""
+        counts = self._problem.state_set(states).counts()
+        return torch.as_tensor(np.arange(counts.max())[None, :] < counts[:, None],
+                               device=self.flat(states).device)
 
     def __repr__(self) -> str:
         return f"Solution({list(self._flat)})"
@@ -297,9 +302,7 @@ class _Engine:
             for view, b, g in zip(self._xbar, structure.states, grads):
                 view.copy_(b.kind.to_tangent(b.buffer, g).reshape(view.shape))
             self.backward_summary = self.gradient.backward(self.stream.core, structure.core)
-            for block, bp in zip(structure.factors, plan):
-                if bp.raw:
-                    structure.raw_residuals(block)
+            self.gradients.prepare(structure, plan, self.stream.core)
         # On the caller's stream (see solve), from the gradient's persistent buffers.
         return self.gradients(structure, plan, self._rbars, self._constant, self._lambda,
                               wanted, params)

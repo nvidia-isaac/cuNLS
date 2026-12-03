@@ -26,8 +26,8 @@ The gradient uses the Gauss-Newton Hessian of the solve: it is exact for linear 
 at zero residual, and approximate (the second-order residual terms are dropped) where factors
 disagree strongly at the solution.
 
-* **Robust losses**: the gradient with the robust weights frozen at the solution (the solve drops
-  a loss's negative curvature, as Ceres does).
+* **Robust losses**: exact, ρ'' included (the solve's Hessian drops a loss's negative curvature,
+  as Ceres does; the gradient does not).
 * **Box bounds** (:class:`pycunls.AugmentedLagrangianMinimizer`): components held at an active
   bound have zero sensitivity.
 * **Constraints**: differentiated through their augmented-Lagrangian rows at the final multipliers
@@ -45,9 +45,10 @@ through a solve, each with an example:
 
 * **The network predicts the factors' inputs** (measurements, targets, weights):
   ``python/examples/learned_registration.py`` predicts a confidence and a correction for every
-  point correspondence of a registration.
+  point correspondence of a registration (``--factor builtin|custom``).
 * **The network is inside a factor** (its residual): ``python/examples/neural_dynamics_mpc.py``
-  learns a dynamics correction through a batched MPC.
+  learns a dynamics correction through a batched MPC (``--dynamics hybrid|torch``: a built-in
+  with a PyTorch correction, or a factor written in PyTorch).
 
 .. code-block:: python
 
@@ -60,13 +61,13 @@ through a solve, each with an example:
            self.net = torch.nn.Linear(7, 4)            # (q, p, score) -> weight, correction
            self.solver = pt.Solver(iterations=10)
 
-       def forward(self, q, p, score):                 # [B, K, 3], [B, K, 3], [B, K]
+       def forward(self, q, p, score, counts):         # [B, K, 3], [B, K, 3], [B, K], [B]
            out = self.net(torch.cat([q, p, score[..., None]], -1))
            weight = torch.nn.functional.softplus(out[..., 0])
            prob = pt.Problem(batch_size=q.shape[0])
            pose = prob.add_state(pt.SE3, 1)
            prob.add_factor(pt.PointToPoint(), pose, target=p - out[..., 1:], source=q,
-                           weight=weight)              # K factors of one pose, per scene
+                           weight=weight, count=counts)  # counts[b] factors of scene b's pose
            return self.solver(prob)[pose]              # [B, 1, 4, 4], differentiable
 
 * **Building.** ``add_state(kind, count, init=, fixed=, bounds=, name=)`` returns states that
@@ -74,26 +75,31 @@ through a solve, each with an example:
   weight=, loss=, **data)`` takes the factor's data by name; ``add_constraint`` adds equality or
   inequality constraints. Values are ``[count, ...]`` / ``[n, ...]`` for one instance and get a
   leading ``B`` with ``Problem(batch_size=B)``; size-1 dimensions broadcast. The number of
-  factors n is the most states a slot connects, or the data's factor dimension (one state
-  broadcasts to every factor).
+  factors n is the most states a slot connects, else ``count=``, else the data's factor
+  dimension (one state broadcasts to every factor).
+* **Instances of different sizes** use the same code: give counts per instance
+  (``add_state(kind, horizons + 1, ...)``, ``add_factor(..., count=K)`` with ``[B]`` tensors).
+  Indices apply to each instance's own states (``x[:-1]``, ``x[-1]``, ``fixed=0``), values come
+  padded to the largest count, and ``sol[x]`` returns padded values with ``sol.mask(x)``.
 * **Weights** (a number or per factor ``[n]`` / ``[B, n]``) are values like the data: they get
   gradients (learned confidences), and new weight values never set the problem up again.
 * **Factors.** A ``pt.Factor``'s ``residual`` declares its states by annotation (``pt.SE3``,
   ``pt.SO3``, ``pt.Vector(d)``); the other arguments are its data (``pt.Data(*shape)`` lets
   numbers broadcast). Built-ins with differentiable data: ``pt.SE3Prior()``,
-  ``pt.SE3Between()``, ``pt.VectorPrior()``, ``pt.VectorBetween()``, ``pt.PointToPoint()``,
+  ``pt.SE3Between()``, ``pt.SO3Prior()``, ``pt.SO3Between()``, ``pt.VectorPrior()``,
+  ``pt.VectorBetween()``, ``pt.PointToPoint()``,
   ``pt.PointToPlane()``, ``pt.Reprojection()``, ``pt.PnP()``; any other ``pycunls`` factor batch
   through ``pt.Builtin`` (its weights differentiate, its data not). A hybrid factor adds a
   PyTorch correction to a built-in (its ``base``). Write per-item matrix products with
   ``pt.mm`` / ``pt.mv``, not ``@``. Create factors once (as submodules), not per call.
-* **Batches of different structures.** Build one problem per instance (or per group of identical
-  instances) and join them with ``pt.Problem.batch([...])``; read the solution with
-  ``sol.padded(x)`` (values and mask), ``sol.split(x)``, or ``sol.flat(x)`` with
-  ``sol.counts(x)`` / ``sol.instance_index(x)``. ``pt.Solver`` sets each structure up once;
-  identical instances share one analysis.
-* **Exactness.** For factors without a robust loss or constraint the gradient includes the
-  part through the factors' Jacobians: it is then exact up to the Gauss-Newton Hessian of the
-  solve, at any residual (weights are exact).
+* **Batches of different factor graphs** (other factors or state sets per instance): build one
+  problem per instance or group and join them with ``pt.Problem.batch([...])``; read with
+  ``sol[x]`` / ``sol.mask(x)``, ``sol.split(x)``, or ``sol.flat(x)`` with ``sol.counts(x)``.
+  ``pt.Solver`` sets each structure up once; identical instances share one analysis.
+* **Exactness.** The gradient differentiates the cost's gradient exactly (through the factors'
+  residuals, their Jacobians, weights and robust losses): it is exact up to the Gauss-Newton
+  Hessian of the solve, at any residual. Constraints are differentiated through their
+  augmented-Lagrangian rows.
 
 C++ and the low-level Python API
 --------------------------------
