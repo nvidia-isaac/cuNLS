@@ -558,7 +558,7 @@ def test_reference_residuals_match_the_cpp_kernels(builtin):
     solver = pt.Solver(max_num_iterations=1)
     solver(p)
     structure = solver._last.structure
-    structure.load(p.values())                          # the initial values again
+    structure.load(p.values(), solver._stream.core)     # the initial values again
     cpp = structure.raw_residuals(structure.factors[0])
     ref = REFERENCE_RESIDUALS[factor.cls.__name__](*states, *[data[k] for k in factor.data])
     torch.testing.assert_close(ref, cpp, atol=2e-5, rtol=1e-4)

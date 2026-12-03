@@ -26,15 +26,16 @@ import torch
 
 from .. import _pycunls_core as _core
 from ._evaluation import Linearizer, TorchFactorBatch
-from ._factors import REFERENCE_RESIDUALS, Factor, FactorSpec, describe
+from ._factors import Factor, FactorSpec, describe
 from ._problem import FactorSet, Problem, StateSet, flatten_padded
 
 
 @dataclasses.dataclass
 class StateBlock:
-    """A state set on the GPU: ``buffer [total, *shape]`` and its layout."""
+    """A state set on the GPU: its storage ``[total, ambient]`` (the cuNLS batch's), the
+    values in it ``[total, *shape]`` (a view) and its layout."""
     set: StateSet
-    buffer: torch.Tensor
+    buffer: torch.Tensor                     # the storage the batch reads
     batch: Any                               # the cuNLS state batch
     counts: np.ndarray                       # [B] states per instance
     offsets: np.ndarray                      # [B] first row of every instance
@@ -43,6 +44,11 @@ class StateBlock:
     @property
     def kind(self):
         return self.set.kind
+
+    @property
+    def values(self) -> torch.Tensor:
+        """The states' values ``[total, *shape]`` (a view of the storage)."""
+        return self.set.kind.values(self.buffer)
 
     @property
     def has_constants(self) -> bool:
@@ -109,7 +115,8 @@ class Structure:
             self.core.set_state_stages(self._stages)
         #: Bounds or constraints: solved with the augmented Lagrangian.
         self.constrained = (
-            any(any(seg.bounds is not None for seg in b.set.segments) for b in self.states)
+            any(b.kind.bounded or any(seg.bounds is not None for seg in b.set.segments)
+                for b in self.states)
             or any(f.set.constraint is not None for f in self.factors))
         # Keep the sets' descriptions, not the first problem's values (and autograd graph).
         for b in self.states:
@@ -126,11 +133,12 @@ class Structure:
 
     # -- values in and out ----------------------------------------------------------------------
 
-    def load(self, values: List[torch.Tensor]) -> None:
-        """Copies ``Problem.values()`` (of a problem of this structure) into the buffers."""
+    def load(self, values: List[torch.Tensor], stream) -> None:
+        """Copies ``Problem.values()`` (of a problem of this structure) into the buffers, on the
+        current stream (``stream``: the same, as a cuNLS stream)."""
         states, data = self.split_values(values)
         for b, v in zip(self.states, states):
-            b.buffer.copy_(v.detach())
+            b.kind.load(b.batch, b.buffer, v.detach(), stream)
         for block, values in zip(self.factors, data):
             for buf, v in zip(block.data, values):
                 buf.copy_(v.detach())
@@ -182,8 +190,8 @@ class Structure:
         return out
 
     def solution(self) -> List[torch.Tensor]:
-        """Copies of every state buffer, ``[total, *shape]``."""
-        return [b.buffer.clone() for b in self.states]
+        """Copies of every state set's values, ``[total, *shape]``."""
+        return [b.values.clone() for b in self.states]
 
     def slot_index(self, block: FactorBlock, k: int) -> int:
         """The state block of ``block``'s slot k."""
@@ -194,9 +202,14 @@ class Structure:
         """Rows of a per-state array (one tensor per state block) for slot k of every factor."""
         return per_state[self.slot_index(block, k)][block.table[:, k].long()]
 
+    def factor_storage(self, block: FactorBlock) -> List[torch.Tensor]:
+        """The storage rows of the state of every factor of ``block``, per slot."""
+        return [self.states[self._names[name]].buffer[block.table[:, k].long()]
+                for k, name in enumerate(block.set.slots)]
+
     def factor_states(self, block: FactorBlock) -> List[torch.Tensor]:
         """The states of every factor of ``block``, per slot ``[total n, *shape]``."""
-        return [self.states[self._names[name]].buffer[block.table[:, k].long()]
+        return [self.states[self._names[name]].values[block.table[:, k].long()]
                 for k, name in enumerate(block.set.slots)]
 
     # -- construction ---------------------------------------------------------------------------
@@ -210,14 +223,13 @@ class Structure:
         counts = s.counts()
         offsets = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
         total = int(counts.sum())
-        buffer = torch.empty((total,) + kind.shape, device=self.device)
         fixed_np = np.concatenate([seg.fixed[np.arange(seg.fixed.shape[1])[None, :]
                                              < seg.counts[:, None]] for seg in s.segments])
         fixed = torch.as_tensor(fixed_np, device=self.device)
         constant = self._ints(np.flatnonzero(fixed_np)) if fixed_np.any() else None
         if constant is not None:
             self._keep.append(constant)
-        batch = kind.batch(buffer, total, constant)
+        batch, buffer = kind.storage(total, constant, self.device)
         if any(seg.bounds is not None for seg in s.segments):
             lower, upper = (torch.cat([
                 (flatten_padded(seg.bounds[i], seg.counts) if seg.bounds is not None else
@@ -249,8 +261,7 @@ class Structure:
             base = None
             if module.base is not None:
                 b = module.base
-                base = b.cls(*[data[f.data.index(name)] for name in b.data], capacity=total,
-                             **b.kwargs)
+                base = b.construct([data[f.data.index(name)] for name in b.data], total)
                 base.set_num_active_factors(total)
                 self._keep.append(base)
             spec = describe(module, slot_types, f.data, [d[:1] for d in values],
@@ -262,8 +273,8 @@ class Structure:
             evaluated = TorchFactorBatch(module, spec, data, total, base, linearizer)
         else:
             b = f.factor
-            evaluated = b.cls(*data, capacity=total, **b.kwargs)
-            reference = REFERENCE_RESIDUALS.get(b.cls.__name__)
+            evaluated = b.construct(data, total)
+            reference = b.reference()
         evaluated.set_num_active_factors(total)
         solved = evaluated
         if weight is not None:

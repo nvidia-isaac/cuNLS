@@ -287,6 +287,10 @@ ArticulationTopology::ArticulationTopology(const ArticulationDescription &d) {
 
   // Host copies.
   scalar_coord_ = scalar_coord;
+  joint_type_ = d.joint_type;
+  q_start_ = d.joint_q_start;
+  qd_start_ = d.joint_qd_start;
+  ancestors_ = ancestors;
 
   // Upload: integer arrays and float arrays back to back.
   std::vector<int> dof_dim(2 * size_t(J), 0);

@@ -407,21 +407,23 @@ class Problem:
                              + f" (got shape {counts.shape}).")
         return counts.astype(np.int64)
 
-    def _tensor(self, value: Any) -> torch.Tensor:
-        """A float32 GPU tensor. A number is filled on the device (no host copy, so a problem
-        of numbers and GPU tensors can be built inside a CUDA graph capture)."""
+    def _tensor(self, value: Any, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """A GPU tensor (float32, or int32 for index data). A number is filled on the device (no
+        host copy, so a problem of numbers and GPU tensors can be built inside a CUDA graph
+        capture)."""
         if isinstance(value, (int, float)):
-            return torch.full((), float(value), device=self._device())
+            return torch.full((), value, dtype=dtype, device=self._device())
         if not isinstance(value, torch.Tensor):
-            value = torch.as_tensor(value, dtype=torch.float32)
-        return value.to(device=self._device(), dtype=torch.float32)
+            value = torch.as_tensor(value, dtype=dtype)
+        return value.to(device=self._device(), dtype=dtype)
 
     def _broadcast(self, what: str, value: Any, shape: Tuple[int, ...],
-                   trim: Optional[int] = None) -> torch.Tensor:
-        """``value`` broadcast to ``shape`` (float32, on the GPU, differentiable). With ``trim``
-        (the position of the count dimension), a longer count dimension is cut to ``shape``'s
-        (values padded to a fixed size)."""
-        value = self._tensor(value)
+                   trim: Optional[int] = None, dtype: torch.dtype = torch.float32
+                   ) -> torch.Tensor:
+        """``value`` broadcast to ``shape`` (on the GPU, differentiable). With ``trim`` (the
+        position of the count dimension), a longer count dimension is cut to ``shape``'s (values
+        padded to a fixed size)."""
+        value = self._tensor(value, dtype)
         if trim is not None and value.dim() == len(shape) and value.shape[trim] > shape[trim]:
             value = value.narrow(trim, 0, shape[trim])
         try:
@@ -467,9 +469,13 @@ class Problem:
             if self._handles.get(r.states.name) is not r.states:
                 raise ValueError(f"Problem.{method}: the states {r.states.name!r} are not of "
                                  "this problem. Fix: connect states returned by its add_state.")
+        kinds = [r.states.kind for r in refs]
+        if isinstance(factor, Builtin):     # data a built-in lets you leave out
+            data = {**{k: v for k, v in factor.defaults(kinds).items() if k not in data}, **data}
         names = _data_names(factor, data, method)
         lead = (self._size,) if self._batched else ()
-        items = factor.item_shapes([r.states.kind for r in refs])
+        items = factor.item_shapes(kinds)
+        ints = set(getattr(factor, "int_data", ()))
         data_n = max([_factor_dim(data[k], len(lead), items.get(k)) for k in names]
                      + [_factor_dim(weight, len(lead), ())])
         # Padded values (wider than an instance's factors) only with per-instance counts.
@@ -488,8 +494,9 @@ class Problem:
         for name in names:
             if name in items:   # a known item shape: broadcast like a tensor
                 shape = lead + (width,) + tuple(items[name])
-                values[name] = self._broadcast(f"data {name!r}", data[name], shape,
-                                               trim=trim).reshape(
+                values[name] = self._broadcast(
+                    f"data {name!r}", data[name], shape, trim=trim,
+                    dtype=torch.int32 if name in ints else torch.float32).reshape(
                     (self._size, width) + tuple(items[name]))
             else:
                 values[name] = self._data(method, name, data[name], lead, width, padded)

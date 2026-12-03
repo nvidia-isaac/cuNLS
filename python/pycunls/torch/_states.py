@@ -37,8 +37,13 @@ class StateType:
     shape: Tuple[int, ...] = ()
     tangent: int = 0
 
-    def batch(self, buffer: torch.Tensor, count: int, constant: Optional[torch.Tensor]):
-        """The cuNLS state batch over ``buffer`` (``count`` states, ``constant`` int32 ids)."""
+    #: Box bounds come with the type (an articulation's joint limits): augmented Lagrangian.
+    bounded: bool = False
+
+    def storage(self, count: int, constant: Optional[torch.Tensor], device):
+        """(the cuNLS state batch of ``count`` states, ``constant`` int32 ids, its storage
+        ``[count, ambient]``). Default: a buffer of values the batch reads in place."""
+        buffer = torch.empty((count,) + self.shape, device=device)
         cls, extra = self._core_class()
         if constant is not None and constant.numel():
             batch = cls(buffer, count, constant, constant.numel(), **extra)
@@ -46,7 +51,15 @@ class StateType:
         else:
             batch = cls(buffer, count, **extra)
             batch.set_num_active_states(count)
-        return batch
+        return batch, buffer
+
+    def values(self, storage: torch.Tensor) -> torch.Tensor:
+        """The states' values ``[count, *shape]`` in the storage (a view)."""
+        return storage
+
+    def load(self, batch, storage: torch.Tensor, values: torch.Tensor, stream) -> None:
+        """Writes values ``[count, *shape]`` into the storage (on the current stream)."""
+        storage.copy_(values)
 
     def identity(self, count: int, device) -> torch.Tensor:
         """``count`` identity elements (zeros for vectors)."""
@@ -138,6 +151,95 @@ class _SE3Type(StateType):
 
     def _core_class(self):
         return _core.SE3StateBatch, {}
+
+
+def quaternion_multiply(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Hamilton product of quaternions (x, y, z, w), batched."""
+    ax, ay, az, aw = a.unbind(-1)
+    bx, by, bz, bw = b.unbind(-1)
+    return torch.stack([aw * bx + ax * bw + ay * bz - az * by,
+                        aw * by - ax * bz + ay * bw + az * bx,
+                        aw * bz + ax * by - ay * bx + az * bw,
+                        aw * bw - ax * bx - ay * by - az * bz], -1)
+
+
+class Articulation(StateType):
+    """Instances of an articulated robot (a ``pycunls.ArticulationTopology``): the values are
+    ``joint_q`` (``coord_count`` floats: one per scalar joint coordinate, BALL and FREE
+    quaternions as x, y, z, w), the tangent ``dof_count`` (cuNLS's ``joint_qd`` order). With
+    ``limits`` (default) the topology's joint limits are box bounds (augmented Lagrangian).
+
+    The kinematic built-ins (:class:`LinkPosition`, :class:`LinkOrientation`, :class:`LinkPose`,
+    :class:`Posture`) connect to these states; their data is differentiable."""
+
+    def __init__(self, topology, limits: bool = True):
+        self.topology, self.limits = topology, limits
+        self.name = f"Articulation@{id(topology):x}"
+        self.shape, self.tangent = (topology.coord_count,), topology.dof_count
+        self.bounded = bool(limits and topology.has_limits)
+        types, qs, ds = topology.joint_types, topology.joint_q_start, topology.joint_qd_start
+        # Per joint in coordinate order: (kind, first coordinate, first DOF, coordinates).
+        self._joints = sorted(
+            (qs[j], ("ball" if t == 2 else "free" if t == 4 else "scalar"), ds[j],
+             qs[j + 1] - qs[j]) for j, t in enumerate(types) if qs[j + 1] > qs[j])
+        scale = [1.0] * topology.coord_count
+        for q0, kind, _, n in self._joints:     # quaternion coordinates: |dq/dδ|² = 1/4
+            for c in range(q0 + (3 if kind == "free" else 0), q0 + n if kind != "scalar" else q0):
+                scale[c] = 4.0
+        self._scale = torch.tensor(scale)
+        self._ancestors = None
+
+    def storage(self, count, constant, device):
+        n_const = constant.numel() if constant is not None else 0
+        batch = _core.ArticulationStateBatch(self.topology, count,
+                                             constant if n_const else None, n_const,
+                                             apply_joint_limits=self.limits)
+        batch.set_num_active_states(count, n_const)
+        return batch, torch.from_dlpack(batch.storage)[:count]
+
+    def values(self, storage):
+        return storage[:, :self.tangent_coords]
+
+    @property
+    def tangent_coords(self) -> int:
+        return self.topology.coord_count
+
+    def load(self, batch, storage, values, stream):
+        batch.set_joint_q(values.contiguous(), len(values), stream)
+
+    def identity(self, count, device):
+        q = torch.zeros(count, self.topology.coord_count, device=device)
+        for q0, kind, _, n in self._joints:
+            if kind != "scalar":
+                q[:, q0 + n - 1] = 1.0           # quaternion w
+        return q
+
+    def plus(self, x, d):
+        steps = []
+        for q0, kind, d0, n in self._joints:
+            if kind == "scalar":
+                steps.append(d[:, d0:d0 + n])
+                continue
+            if kind == "free":
+                steps.append(d[:, d0:d0 + 3])
+                q0, d0 = q0 + 3, d0 + 3
+            w = d[:, d0:d0 + 3]                  # quat <- Exp(w) quat, to first order
+            pure = torch.cat([w, torch.zeros_like(w[:, :1])], -1)
+            steps.append(0.5 * quaternion_multiply(pure, x[:, q0:q0 + 4]))
+        return x + torch.cat(steps, -1)
+
+    def to_tangent(self, x, g):
+        zeros = x.new_zeros(x.shape[0], self.tangent)
+        return torch.func.vjp(lambda d: self.plus(x, d), zeros)[1](g)[0]
+
+    def to_ambient(self, x, g):
+        return (self.plus(x, g) - x) * self._scale.to(x.device)    # P (PᵀP)⁻¹ g
+
+    def ancestors(self, device) -> torch.Tensor:
+        """``[link_count, dof_count]`` bool: which DOFs move each link."""
+        if self._ancestors is None or self._ancestors.device != device:
+            self._ancestors = torch.as_tensor(self.topology.ancestor_dofs(), device=device)
+        return self._ancestors
 
 
 #: SE(3) poses, ``[4, 4]`` row-major world_from_body, tangent [ω, v] (right perturbation).

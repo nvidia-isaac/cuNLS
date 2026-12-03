@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from .. import _pycunls_core as _core
-from ._lie import mm, se3_inverse, se3_log, so3_log
+from ._lie import mm, se3_hat, se3_inverse, se3_log, so3_log
 from ._states import StateType
 
 
@@ -124,11 +124,38 @@ class Builtin:
             objects are: create a built-in with such arguments once, not per forward pass.
     """
 
+    #: Data arrays of integers (indices, e.g. a link per factor): int32, never differentiated.
+    int_data: Tuple[str, ...] = ()
+
     def __init__(self, cls, slots: Sequence[str], data: Sequence[str] = (), **kwargs):
         self.cls, self.slots, self.data, self.kwargs = cls, tuple(slots), tuple(data), kwargs
 
     def data_names(self) -> Tuple[str, ...]:
         return self.data
+
+    def defaults(self, slots: Sequence[StateType]) -> Dict[str, Any]:
+        """Values of the data that may be left out of ``Problem.add_factor``."""
+        return {}
+
+    def reference(self) -> Optional[Callable[..., torch.Tensor]]:
+        """The residual in PyTorch, (reference states..., data...) -> [n, m], the same function
+        as the C++ kernel (tests check it): the data's gradients come from it. None: the data
+        has no gradient (weights still do)."""
+        return REFERENCE_RESIDUALS.get(self.cls.__name__)
+
+    def reference_kinds(self, slots: Sequence[StateType]) -> List[StateType]:
+        """The state types the reference residual reads (default: the slots')."""
+        return list(slots)
+
+    def reference_states(self, slot_storage: List[torch.Tensor], slot_kinds: List[StateType],
+                         slot_lambdas: List[torch.Tensor], data: List[torch.Tensor]):
+        """(states, tangents along λ) the reference residual reads, per factor, from the slots'
+        state storage rows and adjoints (default: the states' values and λ)."""
+        return [k.values(x) for k, x in zip(slot_kinds, slot_storage)], slot_lambdas
+
+    def construct(self, data: List[torch.Tensor], capacity: int):
+        """The cuNLS factor batch over the data buffers."""
+        return self.cls(*data, capacity=capacity, **self.kwargs)
 
     def item_shapes(self, slots: Sequence[StateType]) -> Dict[str, Tuple[int, ...]]:
         """The shape of one factor's item of each data array, where known (its values then
@@ -240,6 +267,162 @@ class PnP(Builtin):
 
     def item_shapes(self, slots):
         return {"observation": (2,), "point": (3,)}
+
+
+class _LinkFrame(StateType):
+    """A link's world pose ``[4, 4]`` perturbed by a world twist (ω, v) at the world origin:
+    X ⊞ ξ = Exp(ξ) X (what a step of the joints does to a link, through the motion columns)."""
+    name, shape, tangent = "LinkFrame", (4, 4), 6
+
+    def plus(self, x, d):
+        return x + mm(se3_hat(d), x)
+
+
+LINK_FRAME = _LinkFrame()
+
+
+def quaternion_matrix(q: torch.Tensor) -> torch.Tensor:
+    """Rotation matrices of quaternions (x, y, z, w), batched (normalized first)."""
+    x, y, z, w = torch.nn.functional.normalize(q, dim=-1).unbind(-1)
+    return torch.stack([1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+                        2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+                        2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+                       -1).reshape(q.shape[:-1] + (3, 3))
+
+
+class _LinkTarget(Builtin):
+    """A kinematic target on a link of an :class:`Articulation` (one slot). Its reference
+    residual reads the link's world pose from the state's cache and its world twist along λ
+    from the motion columns of the DOFs that move it: no forward kinematics in PyTorch."""
+    int_data = ("link",)
+
+    def __init__(self, cls, topology, data):
+        super().__init__(cls, slots=("articulation",), data=data, topology=topology)
+        self.topology = topology
+
+    def reference_kinds(self, slots):
+        return [LINK_FRAME]
+
+    def construct(self, data, capacity):
+        return self.cls(self.topology, *data, capacity=capacity)
+
+    def reference_states(self, slot_storage, slot_kinds, slot_lambdas, data):
+        kind = slot_kinds[0]
+        storage, lam, link = slot_storage[0], slot_lambdas[0], data[0].long()
+        C, L, T = self.topology.coord_count, self.topology.link_count, self.topology.dof_count
+        rows = (C + 12 * link)[:, None] + torch.arange(12, device=link.device)
+        X = torch.gather(storage, 1, rows).reshape(-1, 3, 4)
+        bottom = torch.tensor([0.0, 0.0, 0.0, 1.0], device=X.device).expand(X.shape[0], 1, 4)
+        X = torch.cat([X, bottom], 1)
+        columns = storage[:, C + 12 * L:C + 12 * L + 6 * T].reshape(-1, T, 6)
+        moves = kind.ancestors(link.device)[link]                       # [n, T]
+        twist = (columns * (lam * moves)[:, :, None]).sum(1)           # world (ω, v) along λ
+        return [X], [twist]
+
+
+class LinkPosition(_LinkTarget):
+    """r = row_weight ⊙ (X_link point - target): the world position of ``point`` (link frame,
+    default its origin) on ``link`` should be ``target`` ([3], world)."""
+
+    def __init__(self, topology):
+        super().__init__(_core.LinkPositionFactorBatch, topology,
+                         ("link", "point", "target", "row_weight"))
+
+    def item_shapes(self, slots):
+        return {"link": (), "point": (3,), "target": (3,), "row_weight": (3,)}
+
+    def defaults(self, slots):
+        return {"point": 0.0, "row_weight": 1.0}
+
+    def reference(self):
+        return lambda X, link, point, target, w: w * (_transform(X, point) - target)
+
+
+class LinkOrientation(_LinkTarget):
+    """r = row_weight ⊙ Log(R_link R_offset targetᵀ) (world rotation vector): the frame
+    ``offset`` (quaternion x, y, z, w in the link frame, default identity) on ``link`` should
+    have the world orientation ``target`` (quaternion)."""
+
+    def __init__(self, topology):
+        super().__init__(_core.LinkOrientationFactorBatch, topology,
+                         ("link", "offset", "target", "row_weight"))
+
+    def item_shapes(self, slots):
+        return {"link": (), "offset": (4,), "target": (4,), "row_weight": (3,)}
+
+    def defaults(self, slots):
+        return {"offset": torch.tensor([0.0, 0.0, 0.0, 1.0]), "row_weight": 1.0}
+
+    def reference(self):
+        def residual(X, link, offset, target, w):
+            R = mm(X[:, :3, :3], quaternion_matrix(offset))
+            return w * so3_log(mm(R, quaternion_matrix(target).transpose(-1, -2)))
+        return residual
+
+
+class LinkPose(_LinkTarget):
+    """r = row_weight ⊙ [X_link p_offset - p_target; Log(R_link R_offset R_targetᵀ)]: the frame
+    ``offset`` (position, quaternion: 7 floats in the link frame) on ``link`` should have the
+    world pose ``target`` (7 floats)."""
+
+    def __init__(self, topology):
+        super().__init__(_core.LinkPoseFactorBatch, topology,
+                         ("link", "offset", "target", "row_weight"))
+
+    def item_shapes(self, slots):
+        return {"link": (), "offset": (7,), "target": (7,), "row_weight": (6,)}
+
+    def defaults(self, slots):
+        return {"offset": torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]), "row_weight": 1.0}
+
+    def reference(self):
+        def residual(X, link, offset, target, w):
+            position = _transform(X, offset[:, :3]) - target[:, :3]
+            R = mm(X[:, :3, :3], quaternion_matrix(offset[:, 3:]))
+            rotation = so3_log(mm(R, quaternion_matrix(target[:, 3:]).transpose(-1, -2)))
+            return w * torch.cat([position, rotation], -1)
+        return residual
+
+
+class Posture(Builtin):
+    """r = row_weight ⊙ (q ⊟ target): the coordinates should stay near ``target`` (joint_q
+    layout); per DOF: scalar q - q*, BALL and FREE rotations Log(R R*ᵀ), FREE positions
+    p - p* (``row_weight`` one per DOF)."""
+
+    def __init__(self, topology):
+        super().__init__(_core.PostureFactorBatch, slots=("articulation",),
+                         data=("target", "row_weight"), topology=topology)
+        self.topology = topology
+
+    def item_shapes(self, slots):
+        return {"target": (self.topology.coord_count,),
+                "row_weight": (self.topology.dof_count,)}
+
+    def defaults(self, slots):
+        return {"row_weight": 1.0}
+
+    def construct(self, data, capacity):
+        return self.cls(self.topology, *data, capacity=capacity)
+
+    def reference(self):
+        types, qs = self.topology.joint_types, self.topology.joint_q_start
+        joints = sorted((qs[j], t, qs[j + 1] - qs[j]) for j, t in enumerate(types)
+                        if qs[j + 1] > qs[j])
+
+        def residual(q, target, w):
+            rows = []
+            for q0, t, n in joints:
+                if t == 4:                       # FREE: position, then the rotation
+                    rows.append(q[:, q0:q0 + 3] - target[:, q0:q0 + 3])
+                    q0 = q0 + 3
+                if t in (2, 4):
+                    R = quaternion_matrix(q[:, q0:q0 + 4])
+                    rows.append(so3_log(mm(R, quaternion_matrix(target[:, q0:q0 + 4])
+                                           .transpose(-1, -2))))
+                else:
+                    rows.append(q[:, q0:q0 + n] - target[:, q0:q0 + n])
+            return w * torch.cat(rows, -1)
+        return residual
 
 
 class VectorBetween(Builtin):

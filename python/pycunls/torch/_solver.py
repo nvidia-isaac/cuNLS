@@ -269,7 +269,7 @@ class _Engine:
         self.stream, self.gradients = solver._stream, solver._gradients
         self.summary: Any = None
         self.backward_summary: Any = None
-        self.solution_shapes = [tuple(b.buffer.shape) for b in structure.states]
+        self.solution_shapes = [tuple(b.values.shape) for b in structure.states]
         self._initialized = False
         self.id = id(self)
         _ENGINES[self.id] = self
@@ -283,7 +283,7 @@ class _Engine:
     def solve(self, values: List[torch.Tensor]) -> List[torch.Tensor]:
         core = self.structure.core
         with self.stream.joined():
-            self.structure.load(values)
+            self.structure.load(values, self.stream.core)
             if not self._initialized:
                 self.minimizer.initialize(self.stream.core, core)
                 self._set_up_gradient()
@@ -300,7 +300,7 @@ class _Engine:
         plan = self.gradients.plan(structure, wanted)
         with self.stream.joined():
             for view, b, g in zip(self._xbar, structure.states, grads):
-                view.copy_(b.kind.to_tangent(b.buffer, g).reshape(view.shape))
+                view.copy_(b.kind.to_tangent(b.values, g).reshape(view.shape))
             self.backward_summary = self.gradient.backward(self.stream.core, structure.core)
             self.gradients.prepare(structure, plan, self.stream.core)
         # On the caller's stream (see solve), from the gradient's persistent buffers.

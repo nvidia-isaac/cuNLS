@@ -124,8 +124,8 @@ class GradientMap:
         grads: List[Optional[torch.Tensor]] = [None] * len(wanted)
         for k, (block, g) in enumerate(zip(structure.states, constant)):
             if wanted[k]:
-                grads[k] = (block.kind.to_ambient(block.buffer, g) if g is not None
-                            else torch.zeros_like(block.buffer))
+                grads[k] = (block.kind.to_ambient(block.values, g) if g is not None
+                            else torch.zeros_like(block.values))
         param_grads = [torch.zeros_like(p) for p in params]
         index = {id(p): i for i, p in enumerate(params)}
         for block, bp, rbar, (positions, weight_at) in zip(structure.factors, plan, rbars,
@@ -135,7 +135,7 @@ class GradientMap:
             if block.set.constraint is not None or not _EXACT:
                 if block.weight is not None:
                     rbar = rbar * block.weight[:, None]     # the cotangent of r
-                g_params, g_data = self._constraint(structure, block, bp, rbar)
+                g_params, g_data = self._constraint(structure, block, bp, rbar, lambdas)
                 g_weight = None
             else:
                 g_params, g_data, g_weight = self._objective(structure, block, bp, lambdas)
@@ -153,11 +153,8 @@ class GradientMap:
 
     def _objective(self, structure: Structure, block: FactorBlock, bp: _BlockPlan,
                    lambdas: List[torch.Tensor]):
-        slots = (block.spec.reads if block.module is not None
-                 else range(len(block.set.slots)))
-        states = [structure.factor_states(block)[k] for k in slots] if bp.torch_residual else []
-        lam = [structure.slot_values(block, k, lambdas) for k in slots] if bp.torch_residual \
-            else []
+        states, lam = _residual_inputs(structure, block, lambdas) if bp.torch_residual \
+            else ([], [])
         r_cpp = jl_cpp = None
         if bp.cpp_jacobians:            # J λ of every row, from the C++ Jacobians
             r_cpp = block.raw
@@ -190,11 +187,9 @@ class GradientMap:
     # (and every factor with _EXACT off)
 
     def _constraint(self, structure: Structure, block: FactorBlock, bp: _BlockPlan,
-                    rbar: torch.Tensor):
+                    rbar: torch.Tensor, lambdas: List[torch.Tensor]):
         r0, r1 = block.spec.rows if block.module is not None else (0, rbar.shape[1])
-        slots = (block.spec.reads if block.module is not None
-                 else range(len(block.set.slots)))
-        states = [structure.factor_states(block)[k] for k in slots]
+        states, _ = _residual_inputs(structure, block, lambdas)
         rbar = rbar[:, r0:r1].contiguous()
         fn = self._function((block.set.ident(), bp.needed, "constraint"),
                             lambda: _values_fn(block, bp))
@@ -209,6 +204,20 @@ class GradientMap:
                 fn = compiled(fn, f"gradient_{len(self._fns)}")
             self._fns[key] = fn
         return fn
+
+
+def _residual_inputs(structure: Structure, block: FactorBlock, lambdas: List[torch.Tensor]):
+    """(states, tangents along λ) the PyTorch residual of ``block`` reads, per factor: a
+    module's read slots, or what a built-in's reference residual says it reads."""
+    if block.module is not None:
+        reads = block.spec.reads
+        return ([structure.factor_states(block)[k] for k in reads],
+                [structure.slot_values(block, k, lambdas) for k in reads])
+    slots = range(len(block.set.slots))
+    return block.set.factor.reference_states(
+        structure.factor_storage(block),
+        [structure.states[structure.slot_index(block, k)].kind for k in slots],
+        [structure.slot_values(block, k, lambdas) for k in slots], block.data)
 
 
 def _residual_fn(block: FactorBlock):
@@ -240,8 +249,9 @@ def _objective_fn(block: FactorBlock, structure: Structure, bp: _BlockPlan, robu
         kinds = [block.spec.slots[k] for k in block.spec.reads]
         r0, r1 = block.spec.rows
     else:
-        kinds = [structure.states[structure.slot_index(block, k)].kind
-                 for k in range(len(block.set.slots))]
+        kinds = block.set.factor.reference_kinds(
+            [structure.states[structure.slot_index(block, k)].kind
+             for k in range(len(block.set.slots))])
         r0 = r1 = None
     hybrid = bp.cpp_jacobians and residual is not None      # C++ rows + PyTorch rows
 

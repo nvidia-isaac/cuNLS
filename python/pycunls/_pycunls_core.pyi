@@ -2081,6 +2081,23 @@ class ArticulationTopology:
     def upper_limits(self) -> list[float]:
         """Upper limit per DOF (+inf: unbounded)."""
 
+    @property
+    def joint_types(self) -> list[int]:
+        """ArticulationJointType value of each joint, in the description's order."""
+
+    @property
+    def joint_q_start(self) -> list[int]:
+        """First coordinate (joint_q) of each joint, then coord_count."""
+
+    @property
+    def joint_qd_start(self) -> list[int]:
+        """First DOF (tangent) of each joint, then dof_count."""
+
+    def ancestor_dofs(self) -> Annotated[NDArray[numpy.bool_], dict(shape=(None, None))]:
+        """
+        A link_count x dof_count numpy bool array: entry (l, j) is whether DOF j moves link l (j belongs to a joint on the path from the root to l). The world velocity of link l's frame along a tangent step d is the sum of the motion columns of these DOFs times d.
+        """
+
     def link_pose_offset(self, link: int) -> int:
         """
         Offset of a link's world pose (row-major 3x4 [R | p], 12 floats) in an instance's storage.
@@ -2108,6 +2125,12 @@ class ArticulationStateBatch(StateBatch):
     @property
     def topology(self) -> ArticulationTopology:
         """The kinematic tree of every instance."""
+
+    @property
+    def storage(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        The owned storage as a zero-copy CUDA array (DLPack) of capacity x topology.ambient_size floats: per instance joint_q, the link poses (12 floats each, row-major 3x4 world_from_link, at topology.link_pose_offset) and the DOF motion columns (6 floats, at topology.dof_column_offset). Read it after a solve; write coordinates with set_joint_q (it refreshes the cache).
+        """
 
     def set_joint_q(self, joint_q: object, num_states: int, stream: CudaStream, *, stride: int = 0) -> None:
         """
