@@ -51,9 +51,8 @@ namespace cunls {
  * Known gaps (measured on an RTX PRO 5000 Blackwell):
  *
  * - The minimizer drives it through its stage-block system (StageBlockSystem),
- *   which assembles H in the stage-block layout and calls SolveBlocks(): no
- *   CSR Hessian, no scatter, no working copy. The CSR entry points serve
- *   standalone use.
+ *   which assembles straight into StageBlocks(): no CSR Hessian, no scatter. The
+ *   CSR entry points serve standalone use.
  * - A single long horizon is latency bound: the recursion is serial in the
  *   stages, ~1.4 µs (M = 5) to ~5 µs (M = 16) per stage, i.e. 72 µs for
  *   K = 51, M = 5 and 205 µs for K = 41, M = 16. Fix: parallel (cyclic)
@@ -61,19 +60,6 @@ namespace cunls {
  * - Stage blocks are limited to M <= 32 unknowns (one warp, one row per
  *   lane); larger stages would need a multi-warp variant.
  */
-/**
- * @brief Modifications of the matrix that BlockTridiagonalSolver::SolveBlocks
- * applies as it loads each stage, per stage slot (StageLayout's slot order;
- * padding slots are ignored): the factored matrix is S H S + diag(damping),
- * with the unknowns of zero mask held (zero row and column, positive
- * diagonal). nullptr: no scale (1), no damping (0), no mask (1).
- */
-struct StageModifications {
-  const float *scale = nullptr;
-  const float *damping = nullptr;
-  const float *mask = nullptr;
-};
-
 class BlockTridiagonalSolver : public SparseLinearSolver {
  public:
   using SparseLinearSolver::Initialize;  // the BSR overloads: block storage is not supported
@@ -82,22 +68,17 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
                   const dvector<float> &rhs, dvector<float> &result) override;
 
   /**
-   * @brief Sets the solver up for `layout` without a CSR pattern, for
-   * SolveBlocks() (the minimizer's stage-block system). Allocates; does not
-   * synchronize.
+   * @brief Sets the solver up for `layout` without a CSR pattern: the caller
+   * writes the stage blocks itself (StageBlocks()) before SolveStoredMatrix(). The
+   * minimizer's stage-block system uses it. Allocates; does not synchronize.
    */
   void Initialize(cudaStream_t stream, const StageLayout &layout);
   /**
-   * @brief Factors the matrix `hessian` (2 P K m² floats in the stage-block
-   * layout: the D blocks, stage k with itself, full; then the C blocks, stage
-   * k with k + 1; each m x m row-major) modified by `mods`, and solves for
-   * `rhs`. `hessian` is read only: the factors go to the solver's own storage,
-   * so the same H can be solved again with other modifications (a new
-   * Levenberg-Marquardt damping). Same checks and synchronization as
-   * SolveStoredMatrix().
+   * @brief The stage blocks SolveStoredMatrix() factors: 2 P K m² floats, the
+   * D blocks (stage k with itself, full) then the C blocks (stage k with
+   * k + 1), each m x m row-major, in the order of the layout's slots.
    */
-  bool SolveBlocks(cudaStream_t stream, const float *hessian, const StageModifications &mods,
-                   const dvector<float> &rhs, dvector<float> &result);
+  float *StageBlocks() { return blocks_.data(); }
   void DisableSafetyChecks() override { safety_checks_enabled_ = false; }
 
   /** @brief Largest stage block size supported (one warp per subproblem). */
@@ -118,10 +99,6 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
                          dvector<float> &result) override;
 
  private:
-  /** @brief The forward and backward passes: `source` modified by `mods` into blocks_. */
-  bool Run(cudaStream_t stream, const float *source, const StageModifications &mods,
-           const dvector<float> &rhs, dvector<float> &result);
-
   int num_problems_ = 0;  ///< P
   int num_sms_ = 1;       ///< SMs of the device (Initialize); P > 16 SMs packs warps per block
   int num_stages_ = 0;    ///< K (the largest stage index + 1)

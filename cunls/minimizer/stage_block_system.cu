@@ -129,13 +129,44 @@ __global__ void AssembleKernel(int num_factors, int m, int n, const float *__res
   }
 }
 
-/** out[s] = v[column of slot s], or `fallback` for padding. */
-__global__ void SlotGatherKernel(size_t num_slots, const int *slot_column, const float *v,
-                                 float fallback, float *out) {
-  const size_t s = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (s >= num_slots) return;
-  const int c = slot_column[s];
-  out[s] = c >= 0 ? v[c] : fallback;
+/**
+ * The working matrix in the solver's blocks: S H S + diag(damping), masked
+ * columns held (zero row and column, positive diagonal); padding and the C
+ * blocks past a subproblem's last stage are zero. One entry per thread.
+ */
+__global__ void WorkingMatrixKernel(size_t c_offset, int num_stages, int stage_size,
+                                    const int *__restrict__ slot_column,
+                                    const float *__restrict__ hessian,
+                                    const float *__restrict__ scale,
+                                    const float *__restrict__ damping,
+                                    const float *__restrict__ mask, float *__restrict__ out) {
+  const size_t e = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (e >= 2 * c_offset) return;
+  const bool upper = e >= c_offset;  // a C block (stage k with k + 1)
+  const size_t local = upper ? e - c_offset : e;
+  const size_t mm = static_cast<size_t>(stage_size) * stage_size;
+  const int pk = static_cast<int>(local / mm);
+  const int i = static_cast<int>((local % mm) / stage_size);
+  const int j = static_cast<int>(local % stage_size);
+  const int row = slot_column[pk * stage_size + i];
+  int column = -1;
+  if (!upper) {
+    column = slot_column[pk * stage_size + j];
+  } else if (pk % num_stages < num_stages - 1) {
+    column = slot_column[(pk + 1) * stage_size + j];
+  }
+  if (row < 0 || column < 0) {
+    out[e] = 0.f;
+    return;
+  }
+  float v = hessian[e];
+  if (scale != nullptr) v *= scale[row] * scale[column];
+  const bool diagonal = !upper && i == j;
+  if (diagonal && damping != nullptr) v += damping[row];
+  if (mask != nullptr && (mask[row] == 0.f || mask[column] == 0.f)) {
+    v = diagonal ? (v > 0.f ? v : 1.f) : 0.f;
+  }
+  out[e] = v;
 }
 
 /** diagonal[c] = H_cc, from the D blocks. */
@@ -206,7 +237,6 @@ void StageBlockSystem::Initialize(cudaStream_t stream, const Problem &problem, i
   slot_column_ = dvector<int>(slot_column);
   column_slot_ = dvector<int>(layout_.column_slot);
   hessian_.resize(2 * layout_.BlockFloats());
-  for (auto *v : {&slot_scale_, &slot_damping_, &slot_mask_}) v->resize(layout_.VectorFloats());
   hessian_step_.resize(static_cast<size_t>(num_cols));
 
   // Every factor column's reduced column and stage slot, located once.
@@ -311,20 +341,15 @@ bool StageBlockSystem::PrepareSolver(cudaStream_t, const Problem &, const dvecto
 }
 
 bool StageBlockSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) {
-  // The system's modifications in slot order; the solver applies them as it loads H.
-  const size_t n = slot_column_.size();
-  const auto gather = [&](const dvector<float> *v, float fallback, dvector<float> &out) {
-    if (v == nullptr) return static_cast<const float *>(nullptr);
-    SlotGatherKernel<<<Blocks(n), kThreads, 0, stream>>>(n, slot_column_.data(), v->data(),
-                                                         fallback, out.data());
+  const size_t c_offset = layout_.BlockFloats();
+  if (c_offset > 0) {
+    const auto data = [](const dvector<float> *v) { return v != nullptr ? v->data() : nullptr; };
+    WorkingMatrixKernel<<<Blocks(2 * c_offset), kThreads, 0, stream>>>(
+        c_offset, layout_.num_stages, layout_.stage_size, slot_column_.data(), hessian_.data(),
+        data(ColumnScale()), data(Damping()), data(Mask()), solver_.StageBlocks());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
-    return static_cast<const float *>(out.data());
-  };
-  StageModifications mods;
-  mods.scale = gather(ColumnScale(), 1.f, slot_scale_);
-  mods.damping = gather(Damping(), 0.f, slot_damping_);
-  mods.mask = gather(Mask(), 1.f, slot_mask_);
-  return solver_.SolveBlocks(stream, hessian_.data(), mods, rhs, step);
+  }
+  return solver_.SolveStoredMatrix(stream, rhs, step);
 }
 
 void StageBlockSystem::StepCurvature(cudaStream_t stream, const dvector<float> &step,

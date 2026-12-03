@@ -40,9 +40,9 @@ namespace cunls {
  * - Assemble() contracts every factor's Jacobian (a warp per factor) and adds
  *   H_f = J_fᵀ J_f straight into the D (stage k) and C (stages k, k + 1)
  *   blocks, located by StageLayout: no CSR pattern, no maps per entry.
- * - Solve() hands H and the modifications (column scale, damping, mask, in
- *   slot order) to BlockTridiagonalSolver::SolveBlocks, which applies them as
- *   it loads each stage: no working copy of the matrix.
+ * - Solve() writes the working matrix (column scale, damping, mask) from those
+ *   blocks into the solver's in one element-wise pass over contiguous blocks,
+ *   then factors.
  * - The diagonal and the curvature δᵀHδ are read from the blocks.
  *
  * Requires Problem::SetStateStages; Initialize throws if factors couple
@@ -83,9 +83,6 @@ class StageBlockSystem : public LinearSystem {
   dvector<int> column_slot_;             ///< Per reduced column: its slot.
   dvector<float> hessian_;               ///< H in the solver's block layout (D, then C).
   mutable dvector<float> hessian_step_;  ///< H δ (StepCurvature).
-  dvector<float> slot_scale_;            ///< Column scale in slot order (Solve).
-  dvector<float> slot_damping_;          ///< Damping in slot order (Solve).
-  dvector<float> slot_mask_;             ///< Mask in slot order (Solve).
 };
 
 }  // namespace cunls
