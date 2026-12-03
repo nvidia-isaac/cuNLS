@@ -13,6 +13,11 @@ if not torch.cuda.is_available():  # pragma: no cover
 import pycunls  # noqa: E402
 import pycunls.torch as pt  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _seeded():
+    torch.manual_seed(0)
+
+
 CONVERGED = dict(max_num_iterations=200, state_tolerance=1e-12, cost_tolerance=1e-12)
 
 # ------------------------------------------------------------------------------------------------
@@ -49,8 +54,9 @@ def linear_problem(use_torch, z, c, d, x0=0.0, weight=1.0, batch_size=None):
 @pytest.mark.parametrize("use_torch", [False, True])
 @pytest.mark.parametrize("weight", [1.0, 2.0])
 def test_linear_gradients_match_closed_form(use_torch, weight):
+    torch.manual_seed(3)
     B = 5
-    solver = pt.Solver()
+    solver = pt.Solver(**CONVERGED)
     z = torch.randn(B, 1, 2, device="cuda", requires_grad=True)
     d = torch.randn(2, device="cuda", requires_grad=True)             # broadcast: every factor
     c = torch.randn(B, 1, 2, device="cuda", requires_grad=True)
@@ -67,6 +73,34 @@ def test_linear_gradients_match_closed_form(use_torch, weight):
     assert torch.allclose(d.grad, -(a / (w2 + 1)).sum((0, 1)), atol=1e-5)  # summed: broadcast
     assert x0.grad is None or torch.count_nonzero(x0.grad) == 0   # no influence
     assert str(solver.backward_summary.status).endswith("Ok")
+
+
+def test_weight_gradients_match_closed_form():
+    """x* = (w² z + c - d) / (w² + 1): dL/dw = a · 2w (z - c + d) / (w² + 1)², per instance."""
+    torch.manual_seed(4)
+    B = 4
+    w = (torch.rand(B, 1, device="cuda") + 0.5).requires_grad_(True)     # [B, n]: per instance
+    z, c, d = (torch.randn(B, 1, 2, device="cuda") for _ in range(3))
+    solver = pt.Solver(**CONVERGED)
+    for use_torch in (False, True):
+        w.grad = None
+        p, x = linear_problem(use_torch, z, c, d, weight=w, batch_size=B)
+        sol = solver(p)[x]
+        a = torch.randn(B, 1, 2, device="cuda")
+        (sol * a).sum().backward()
+        w2 = w.detach()[:, :, None] ** 2
+        assert torch.allclose(sol, (w2 * z + c - d) / (w2 + 1), atol=1e-5)
+        expected = (a * 2 * w.detach()[:, :, None] * (z - c + d) / (w2 + 1) ** 2).sum(-1)
+        assert torch.allclose(w.grad, expected, atol=1e-5)
+
+
+def test_new_weight_values_reuse_the_setup():
+    solver = pt.Solver()
+    for weight in (0.5, torch.full((3, 1), 2.0), 7.0):
+        p, x = linear_problem(True, torch.ones(3, 1, 2), torch.zeros(3, 1, 2),
+                              torch.zeros(3, 1, 2), weight=weight, batch_size=3)
+        solver(p)
+    assert solver.num_structures == 1
 
 
 def test_single_problem_has_no_batch_dimension():
@@ -88,6 +122,7 @@ def chain(n, start, goal, smooth=True):
         p.add_factor(pt.VectorBetween(), x[1:], x[:-1], delta=0.0, weight=0.5)
     p.add_factor(PRIOR, x[-1], target=goal)
     p.add_factor(pt.VectorPrior(), x[1:], target=0.0, weight=0.1)
+    p.add_factor(pt.VectorPrior(), x[-1], target=goal, weight=2.0)     # a second set, same kind
     return p, x
 
 
@@ -191,6 +226,52 @@ def test_nonlinear_gradients_match_finite_differences():
             fd = (loss(ranges, anchors + e) - loss(ranges, anchors - e)).item() / (2 * eps)
             assert abs(anc.grad[k, j].item() - fd) < 2e-3
     assert factor.scale.grad is not None and torch.isfinite(factor.scale.grad)
+
+
+class ScaledPrior(pt.Factor):
+    """θ x - z: the parameter θ is in the Jacobian."""
+
+    def __init__(self):
+        super().__init__()
+        self.theta = torch.nn.Parameter(torch.tensor(1.7))
+
+    def residual(self, x: pt.Vector(2), z: pt.Data(2)):
+        return self.theta * x - z
+
+
+def test_gradients_are_exact_at_nonzero_residual():
+    """θ x - z1 and x - z2 disagree at the solution x* = (θ z1 + z2) / (θ² + 1) (a nonzero
+    residual; linear in x, so H is exact): dL/dθ through the Jacobian term is exact; without it
+    the gradient is off by a residual-sized amount."""
+    from pycunls.torch import _gradients
+    factor, solver = ScaledPrior().cuda(), pt.Solver(**CONVERGED)
+    z1, z2 = torch.tensor([1.0, -2.0], device="cuda"), torch.tensor([3.0, 0.5], device="cuda")
+    a = torch.tensor([0.7, -1.1], device="cuda")
+    t = factor.theta.detach()
+    exact = (a * (z1 * (t * t + 1) - (t * z1 + z2) * 2 * t) / (t * t + 1) ** 2).sum()
+    errors = {}
+    for term in (True, False):
+        _gradients._JACOBIAN_TERM = term
+        factor.theta.grad = None
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1)
+        p.add_factor(factor, x, z=z1)
+        p.add_factor(pt.VectorPrior(), x, target=z2)
+        (solver(p)[x][0] * a).sum().backward()
+        errors[term] = abs(factor.theta.grad.item() - exact.item())
+    _gradients._JACOBIAN_TERM = True
+    assert errors[True] < 1e-4, errors
+    assert errors[False] > 1e-2, errors
+
+
+def test_one_state_broadcasts_to_the_factors_of_the_data():
+    """K correspondences of one pose: the factor count comes from the data."""
+    T = _poses(1)[0]
+    q = torch.randn(50, 3, device="cuda")
+    p = pt.Problem()
+    pose = p.add_state(pt.SE3, 1)
+    p.add_factor(pt.PointToPoint(), pose, target=pt.mv(T[None, :3, :3], q) + T[:3, 3], source=q)
+    assert torch.allclose(pt.Solver(**CONVERGED)(p)[pose][0], T, atol=1e-4)
 
 
 def _poses(n, scale=0.5):
@@ -356,26 +437,49 @@ def test_equality_constraint_matches_kkt():
 # ------------------------------------------------------------------------------------------------
 
 
+def _reference_case(builtin, n):
+    """States (per slot) and data of n factors of a built-in, in its valid domain."""
+    poses = _poses(n, 0.3)
+
+    def v3():
+        return torch.randn(n, 3, device="cuda")
+
+    in_front = pt.mv(poses[:, :3, :3], torch.randn(n, 3, device="cuda") * 0.5
+                     + torch.tensor([0.0, 0.0, 4.0], device="cuda")) + poses[:, :3, 3]
+    obs = 0.3 * torch.randn(n, 2, device="cuda")
+    unit = torch.nn.functional.normalize(v3(), dim=-1)
+    return {
+        "SE3Prior": ([poses], {"target": _poses(n)}),
+        "SE3Between": ([poses, _poses(n)], {"delta": _poses(n)}),
+        "VectorPrior": ([v3()], {"target": v3()}),
+        "VectorBetween": ([v3(), v3()], {"delta": v3()}),
+        "PointToPoint": ([poses], {"target": v3(), "source": v3()}),
+        "PointToPlane": ([poses], {"target": v3(), "source": v3(), "normal": unit}),
+        "Reprojection": ([poses, in_front], {"observation": obs}),
+        "PnP": ([poses], {"observation": obs, "point": in_front}),
+    }[builtin.__name__]
+
+
 @pytest.mark.parametrize("builtin", [pt.SE3Prior, pt.SE3Between, pt.VectorPrior,
-                                     pt.VectorBetween])
+                                     pt.VectorBetween, pt.PointToPoint, pt.PointToPlane,
+                                     pt.Reprojection, pt.PnP])
 def test_reference_residuals_match_the_cpp_kernels(builtin):
+    """Each built-in's PyTorch reference residual (its data gradients) equals its C++ kernel."""
     from pycunls.torch._factors import REFERENCE_RESIDUALS
     torch.manual_seed(1)
-    factor = builtin()
-    n, se3 = 16, factor.cls.__name__.startswith("SE3")
-    two = len(factor.slots) == 2
-    x = _poses(2 * n) if se3 else torch.randn(2 * n, 3, device="cuda")
-    z = _poses(n) if se3 else torch.randn(n, 3, device="cuda")
+    factor, n = builtin(), 16
+    states, data = _reference_case(builtin, n)
     p = pt.Problem()
-    s = p.add_state(pt.SE3 if se3 else pt.Vector(3), 2 * n, init=x)
-    p.add_factor(factor, *([s[:n], s[n:]] if two else [s[:n]]), **{factor.data[0]: z})
+    handles = [p.add_state(pt.SE3 if x.shape[1:] == (4, 4) else pt.Vector(3), n, init=x)
+               for x in states]
+    p.add_factor(factor, *handles, **data)
     solver = pt.Solver(max_num_iterations=1)
     solver(p)
     structure = solver._last.structure
     structure.load(p.values())                          # the initial values again
-    cpp = pycunls.evaluate(structure.core, keep_residuals=True).batches[0].residuals
-    ref = REFERENCE_RESIDUALS[factor.cls.__name__](*([x[:n], x[n:]] if two else [x[:n]]), z)
-    np.testing.assert_allclose(ref.cpu().numpy(), cpp, atol=2e-5)
+    cpp = structure.raw_residuals(structure.factors[0])
+    ref = REFERENCE_RESIDUALS[factor.cls.__name__](*states, *[data[k] for k in factor.data])
+    torch.testing.assert_close(ref, cpp, atol=2e-5, rtol=1e-4)
 
 
 def test_recorded_evaluation_matches_direct():
@@ -474,10 +578,12 @@ def test_errors_name_the_fix():
         p.add_factor(pt.VectorPrior(), x[1])
     with pytest.raises(TypeError, match="unknown"):
         p.add_factor(pt.VectorPrior(), x[1], target=0.0, z=1.0)
-    with pytest.raises(ValueError, match="broadcast"):
-        p.add_factor(Prior(), x[1], target=torch.zeros(3, 2))
-    with pytest.raises(ValueError, match="leading"):
-        p.add_factor(Range(), x[1], x[0], r=torch.zeros(3))
+    with pytest.raises(ValueError, match="every slot needs 3"):
+        p.add_factor(Prior(), x[[0, 1]], target=torch.zeros(3, 2))
+    with pytest.raises(ValueError, match="B, n"):              # batched data needs [B, n]
+        q = pt.Problem(batch_size=2)
+        y = q.add_state(pt.Vector(2), 2)
+        q.add_factor(Range(), y[1], y[0], r=torch.zeros(3))
     with pytest.raises(ValueError, match="not of this problem"):
         q = pt.Problem()
         p.add_factor(pt.VectorPrior(), q.add_state(pt.Vector(2), 1), target=0.0)

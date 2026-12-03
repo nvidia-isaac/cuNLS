@@ -130,6 +130,17 @@ class SolutionGradient {
    */
   const float *ConstantStateGradients(size_t k) const;
 
+  /**
+   * @brief After Backward(): λ = (H + μ diag H)⁻¹ x̄ of state batch `k`,
+   * NumActiveStates() x TangentSize() floats (rows of constant states are 0):
+   * the direction in which an input changes the loss through the solution.
+   * dL/dθ = -λᵀ ∂(∇F)/∂θ for any input θ, with ∇F = Σ Jᵀr the cost gradient:
+   * ResidualCotangents() is its part through the residual values; the part
+   * through the Jacobians (Σ rᵀ ∂(Jλ)/∂θ, zero at zero residual and for inputs
+   * the Jacobians do not depend on) needs λ. Valid until the next Backward().
+   */
+  const float *Adjoints(size_t k) const;
+
   /** @brief The problem of the last Initialize(), or nullptr. */
   const Problem *SetUpProblem() const { return problem_; }
 
@@ -150,6 +161,7 @@ class SolutionGradient {
   std::vector<dvector<float>> solution_cotangents_;  ///< Per state batch: x̄.
   std::vector<dvector<float>> constant_gradients_;   ///< Per state batch: dL/d(constant states).
   std::vector<dvector<float>> residual_cotangents_;  ///< Per residual batch: r̄.
+  std::vector<dvector<float>> adjoints_;             ///< Per state batch: λ (tangent rows).
   dvector<float> lambda_squared_;                    ///< Per subproblem: ‖λ‖².
   dvector<int> status_;                              ///< Per subproblem: BackwardStatus.
   PinnedVector<int> h_status_;                       ///< Host mirror of status_.

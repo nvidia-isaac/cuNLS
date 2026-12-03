@@ -233,13 +233,12 @@ class Solver(torch.nn.Module):
 class _SolverStream:
     """The solver's CUDA stream, joined to PyTorch's current stream: fork and join by events,
     so solver work is ordered with the caller's and can be captured into the caller's graph.
-    (PyTorch's default stream is the legacy null stream, which cuNLS does not take.) A PyTorch
-    pool stream: non-blocking, so work on the legacy stream never depends on it implicitly
-    (which a capture forbids)."""
+    (PyTorch's default stream is the legacy null stream, which cuNLS does not take.) A blocking
+    stream: work cuNLS leaves on the legacy stream stays ordered with it."""
 
     def __init__(self):
-        self.torch = torch.cuda.Stream()
-        self.core = _core.CudaStream(self.torch.cuda_stream)
+        self.core = _core.CudaStream()
+        self.torch = torch.cuda.ExternalStream(self.core.get_stream())
         self._fork, self._join = torch.cuda.Event(), torch.cuda.Event()
 
     @contextlib.contextmanager
@@ -285,17 +284,25 @@ class _Engine:
                 self._set_up_gradient()
                 self._initialized = True
             self.summary = self.minimizer.minimize(self.stream.core, core)
-            return self.structure.solution()
+        # Outputs are made on the caller's stream (after the join): PyTorch's allocator then
+        # never reuses their memory on the solver's stream while the caller still reads them.
+        return self.structure.solution()
 
     def backward(self, grads: List[torch.Tensor], wanted: Sequence[bool],
                  params: Sequence[torch.Tensor]):
         """dL/dx* (flat, per state set) -> (value gradients or None, parameter gradients)."""
-        blocks = self.structure.states
+        structure = self.structure
+        plan = self.gradients.plan(structure, wanted)
         with self.stream.joined():
-            for view, b, g in zip(self._xbar, blocks, grads):
+            for view, b, g in zip(self._xbar, structure.states, grads):
                 view.copy_(b.kind.to_tangent(b.buffer, g).reshape(view.shape))
-            self.backward_summary = self.gradient.backward(self.stream.core, self.structure.core)
-            return self.gradients(self.structure, self._rbars, self._constant, wanted, params)
+            self.backward_summary = self.gradient.backward(self.stream.core, structure.core)
+            for block, bp in zip(structure.factors, plan):
+                if bp.raw:
+                    structure.raw_residuals(block)
+        # On the caller's stream (see solve), from the gradient's persistent buffers.
+        return self.gradients(structure, plan, self._rbars, self._constant, self._lambda,
+                              wanted, params)
 
     def _set_up_gradient(self) -> None:
         """Sizes the gradient's buffers and keeps tensor views of them."""
@@ -307,6 +314,7 @@ class _Engine:
                        for i in range(len(self.structure.factors))]
         self._constant = [torch.from_dlpack(gradient.constant_state_gradients(k))
                           if b.has_constants else None for k, b in enumerate(blocks)]
+        self._lambda = [torch.from_dlpack(gradient.adjoints(k)) for k in range(len(blocks))]
 
 
 # Engines by id: the custom ops' handle on their engine (an int is a valid op argument).

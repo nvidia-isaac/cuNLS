@@ -157,6 +157,7 @@ void ExpectLinearGradients(LinearProblem &lp, Minimizer &minimizer) {
   const auto g = Read(gradient.ConstantStateGradients(0), 4 * b);
   const auto rp = Read(gradient.ResidualCotangents(0), 2 * b);
   const auto rb = Read(gradient.ResidualCotangents(1), 2 * b);
+  const auto lambda = Read(gradient.Adjoints(0), 4 * b);  // H = 2 I per free state: λ = x̄ / 2
   const auto x = Host(lp.states);
   const auto z = LinearProblem::Values(b, 1.f);
   const auto d = LinearProblem::Values(b, 0.5f);
@@ -169,6 +170,8 @@ void ExpectLinearGradients(LinearProblem &lp, Minimizer &minimizer) {
       EXPECT_EQ(g[4 * i + k], 0.f) << "free state rows are zero";
       EXPECT_NEAR(rp[2 * i + k], -half_a, 1e-5f) << "prior " << i;
       EXPECT_NEAR(rb[2 * i + k], half_a, 1e-5f) << "between " << i;
+      EXPECT_NEAR(lambda[4 * i + k], half_a, 1e-5f) << "adjoint " << i;
+      EXPECT_EQ(lambda[4 * i + 2 + k], 0.f) << "constant state rows are zero";
     }
   }
 }

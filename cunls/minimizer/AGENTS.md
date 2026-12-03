@@ -32,7 +32,8 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   solution by implicit differentiation, kept out of the minimizers. Constructed on a `Minimizer &`
   or an `AugmentedLagrangianMinimizer &`; `Initialize(stream, problem)` sizes its buffers; the
   caller writes dL/dx* into `SolutionCotangents(k)`, `Backward(stream, problem)` fills
-  `ResidualCotangents(i)` (dL/dr of every factor's raw residuals) and `ConstantStateGradients(k)`
+  `ResidualCotangents(i)` (dL/dr of every factor's raw residuals), `ConstantStateGradients(k)`
+  and `Adjoints(k)` (λ per state, for the gradient's part through the Jacobians)
   (capturable, nothing allocated per call); `SolutionGradientOptions::damping` regularizes. Its one
   channel into a minimizer is `internal::LinearizeAtSolution` (declared in `minimizer.h` and
   `augmented_lagrangian_minimizer.h`): re-linearize at the solution, apply the restriction, and

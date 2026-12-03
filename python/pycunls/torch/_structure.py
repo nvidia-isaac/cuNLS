@@ -55,6 +55,9 @@ class FactorBlock:
     set: FactorSet
     table: torch.Tensor                      # [total n, slots] int32 rows of the slots' states
     data: List[torch.Tensor]                 # per data name: [total n, *item]
+    weight: Optional[torch.Tensor]           # [total n] per-factor weights (weighted sets)
+    pointers: torch.Tensor                   # [total n, slots] uint64 state addresses
+    raw: torch.Tensor                        # [total n, m] raw residuals (weight gradients)
     evaluated: Any                           # the batch that evaluates (custom or built-in)
     spec: Optional[FactorSpec]               # PyTorch factors only
     reference: Optional[Callable]            # built-ins with data gradients (REFERENCE_RESIDUALS)
@@ -85,7 +88,7 @@ class Structure:
             self._names[s.name] = len(self.states)
             self.states.append(self._state_block(s))
         # Factor sets with no factor in this batch (absent from every instance) get no block.
-        self._data_sizes = [len(f.data) for f in problem.factor_sets]
+        self._data_sizes = [f.num_values for f in problem.factor_sets]
         self._blocks_of = []                 # per block: its factor set's position
         values = problem.values()
         #: Shapes of ``Problem.values()`` for this structure.
@@ -130,6 +133,8 @@ class Structure:
         for block, values in zip(self.factors, data):
             for buf, v in zip(block.data, values):
                 buf.copy_(v.detach())
+            if block.weight is not None:
+                block.weight.copy_(values[-1].detach())
 
     def split_values(self, values: List[torch.Tensor]):
         """``Problem.values()`` -> (per state block its values, per factor block its data)."""
@@ -137,12 +142,25 @@ class Structure:
         per_set = self._per_set(values[n:])
         return values[:n], [per_set[k] for k in self._blocks_of]
 
-    def value_index(self) -> List[List[int]]:
-        """Per factor block: the positions of its data in ``Problem.values()``."""
+    def value_index(self) -> List[tuple]:
+        """Per factor block: (the positions of its data in ``Problem.values()``, the position of
+        its weights or None)."""
         first, out = len(self.states), []
         starts = np.concatenate([[0], np.cumsum(self._data_sizes)]).astype(int) + first
-        for k in self._blocks_of:
-            out.append(list(range(starts[k], starts[k] + self._data_sizes[k])))
+        for k, block in zip(self._blocks_of, self.factors):
+            positions = list(range(starts[k], starts[k] + self._data_sizes[k]))
+            if block.weight is not None:
+                out.append((positions[:-1], positions[-1]))
+            else:
+                out.append((positions, None))
+        return out
+
+    def raw_residuals(self, block: FactorBlock) -> torch.Tensor:
+        """The residuals of ``block`` at the current states before weights and losses, ``[total n,
+        m]``: one evaluation of the factor batch (on the current stream) into ``block.raw``."""
+        out = block.raw            # persistent: a PyTorch factor caches its call site by address
+        block.evaluated.evaluate_items(out.data_ptr(), 0, block.pointers.data_ptr(),
+                                       torch.cuda.current_stream().cuda_stream, 0, len(out))
         return out
 
     def _per_set(self, values: List[torch.Tensor]) -> List[List[torch.Tensor]]:
@@ -155,6 +173,15 @@ class Structure:
     def solution(self) -> List[torch.Tensor]:
         """Copies of every state buffer, ``[total, *shape]``."""
         return [b.buffer.clone() for b in self.states]
+
+    def slot_index(self, block: FactorBlock, k: int) -> int:
+        """The state block of ``block``'s slot k."""
+        return self._names[block.set.slots[k]]
+
+    def slot_values(self, block: FactorBlock, k: int, per_state: List[torch.Tensor]
+                    ) -> torch.Tensor:
+        """Rows of a per-state array (one tensor per state block) for slot k of every factor."""
+        return per_state[self.slot_index(block, k)][block.table[:, k].long()]
 
     def factor_states(self, block: FactorBlock) -> List[torch.Tensor]:
         """The states of every factor of ``block``, per slot ``[total n, *shape]``."""
@@ -193,6 +220,9 @@ class Structure:
     def _factor_block(self, f: FactorSet, values: List[torch.Tensor],
                       linearizers: Dict[tuple, Linearizer], compile: bool) -> FactorBlock:
         total = sum(seg.n * seg.reps for seg in f.segments)
+        weight = (torch.empty_like(values[-1], memory_format=torch.contiguous_format)
+                  if f.weighted else None)
+        values = values[:len(f.data)]
         data = [torch.empty_like(v, memory_format=torch.contiguous_format) for v in values]
         slot_types = [self.states[self._names[name]].kind for name in f.slots]
         spec = reference = None
@@ -224,8 +254,8 @@ class Structure:
             reference = REFERENCE_RESIDUALS.get(b.cls.__name__)
         evaluated.set_num_active_factors(total)
         solved = evaluated
-        if f.weight != 1.0:
-            solved = _core.WeightedFactorBatch(evaluated, f.weight)
+        if weight is not None:
+            solved = _core.WeightedFactorBatch(evaluated, weights=weight)
         if f.constraint is not None:
             kind, scale = f.constraint
             core_kind = (_core.ConstraintKind.Equality if kind == "equality"
@@ -236,7 +266,13 @@ class Structure:
         self._keep.append(table)
         self.core.add_factor_batch(solved, [self.states[self._names[n]].batch for n in f.slots],
                                    table, f.loss)
-        return FactorBlock(f, table, data, evaluated, spec, reference)
+        # The address of every factor's slot state (for evaluations outside the minimizer).
+        slot_states = [self.states[self._names[n]] for n in f.slots]
+        pointers = torch.stack(
+            [b.buffer.data_ptr() + table[:, k].long() * (b.buffer[0].numel() * 4)
+             for k, b in enumerate(slot_states)], 1).contiguous()
+        raw = torch.empty(total, evaluated.residuals_size, device=self.device)
+        return FactorBlock(f, table, data, weight, pointers, raw, evaluated, spec, reference)
 
     def _table(self, f: FactorSet) -> np.ndarray:
         """[total n, slots]: the global state row of every factor's slot."""

@@ -74,6 +74,7 @@ class FactorSegment:
     indices: np.ndarray                      # [n, slots] int64
     reps: int
     data: Dict[str, torch.Tensor]            # name -> [reps, n, *item] (may be expanded views)
+    weight: Optional[torch.Tensor] = None    # [reps, n] per-factor weights (a weighted set)
 
     @property
     def n(self) -> int:
@@ -86,19 +87,24 @@ class FactorSegment:
 
 @dataclasses.dataclass
 class FactorSet:
-    """The factors of one kind (same factor, slots, data names, loss and weight)."""
+    """The factors of one kind (same factor, slots, data names, loss, weighting)."""
     factor: Any                              # a Factor module or a Builtin
     slots: Tuple[str, ...]                   # the state set of every slot
     data: Tuple[str, ...]                    # data names, in the factor's order
     loss: Any                                # a pycunls loss batch, or None
-    weight: float
+    weighted: bool                           # per-factor weights (a value, like the data)
     constraint: Optional[Tuple[str, float]]  # ("equality" | "inequality", scale), or None
     segments: List[FactorSegment]
 
     def ident(self) -> tuple:
-        """What makes two factor sets one (across the problems of a batch)."""
+        """What makes two factor sets one (across the problems of a batch); never values."""
         factor = self.factor.key() if isinstance(self.factor, Builtin) else id(self.factor)
-        return (factor, self.slots, self.data, id(self.loss), self.weight, self.constraint)
+        return (factor, self.slots, self.data, id(self.loss), self.weighted, self.constraint)
+
+    @property
+    def num_values(self) -> int:
+        """Its entries in ``Problem.values()``: the data arrays, then the weights."""
+        return len(self.data) + int(self.weighted)
 
     def counts(self) -> np.ndarray:
         return np.concatenate([np.full(s.reps, s.n, dtype=np.int64) for s in self.segments])
@@ -199,7 +205,7 @@ class Problem:
         self._handles[name] = handle
         return handle
 
-    def add_factor(self, factor: Union[Factor, Builtin], *states, weight: float = 1.0,
+    def add_factor(self, factor: Union[Factor, Builtin], *states, weight: Any = None,
                    loss: Any = None, **data: Any) -> None:
         """Adds factors: one per connected state, ``n`` per instance.
 
@@ -208,9 +214,14 @@ class Problem:
                 with a built-in base) or a built-in factor (:class:`SE3Prior`,
                 :class:`VectorBetween`, ..., or any :class:`Builtin`).
             *states: One connection per slot, in slot order: states of this problem, sliced or
-                indexed like a tensor (``x[:-1]``, ``x[1:]``, ``x[[0, 4]]``); all give ``n``
-                states, or one (broadcast to every factor).
-            weight: Scales the factors' residuals.
+                indexed like a tensor (``x[:-1]``, ``x[1:]``, ``x[[0, 4]]``); each gives ``n``
+                states, or one (broadcast to every factor). n is the most states a slot gives,
+                or the factor dimension of the data (``K`` correspondences of one pose:
+                ``add_factor(pt.PointToPoint(), pose, target=p, source=q)``, p and q
+                ``[K, 3]``).
+            weight: Scales the factors' residuals: a number, or per factor ``[n]`` (batched
+                ``[B, n]``, size-1 dimensions broadcast). A value like the data: it gets a
+                gradient (learned confidences), and changing it never sets the problem up again.
             loss: A robust loss (a ``pycunls`` loss batch, e.g.
                 ``pycunls.HuberLossFunctionBatch(0.1)``).
             **data: The factor's data by name (a :class:`Factor`'s residual arguments that are
@@ -231,7 +242,7 @@ class Problem:
         if kind not in ("equality", "inequality"):
             raise ValueError(f"Problem.add_constraint: kind must be 'equality' or 'inequality' "
                              f"(got {kind!r}).")
-        self._factors.append(self._factor_set("add_constraint", factor, states, data, None, 1.0,
+        self._factors.append(self._factor_set("add_constraint", factor, states, data, None, None,
                                               (kind, float(scale))))
 
     @staticmethod
@@ -258,18 +269,21 @@ class Problem:
                 theirs = p._states.get(name)
                 mine.segments += (theirs.segments if theirs is not None
                                   else [_empty_states(mine.kind, p._size)])
+        # A problem may have several sets of one kind (two priors on one state set): the k-th
+        # of a kind matches the k-th of that kind in the other problems.
         idents: Dict[tuple, FactorSet] = {}
         for p in problems:
-            for f in p._factors:
-                if f.ident() not in idents:
-                    idents[f.ident()] = dataclasses.replace(f, segments=[])
-                    out._factors.append(idents[f.ident()])
+            for key, f in _occurrences(p._factors).items():
+                if key not in idents:
+                    idents[key] = dataclasses.replace(f, segments=[])
+                    out._factors.append(idents[key])
         for p in problems:
-            present = {f.ident(): f for f in p._factors}
+            present = _occurrences(p._factors)
             for ident, mine in idents.items():
                 theirs = present.get(ident)
                 mine.segments += (theirs.segments if theirs is not None
-                                  else [_empty_factors(len(mine.slots), p._size)])
+                                  else [_empty_factors(len(mine.slots), p._size,
+                                                       mine.weighted)])
         return out
 
     # -- read by the solver ---------------------------------------------------------------------
@@ -309,7 +323,8 @@ class Problem:
 
     def values(self) -> List[torch.Tensor]:
         """The problem's values as flat tensors, in the solver's order: per state set its
-        initial values ``[total, *shape]``, then per factor set its data ``[total n, *item]``.
+        initial values ``[total, *shape]``, then per factor set its data ``[total n, *item]``
+        and, if weighted, its weights ``[total n]``.
         Differentiable (broadcasts and joins are autograd operations)."""
         out = []
         for s in self._states.values():
@@ -320,6 +335,8 @@ class Problem:
             for name in f.data:
                 out.append(torch.cat([seg.data[name].reshape((-1,) + seg.data[name].shape[2:])
                                       for seg in present]))
+            if f.weighted:
+                out.append(torch.cat([seg.weight.reshape(-1) for seg in present]))
         return out
 
     @property
@@ -380,16 +397,25 @@ class Problem:
             if self._handles.get(r.states.name) is not r.states:
                 raise ValueError(f"Problem.{method}: the states {r.states.name!r} are not of "
                                  "this problem. Fix: connect states returned by its add_state.")
-        n = max(len(r.indices) for r in refs)
+        names = _data_names(factor, data, method)
+        lead = (self._size,) if self._batched else ()
+        items = factor.item_shapes([r.states.kind for r in refs])
+        # n factors: the most states a slot connects, or the factor dimension of the data.
+        n = max([len(r.indices) for r in refs]
+                + [_factor_dim(data[k], len(lead), items.get(k)) for k in names]
+                + [_factor_dim(weight, len(lead), ())])
         for r in refs:
             if len(r.indices) not in (1, n):
                 raise ValueError(f"Problem.{method}: every slot needs {n} states (one per "
                                  f"factor) or 1 (broadcast); {r.states.name!r} gives "
                                  f"{len(r.indices)}.")
         indices = np.stack([np.broadcast_to(r.indices, (n,)) for r in refs], 1)
-        names = _data_names(factor, data, method)
-        lead = (self._size,) if self._batched else ()
-        items = factor.item_shapes([r.states.kind for r in refs])
+        weights = None
+        if weight is not None and not (isinstance(weight, (int, float)) and weight == 1.0):
+            if constraint is not None:
+                raise TypeError(f"Problem.{method}: constraints take scale=, not weight=.")
+            shape = lead + (n,)
+            weights = self._broadcast("weight", weight, shape).reshape(self._size, n)
         values = {}
         for name in names:
             if name in items:   # a known item shape: broadcast like a tensor
@@ -398,8 +424,9 @@ class Problem:
                     (self._size, n) + tuple(items[name]))
             else:
                 values[name] = self._data(method, name, data[name], lead, n)
-        return FactorSet(factor, tuple(r.states.name for r in refs), names, loss, float(weight),
-                         constraint, [FactorSegment(indices, self._size, values)])
+        return FactorSet(factor, tuple(r.states.name for r in refs), names, loss,
+                         weights is not None, constraint,
+                         [FactorSegment(indices, self._size, values, weights)])
 
     def _data(self, method: str, name: str, value: Any, lead: Tuple[int, ...], n: int
               ) -> torch.Tensor:
@@ -422,6 +449,15 @@ class Problem:
         return value.reshape((self._size, n) + item) if lead else value[None]
 
 
+def _factor_dim(value: Any, lead: int, item: Optional[Tuple[int, ...]]) -> int:
+    """The factor dimension a value gives (1 if it gives none): the dimension after the batch
+    dimension, when the value has one besides its item shape (unknown item: any dimension)."""
+    if not isinstance(value, torch.Tensor):
+        return 1
+    needed = lead + 1 + (len(item) if item is not None else 0)
+    return int(value.shape[lead]) if value.dim() >= needed and value.dim() > lead else 1
+
+
 def _data_names(factor, data: Dict[str, Any], method: str) -> Tuple[str, ...]:
     """The factor's data names, in its order, checked against the given ones."""
     expected = factor.data_names()
@@ -442,5 +478,17 @@ def _empty_states(kind: StateType, reps: int) -> StateSegment:
                         np.zeros((reps, 0), dtype=bool), None)
 
 
-def _empty_factors(slots: int, reps: int) -> FactorSegment:
-    return FactorSegment(np.zeros((0, slots), dtype=np.int64), reps, {})
+def _empty_factors(slots: int, reps: int, weighted: bool) -> FactorSegment:
+    return FactorSegment(np.zeros((0, slots), dtype=np.int64), reps, {},
+                         torch.empty(reps, 0) if weighted else None)
+
+
+def _occurrences(factors: List[FactorSet]) -> Dict[tuple, FactorSet]:
+    """The factor sets by (kind, occurrence of that kind)."""
+    seen: Dict[tuple, int] = {}
+    out = {}
+    for f in factors:
+        k = seen.get(f.ident(), 0)
+        seen[f.ident()] = k + 1
+        out[(f.ident(), k)] = f
+    return out
