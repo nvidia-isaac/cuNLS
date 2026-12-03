@@ -3,6 +3,7 @@ add_library(cunls_minimizer OBJECT
   bsr_matrix.cu
   augmented_lagrangian_minimizer.cu
   adjoint.cu
+  factor_states.cu
   hessian_structure.cu
   device_reduction.cu
   gauss_newton_minimizer.cu
@@ -27,4 +28,5 @@ add_library(cunls_minimizer OBJECT
   residual_batch.cu
   schur_system.cu
   sparse_matrix.cu
+  stage_block_system.cu
 )

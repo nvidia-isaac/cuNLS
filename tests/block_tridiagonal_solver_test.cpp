@@ -216,13 +216,23 @@ TEST(BlockTridiagonalSolver, RejectsNonTridiagonalCoupling) {
   t.problem.AddFactorBatch(&skip,
                            {t.pose_states->StateDevicePtr(1), t.pose_states->StateDevicePtr(3)});
   t.problem.SetStateStages({t.pose_stages.data(), t.control_stages.data()});
-  EXPECT_THROW(t.Solve(SparseLinearSolverType::BlockTridiagonal), std::runtime_error);
+  try {
+    t.Solve(SparseLinearSolverType::BlockTridiagonal);
+    FAIL() << "expected std::invalid_argument";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find("not adjacent"), std::string::npos) << e.what();
+  }
 }
 
 TEST(BlockTridiagonalSolver, NeedsStages) {
   Trajectories t(1, 4);
   t.problem.SetStateStages({});
-  EXPECT_THROW(t.Solve(SparseLinearSolverType::BlockTridiagonal), std::runtime_error);
+  try {
+    t.Solve(SparseLinearSolverType::BlockTridiagonal);
+    FAIL() << "expected std::invalid_argument";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find("SetStateStages"), std::string::npos) << e.what();
+  }
 }
 
 // A singular system (the second component of every state is unconstrained):

@@ -108,6 +108,7 @@ class Adjoint {
   dvector<float> damping_;                    ///< μ diag(S H S).
   dvector<float> raw_residuals_;              ///< Raw residuals of one batch (pullbacks).
   dvector<float> workspace_;                  ///< Loss workspace of one batch (pullbacks).
+  std::vector<dvector<int2>> factor_states_;  ///< Per residual batch: LocateFactorStates.
 };
 
 }  // namespace internal

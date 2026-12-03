@@ -21,6 +21,7 @@
 
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver_base.h"
+#include "cunls/linear_solver/stage_layout.h"
 
 namespace cunls {
 
@@ -49,15 +50,9 @@ namespace cunls {
  *
  * Known gaps (measured on an RTX PRO 5000 Blackwell):
  *
- * - Large batches are bound by the scalar CSR Hessian, not by this kernel.
- *   For 4096 quadrotors (K = 41, M = 16, ~126M nonzeros) one real-time step
- *   takes 10.4 ms (target 10 ms): Hessian assembly into CSR 2.0 ms, the
- *   scatter of CSR into the stage blocks here 1.5 ms, this kernel 1.0 ms,
- *   Levenberg-Marquardt's SpMV 0.7 ms, bound masking and diagonal updates
- *   ~0.8 ms. Fix: let NormalEquations assemble directly into the stage
- *   blocks (a third storage layout next to CSR / BSR, with its own diagonal,
- *   masking and SpMV operations), which removes the scatter and most CSR
- *   passes.
+ * - The minimizer drives it through its stage-block system (StageBlockSystem),
+ *   which assembles straight into StageBlocks(): no CSR Hessian, no scatter. The
+ *   CSR entry points serve standalone use.
  * - A single long horizon is latency bound: the recursion is serial in the
  *   stages, ~1.4 µs (M = 5) to ~5 µs (M = 16) per stage, i.e. 72 µs for
  *   K = 51, M = 5 and 205 µs for K = 41, M = 16. Fix: parallel (cyclic)
@@ -72,6 +67,18 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
   bool Initialize(cudaStream_t stream, const Problem &problem, const CSRSparseMatrix &spd_matrix,
                   const dvector<float> &rhs, dvector<float> &result) override;
 
+  /**
+   * @brief Sets the solver up for `layout` without a CSR pattern: the caller
+   * writes the stage blocks itself (StageBlocks()) before SolveStoredMatrix(). The
+   * minimizer's stage-block system uses it. Allocates; does not synchronize.
+   */
+  void Initialize(cudaStream_t stream, const StageLayout &layout);
+  /**
+   * @brief The stage blocks SolveStoredMatrix() factors: 2 P K m² floats, the
+   * D blocks (stage k with itself, full) then the C blocks (stage k with
+   * k + 1), each m x m row-major, in the order of the layout's slots.
+   */
+  float *StageBlocks() { return blocks_.data(); }
   void DisableSafetyChecks() override { safety_checks_enabled_ = false; }
 
   /** @brief Largest stage block size supported (one warp per subproblem). */
