@@ -40,19 +40,19 @@ from ._states import StateRef, States, StateType, as_ref
 
 
 def _rows(counts: np.ndarray, width: int) -> Optional[torch.Tensor]:
-    """The mask of the real rows of ``[reps, width]`` padded values (None: all are real)."""
+    """The flat indices of the real rows of ``[reps, width]`` padded values (None: all are
+    real). Computed on the host: a boolean mask would make PyTorch wait for the device."""
     if counts.size == 0 or (counts == width).all():
         return None
-    mask = np.arange(width)[None, :] < counts[:, None]
-    return torch.as_tensor(mask, device=torch.device("cuda", torch.cuda.current_device()))
+    rows = np.flatnonzero(np.arange(width)[None, :] < counts[:, None])
+    return torch.as_tensor(rows, device=torch.device("cuda", torch.cuda.current_device()))
 
 
 def flatten_padded(values: torch.Tensor, counts: np.ndarray) -> torch.Tensor:
     """``[reps, width, *item]`` padded values -> ``[counts.sum(), *item]`` (differentiable)."""
-    mask = _rows(counts, values.shape[1])
-    if mask is None:
-        return values.reshape((-1,) + tuple(values.shape[2:]))
-    return values[mask]
+    flat = values.reshape((-1,) + tuple(values.shape[2:]))
+    rows = _rows(counts, values.shape[1])
+    return flat if rows is None else flat.index_select(0, rows)
 
 
 @dataclasses.dataclass
@@ -507,6 +507,11 @@ class Problem:
         keys = np.concatenate([slot_counts, factor_counts[:, None]], 1)
         if not _ragged(keys):           # one structure for every instance (no sort)
             combos, inverse = keys[:1], np.zeros(len(keys), dtype=np.int64)
+        elif (int(keys.max()) + 2) ** keys.shape[1] < 2 ** 62:   # rows as one int: 1-D unique
+            base = int(keys.max()) + 2
+            codes = ((keys + 1) * base ** np.arange(keys.shape[1], dtype=np.int64)).sum(1)
+            _, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
+            combos, inverse = keys[first], inverse.reshape(-1)
         else:
             combos, inverse = np.unique(keys, axis=0, return_inverse=True)
             inverse = inverse.reshape(-1)
