@@ -28,6 +28,7 @@
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
+#include "cunls/minimizer/backward.h"
 #include "cunls/minimizer/jacobian_mode.h"
 #include "cunls/minimizer/linear_system.h"
 #include "cunls/minimizer/minimizer_state.h"
@@ -458,6 +459,16 @@ struct MinimizerScratch {
   PinnedVector<unsigned int> h_termination_counts;  ///< Host mirror of d_termination_counts.
 };
 
+/** @brief Buffers of Minimizer::Backward (sized on its first call for a structure). */
+struct BackwardScratch {
+  std::vector<dvector<int>>
+      column_offsets;  ///< Per state batch: reduced column of each state, -1 if constant.
+  dvector<float> lambda_squared;  ///< Per subproblem: ‖λ‖² (finite check).
+  dvector<int> status;            ///< Per subproblem: BackwardStatus value.
+  PinnedVector<int> h_status;     ///< Host mirror of status.
+  dvector<float> damping;         ///< μ diag(S H S) for BackwardOptions::damping.
+};
+
 /**
  * @brief Structure setup of Minimize() for `problem`: checks the sizes,
  * expands the index tables, re-plans numeric-diff batches, sizes the
@@ -597,6 +608,38 @@ class Minimizer {
   /** @brief Number of entries of SubproblemTerminationReasons(). */
   size_t NumSubproblems() const { return partition_.NumProblems(); }
 
+  /**
+   * @brief Gradients of a loss L(x*) on the solution of the last Minimize(problem)
+   * with respect to the problem's inputs, by implicit differentiation.
+   *
+   * At the solution x* the gradient of the cost vanishes, so for any input θ
+   * the residuals read (a constant state, a measurement, a weight),
+   * d(x*) / dθ = -H⁻¹ ∂²F/∂x∂θ with the Gauss-Newton H = JᵀJ of the forward pass.
+   * This call re-linearizes at x* (one residual and Jacobian evaluation),
+   * solves H λ = x̄ once with the minimizer's linear solver (no damping
+   * unless BackwardOptions::damping), and writes per factor the residual
+   * cotangent r̄ = -J λ and per constant state Σ Jᵀ r̄. The gradient of a
+   * free state's initial value is zero (the solution does not depend on it);
+   * structure (connectivity, active counts) has no gradient.
+   *
+   * Exact for linear least squares and at zero residual; otherwise it drops
+   * the second-order residual terms, as the forward pass does.
+   *
+   * @param stream CUDA stream for all device work.
+   * @param problem The problem of the last Minimize() call on this minimizer,
+   *        with its solution in the states and the same structure.
+   * @param buffers Cotangents in, gradients out (see BackwardBuffers); each
+   *        vector is empty (nothing) or has one entry per state / residual batch.
+   * @param options See BackwardOptions.
+   * @return Status per subproblem (counts, the most severe, message); with
+   *         MinimizerOptions::real_time nothing is read back (status kOk, no counts).
+   * @throws std::invalid_argument if the problem is not the one last solved,
+   *         a buffer vector has the wrong length, or a residual batch has a
+   *         robust loss (not supported yet).
+   */
+  BackwardSummary Backward(cudaStream_t stream, Problem &problem, const BackwardBuffers &buffers,
+                           const BackwardOptions &options = {});
+
  protected:
   /**
    * @brief For subclasses: stores the options and creates the linear system.
@@ -665,6 +708,7 @@ class Minimizer {
   internal::MinimizerScratch scratch_;      ///< Buffers and read-back slots.
   StateBatchOps state_ops_;                 ///< Manifold plus and tangent layout.
   ProblemPartition partition_;              ///< Subproblems and their step bookkeeping.
+  internal::BackwardScratch backward_;      ///< Buffers of Backward().
   MinimizerState current_state_;            ///< States before the step.
   MinimizerState updated_state_;            ///< States at the trial point.
   int device_ = -1;  ///< Device of the buffers above (that of the first problem solved).

@@ -30,6 +30,7 @@
 
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
 #include "bindings.h"
 #include "cunls/common/cuda_stream.h"
@@ -43,7 +44,52 @@
 
 using cunls::LogError;  // used by THROW_ON_CUDA_ERROR
 
+namespace {
+
+/** One device pointer (or nullptr for None) per entry of an optional list. */
+template <typename T>
+std::vector<T *> PointerList(nb::handle list, const char *name) {
+  std::vector<T *> out;
+  if (list.is_none()) return out;
+  size_t i = 0;
+  for (nb::handle item : list) {
+    const std::string what = std::string(name) + "[" + std::to_string(i++) + "]";
+    out.push_back(item.is_none()
+                      ? nullptr
+                      : reinterpret_cast<T *>(extract_device_ptr(item, "float32", what.c_str())));
+  }
+  return out;
+}
+
+}  // namespace
+
 void bind_minimizer(nb::module_ &m) {
+  nb::enum_<cunls::BackwardStatus>(
+      m, "BackwardStatus", nb::is_arithmetic(),
+      "Per-subproblem outcome of Minimizer.backward, ordered by severity: Ok, NoFreeStates, "
+      "NotConverged (the forward solve stopped early: gradient of the final linearization), "
+      "SingularSystem (H not factorable at the solution: zero gradients).")
+      .value("Ok", cunls::BackwardStatus::kOk, "Gradient at a converged (or real-time) solution.")
+      .value("NoFreeStates", cunls::BackwardStatus::kNoFreeStates,
+             "Every state constant: zero gradients.")
+      .value("NotConverged", cunls::BackwardStatus::kNotConverged,
+             "The forward solve did not converge: gradient of the linearization at the final "
+             "states.")
+      .value("SingularSystem", cunls::BackwardStatus::kSingularSystem,
+             "H at the solution could not be factored: the subproblem's gradients are zero.");
+
+  nb::class_<cunls::BackwardSummary>(m, "BackwardSummary", "Result of Minimizer.backward.")
+      .def_ro("status", &cunls::BackwardSummary::status,
+              "Most severe BackwardStatus over the subproblems (Ok in real time).")
+      .def_ro("num_problems_by_status", &cunls::BackwardSummary::num_problems_by_status,
+              "Subproblems per BackwardStatus value (empty in real time).")
+      .def_ro("message", &cunls::BackwardSummary::message, "What happened, with the fix.")
+      .def_ro("time_ms", &cunls::BackwardSummary::time_ms, "Host wall time [ms].")
+      .def("__repr__", [](const cunls::BackwardSummary &s) {
+        return std::string("BackwardSummary(status=") + cunls::ToString(s.status) + ", message='" +
+               s.message + "')";
+      });
+
   nb::class_<cunls::Minimizer>(
       m, "Minimizer",
       "Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer. Not "
@@ -86,6 +132,34 @@ void bind_minimizer(nb::module_ &m) {
           "(Problem.set_problem_partition), as a numpy int array: e.g. "
           "np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems "
           "that did not converge.")
+      .def(
+          "backward",
+          [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem,
+             nb::handle solution_cotangents, nb::handle constant_state_gradients,
+             nb::handle residual_cotangents, float damping) {
+            cunls::BackwardBuffers buffers;
+            for (float *p : PointerList<float>(solution_cotangents, "solution_cotangents")) {
+              buffers.solution_cotangents.push_back(p);
+            }
+            buffers.constant_state_gradients =
+                PointerList<float>(constant_state_gradients, "constant_state_gradients");
+            buffers.residual_cotangents =
+                PointerList<float>(residual_cotangents, "residual_cotangents");
+            cunls::BackwardOptions options;
+            options.damping = damping;
+            nb::gil_scoped_release release;
+            DeviceScope scope(problem.Device());
+            return self.Backward(stream.GetStream(), problem, buffers, options);
+          },
+          nb::arg("stream"), nb::arg("problem"), nb::arg("solution_cotangents"),
+          nb::arg("constant_state_gradients") = nb::none(),
+          nb::arg("residual_cotangents") = nb::none(), nb::arg("damping") = 0.0f,
+          "Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit "
+          "differentiation. solution_cotangents: one float32 device array (or None) per state "
+          "batch, dL/dx* in tangent coordinates (NumActiveStates x TangentSize). "
+          "constant_state_gradients (accumulated) and residual_cotangents (overwritten, one per "
+          "residual batch, NumActiveFactors x ResidualsSize: dL/dr of each factor's raw "
+          "residuals) are outputs, None to skip. Returns a BackwardSummary.")
       .def_prop_ro(
           "options", [](const cunls::Minimizer &self) { return self.Options(); },
           "Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options "
