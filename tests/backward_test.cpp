@@ -26,11 +26,16 @@
 #include "cunls/common/cuda_stream.h"
 #include "cunls/common/device_vector.h"
 #include "cunls/factor/between/vector_between_factor_batch.h"
+#include "cunls/factor/constraint_factor_batch.h"
+#include "cunls/factor/halfspace_factor_batch.h"
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
+#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/problem.h"
+#include "cunls/robustifier/cauchy_loss_function_batch.h"
 #include "cunls/state/vector_state_batch.h"
+#include "utils.h"
 
 namespace cunls {
 namespace {
@@ -182,6 +187,19 @@ TEST(Backward, ColumnScalingGivesTheSameGradients) {
 // freedom). BlockSparseCholesky pins the unknown of a zero pivot, so the
 // adjoint solve returns a particular solution, which gives the exact gradient
 // of any gauge-invariant loss: here L = a · (x* - c*), dL/dd = -a.
+TEST(Backward, EveryLinearSolverGivesTheSameGradients) {
+  for (const auto type : {SparseLinearSolverType::cuDSS, SparseLinearSolverType::DenseLDLT,
+                          SparseLinearSolverType::DenseCholesky, SparseLinearSolverType::DenseQR,
+                          SparseLinearSolverType::BlockSparsePCG}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    LinearProblem lp(3);
+    LevenbergMarquardtMinimizerOptions options;
+    options.base_options.sparse_linear_solver_type = type;
+    LevenbergMarquardtMinimizer lm(options);
+    ExpectLinearGradients(lp, lm);
+  }
+}
+
 TEST(Backward, GaugeInvariantLossOnAGaugeFreeProblem) {
   LinearProblem lp(1, /*prior=*/false);
   LevenbergMarquardtMinimizer lm;
@@ -229,6 +247,115 @@ TEST(Backward, RequiresTheProblemLastSolved) {
   CudaStream stream;
   gn.Minimize(stream.GetStream(), lp.problem);
   EXPECT_THROW(gn.Backward(stream.GetStream(), other.problem, {}), std::invalid_argument);
+}
+
+/**
+ * x pulled by a Cauchy-robust prior (b = c = 1: ρ' = 1 / (1 + s)) to z_a and a
+ * plain prior to z_b. The forward system drops the loss's negative curvature
+ * (as Ceres), so the backward pass gives the gradient with the robust weight
+ * frozen at the solution, w = ρ'(‖x* - z_a‖²): dL/dz_a = w / (w + 1) a.
+ */
+TEST(Backward, RobustLossFreezesTheWeightsAtTheSolution) {
+  CudaStream stream;
+  const std::vector<float> a{0.7f, -1.3f};
+  DeviceVector<float> x(std::vector<float>{0.f, 0.f}), za(std::vector<float>{2.f, -1.f}),
+      zb(std::vector<float>{0.f, 0.5f});
+  VectorStateBatch<2> batch(x.data(), 1);
+  batch.SetNumActiveStates(1);
+  PriorVectorFactorBatch<2> pa(reinterpret_cast<const Vector<2> *>(za.data()), 1);
+  PriorVectorFactorBatch<2> pb(reinterpret_cast<const Vector<2> *>(zb.data()), 1);
+  pa.SetNumActiveFactors(1);
+  pb.SetNumActiveFactors(1);
+  CauchyLossFunctionBatch cauchy(1.f, 1.f);
+  Problem problem;
+  problem.AddStateBatch(&batch);
+  problem.AddFactorBatch(&pa, &cauchy, {x.data()});
+  problem.AddFactorBatch(&pb, {x.data()});
+  auto lm = test_utils::MakeLevenbergMarquardt(test_utils::ConvergedSolveOptions(), 1e-12f);
+  ASSERT_TRUE(lm->Minimize(stream.GetStream(), problem).Converged());
+  DeviceVector<float> xbar(a), r(std::vector<float>(2, 0.f));
+  BackwardBuffers buffers;
+  buffers.solution_cotangents = {xbar.data()};
+  buffers.residual_cotangents = {r.data(), nullptr};
+  EXPECT_EQ(lm->Backward(stream.GetStream(), problem, buffers).status, BackwardStatus::kOk);
+  const auto xs = Host(x);
+  const float s = (xs[0] - 2.f) * (xs[0] - 2.f) + (xs[1] + 1.f) * (xs[1] + 1.f);
+  const float w = 1.f / (1.f + s);
+  const auto rb = Host(r);
+  for (int k = 0; k < 2; ++k) EXPECT_NEAR(-rb[k], w / (w + 1.f) * a[k], 1e-4f) << k;
+}
+
+/** x pulled to z = (2, 0.5) inside [-1, 1]²: x* = (1, 0.5); dL/dz = (0, a_1). */
+TEST(Backward, ActiveBoundsHaveZeroSensitivity) {
+  CudaStream stream;
+  DeviceVector<float> x(std::vector<float>{0.f, 0.f}), z(std::vector<float>{2.f, 0.5f});
+  DeviceVector<float> lower(std::vector<float>{-1.f, -1.f}), upper(std::vector<float>{1.f, 1.f});
+  VectorStateBatch<2> batch(x.data(), 1);
+  batch.SetNumActiveStates(1);
+  batch.SetBounds(lower.data(), upper.data());
+  PriorVectorFactorBatch<2> prior(reinterpret_cast<const Vector<2> *>(z.data()), 1);
+  prior.SetNumActiveFactors(1);
+  Problem problem;
+  problem.AddStateBatch(&batch);
+  problem.AddFactorBatch(&prior, {x.data()});
+  AugmentedLagrangianMinimizerOptions options;
+  options.base_options = test_utils::ConvergedSolveOptions();
+  AugmentedLagrangianMinimizer al(options);
+  al.Minimize(stream.GetStream(), problem);
+  const auto xs = Host(x);
+  EXPECT_NEAR(xs[0], 1.f, 1e-5f);
+  EXPECT_NEAR(xs[1], 0.5f, 1e-5f);
+  DeviceVector<float> xbar(std::vector<float>{0.7f, -1.3f}), r(std::vector<float>(2, 7.f));
+  BackwardBuffers buffers;
+  buffers.solution_cotangents = {xbar.data()};
+  buffers.residual_cotangents = {r.data()};
+  EXPECT_EQ(al.Backward(stream.GetStream(), problem, buffers).status, BackwardStatus::kOk);
+  const auto rb = Host(r);
+  EXPECT_NEAR(-rb[0], 0.f, 1e-6f);    // held at the bound
+  EXPECT_NEAR(-rb[1], -1.3f, 1e-5f);  // free: dx*/dz = 1
+}
+
+/**
+ * x pulled to z under the equality aᵀx = b (a = (1, 1)):
+ * x* = z - a (aᵀz - b) / 2, so for L = w · x*: dL/dz = (I - a aᵀ / 2) w and
+ * dL/db = aᵀw / 2. With c = aᵀx - b: dL/db = -r̄_c, dL/dz = -r̄_prior.
+ */
+TEST(Backward, EqualityConstraintMatchesKkt) {
+  CudaStream stream;
+  DeviceVector<float> x(std::vector<float>{0.f, 0.f}), z(std::vector<float>{2.f, 0.5f});
+  DeviceVector<float> normal(std::vector<float>{1.f, 1.f}), offset(std::vector<float>{1.f});
+  VectorStateBatch<2> batch(x.data(), 1);
+  batch.SetNumActiveStates(1);
+  PriorVectorFactorBatch<2> prior(reinterpret_cast<const Vector<2> *>(z.data()), 1);
+  prior.SetNumActiveFactors(1);
+  HalfspaceFactorBatch<2> plane(normal.data(), offset.data(), 1);
+  plane.SetNumActiveFactors(1);
+  ConstraintFactorBatch constraint(&plane, ConstraintKind::kEquality);
+  Problem problem;
+  problem.AddStateBatch(&batch);
+  problem.AddFactorBatch(&prior, {x.data()});
+  problem.AddFactorBatch(&constraint, {x.data()});
+  AugmentedLagrangianMinimizerOptions options;
+  options.base_options = test_utils::ConvergedSolveOptions();
+  options.constraint_tolerance = 1e-6f;
+  AugmentedLagrangianMinimizer al(options);
+  al.Minimize(stream.GetStream(), problem);
+  const auto xs = Host(x);
+  EXPECT_NEAR(xs[0], 2.f - 0.75f, 1e-4f);
+  EXPECT_NEAR(xs[1], 0.5f - 0.75f, 1e-4f);
+  const std::vector<float> w{0.7f, -1.3f};
+  DeviceVector<float> xbar(w), rp(std::vector<float>(2, 0.f)), rc(std::vector<float>(1, 0.f));
+  BackwardBuffers buffers;
+  buffers.solution_cotangents = {xbar.data()};
+  buffers.residual_cotangents = {rp.data(), rc.data()};
+  EXPECT_EQ(al.Backward(stream.GetStream(), problem, buffers).status, BackwardStatus::kOk);
+  const auto p = Host(rp);
+  const auto c = Host(rc);
+  const float aw = w[0] + w[1];
+  // O(1/ρ) of the AL penalty: a loose tolerance.
+  EXPECT_NEAR(-p[0], w[0] - aw / 2, 2e-2f);
+  EXPECT_NEAR(-p[1], w[1] - aw / 2, 2e-2f);
+  EXPECT_NEAR(-c[0], aw / 2, 2e-2f);
 }
 
 }  // namespace

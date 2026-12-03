@@ -61,6 +61,45 @@ std::vector<T *> PointerList(nb::handle list, const char *name) {
   return out;
 }
 
+/** BackwardBuffers from the Python lists of backward() (None entries: nullptr). */
+cunls::BackwardBuffers MakeBackwardBuffers(nb::handle solution_cotangents,
+                                           nb::handle constant_state_gradients,
+                                           nb::handle residual_cotangents) {
+  cunls::BackwardBuffers buffers;
+  for (float *p : PointerList<float>(solution_cotangents, "solution_cotangents")) {
+    buffers.solution_cotangents.push_back(p);
+  }
+  buffers.constant_state_gradients =
+      PointerList<float>(constant_state_gradients, "constant_state_gradients");
+  buffers.residual_cotangents = PointerList<float>(residual_cotangents, "residual_cotangents");
+  return buffers;
+}
+
+/** backward() of a minimizer type T (Minimizer, AugmentedLagrangianMinimizer). */
+template <typename T>
+cunls::BackwardSummary Backward(T &self, cunls::CudaStream &stream, cunls::Problem &problem,
+                                nb::handle solution_cotangents, nb::handle constant_state_gradients,
+                                nb::handle residual_cotangents, float damping) {
+  const cunls::BackwardBuffers buffers =
+      MakeBackwardBuffers(solution_cotangents, constant_state_gradients, residual_cotangents);
+  cunls::BackwardOptions options;
+  options.damping = damping;
+  nb::gil_scoped_release release;
+  DeviceScope scope(problem.Device());
+  return self.Backward(stream.GetStream(), problem, buffers, options);
+}
+
+constexpr const char *kBackwardDoc =
+    "Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit "
+    "differentiation. solution_cotangents: one float32 device array (or None) per state batch, "
+    "dL/dx* in tangent coordinates (num_active_states x tangent_size). "
+    "constant_state_gradients (accumulated, tangent rows of the constant states) and "
+    "residual_cotangents (overwritten, one per residual batch, num_active_factors x "
+    "residuals_size: dL/dr of each factor's raw residuals, or of a constraint batch's "
+    "constraint values) are outputs, None to skip. damping: mu of (H + mu diag H). Robust "
+    "losses: the gradient with the robust weights frozen at the solution. Returns a "
+    "BackwardSummary.";
+
 }  // namespace
 
 void bind_minimizer(nb::module_ &m) {
@@ -132,34 +171,9 @@ void bind_minimizer(nb::module_ &m) {
           "(Problem.set_problem_partition), as a numpy int array: e.g. "
           "np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems "
           "that did not converge.")
-      .def(
-          "backward",
-          [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem,
-             nb::handle solution_cotangents, nb::handle constant_state_gradients,
-             nb::handle residual_cotangents, float damping) {
-            cunls::BackwardBuffers buffers;
-            for (float *p : PointerList<float>(solution_cotangents, "solution_cotangents")) {
-              buffers.solution_cotangents.push_back(p);
-            }
-            buffers.constant_state_gradients =
-                PointerList<float>(constant_state_gradients, "constant_state_gradients");
-            buffers.residual_cotangents =
-                PointerList<float>(residual_cotangents, "residual_cotangents");
-            cunls::BackwardOptions options;
-            options.damping = damping;
-            nb::gil_scoped_release release;
-            DeviceScope scope(problem.Device());
-            return self.Backward(stream.GetStream(), problem, buffers, options);
-          },
-          nb::arg("stream"), nb::arg("problem"), nb::arg("solution_cotangents"),
-          nb::arg("constant_state_gradients") = nb::none(),
-          nb::arg("residual_cotangents") = nb::none(), nb::arg("damping") = 0.0f,
-          "Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit "
-          "differentiation. solution_cotangents: one float32 device array (or None) per state "
-          "batch, dL/dx* in tangent coordinates (NumActiveStates x TangentSize). "
-          "constant_state_gradients (accumulated) and residual_cotangents (overwritten, one per "
-          "residual batch, NumActiveFactors x ResidualsSize: dL/dr of each factor's raw "
-          "residuals) are outputs, None to skip. Returns a BackwardSummary.")
+      .def("backward", &Backward<cunls::Minimizer>, nb::arg("stream"), nb::arg("problem"),
+           nb::arg("solution_cotangents"), nb::arg("constant_state_gradients") = nb::none(),
+           nb::arg("residual_cotangents") = nb::none(), nb::arg("damping") = 0.0f, kBackwardDoc)
       .def_prop_ro(
           "options", [](const cunls::Minimizer &self) { return self.Options(); },
           "Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options "
@@ -303,6 +317,13 @@ void bind_minimizer(nb::module_ &m) {
           nb::arg("stream"), nb::arg("problem"),
           "Minimize the objective subject to the constraint batches. Returns a "
           "AugmentedLagrangianMinimizerSummary.")
+      .def("backward", &Backward<cunls::AugmentedLagrangianMinimizer>, nb::arg("stream"),
+           nb::arg("problem"), nb::arg("solution_cotangents"),
+           nb::arg("constant_state_gradients") = nb::none(),
+           nb::arg("residual_cotangents") = nb::none(), nb::arg("damping") = 0.0f,
+           "AugmentedLagrangianMinimizer: active box bounds have zero sensitivity; constraint "
+           "batches are differentiated through their augmented-Lagrangian rows (the KKT "
+           "sensitivity up to O(1/penalty)). See Minimizer.backward.")
       .def(
           "initialize",
           [](cunls::AugmentedLagrangianMinimizer &self, cunls::CudaStream &stream,

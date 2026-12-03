@@ -1,0 +1,192 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Factors written in PyTorch (:class:`Factor`), built-in analytic parts of hybrid factors
+(:class:`Builtin`), and what the rest of the front end reads about a factor
+(:class:`FactorSpec`)."""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+from ._lie import mm, se3_inverse, se3_log
+from ._states import StateType
+
+
+class Factor(torch.nn.Module):
+    """A factor written in PyTorch: an ``nn.Module`` whose ``residual`` maps a batch of items to
+    residuals. Its parameters train through the solve.
+
+    The signature declares the factor. Parameters annotated with a state type (:data:`SE3`,
+    :func:`Vector`, ...) are the states one factor reads, in slot order; the others are the
+    factor's data, one tensor per factor. Every argument comes batched: ``[n, *shape]``. The
+    residual returns ``[n, m]``::
+
+        class Spring(pt.Factor):
+            def residual(self, a: pt.Vector(3), b: pt.Vector(3), rest_length):
+                d = b - a
+                return d - rest_length[:, None] * d / d.norm(dim=-1, keepdim=True)
+
+    Jacobians are taken by ``torch.func`` through each state's ``x ⊞ δ``; ``jacobian`` picks
+    the mode (``"auto"``: reverse mode when the residual has fewer rows than tangent columns).
+    Write per-item matrix products with :func:`mm` / :func:`mv`, not ``@``.
+
+    **Hybrid factors.** With ``base`` (a :class:`Builtin`), the factor's residual is the built-in
+    batch's (evaluated by its C++ kernel) plus this module's ``residual`` added to the rows
+    ``rows`` (a slice). The correction's state parameters are named after ``base.slots`` and read
+    only those slots; only the correction is differentiated by PyTorch::
+
+        class LearnedDrag(pt.Factor):
+            base = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=("T0", "v0", "w0", "f", "T1",
+                              "v1", "w1"), data=("dt",), parameters=quad)
+            rows = slice(6, 9)                      # the velocity rows
+
+            def residual(self, v0, w0, f, dt):      # reads v0, w0, f
+                return -dt[:, None] * self.net(torch.cat([v0, w0, f], -1))
+    """
+
+    jacobian: str = "auto"
+    base: Optional["Builtin"] = None
+    rows: Optional[slice] = None
+
+    def residual(self, *args) -> torch.Tensor:  # pragma: no cover - abstract
+        raise NotImplementedError(f"{type(self).__name__}: implement residual().")
+
+    def forward(self, *args) -> torch.Tensor:
+        """Same as :meth:`residual` (so ``torch.func.functional_call`` can call it)."""
+        return self.residual(*args)
+
+
+@dataclasses.dataclass
+class Builtin:
+    """A built-in factor batch class as the analytic part of a hybrid :class:`Factor`.
+
+    Args:
+        cls: The ``pycunls`` factor batch class.
+        slots: A name for each of its state slots (the hybrid's correction refers to them).
+        data: The names of the factor data its constructor takes, in order.
+        **kwargs: Other constructor arguments (e.g. ``parameters``).
+    """
+    cls: Any
+    slots: Tuple[str, ...]
+    data: Tuple[str, ...]
+    kwargs: Dict[str, Any]
+
+    def __init__(self, cls, slots: Sequence[str], data: Sequence[str] = (), **kwargs):
+        self.cls, self.slots, self.data, self.kwargs = cls, tuple(slots), tuple(data), kwargs
+
+
+@dataclasses.dataclass
+class FactorSpec:
+    """What the front end needs to know about one factor batch: its slots, which slots and data
+    arrays its PyTorch residual reads, which rows it writes, and its AD mode."""
+    slots: List[StateType]          # the state type of every slot
+    reads: List[int]                # slots the PyTorch residual reads (all, without a base)
+    data: List[int]                 # data arrays the PyTorch residual reads, in its order
+    rows: Tuple[int, int]           # rows [r0, r1) the PyTorch residual writes
+    residual_size: int
+    mode: str                       # "forward" or "reverse"
+
+    @property
+    def read_columns(self) -> List[int]:
+        """Jacobian columns of the read slots."""
+        offsets = [0]
+        for s in self.slots:
+            offsets.append(offsets[-1] + s.tangent)
+        return [c for k in self.reads for c in range(offsets[k], offsets[k + 1])]
+
+
+def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequence[str],
+             data: Sequence[torch.Tensor], base_residual_size: Optional[int]) -> FactorSpec:
+    """The :class:`FactorSpec` of ``factor`` connected to states of ``slot_types`` with the
+    named data arrays (example values ``data``, used to infer the residual size)."""
+    owner = type(factor).__name__
+    params = list(inspect.signature(factor.residual).parameters.values())
+    if factor.base is not None:
+        names = list(factor.base.slots)
+        reads, rest = [], []
+        for p in params:
+            (reads if p.name in names else rest).append(p)
+        read_slots = [names.index(p.name) for p in reads]
+        if read_slots != sorted(read_slots):
+            raise TypeError(f"{owner}.residual: read the base's slots in their order "
+                            f"{names} (got {[p.name for p in reads]}).")
+    else:
+        hints = _annotations(factor.residual)
+        reads = [p for p in params if isinstance(hints.get(p.name), StateType)]
+        rest = [p for p in params if not isinstance(hints.get(p.name), StateType)]
+        read_slots = list(range(len(reads)))
+        declared = [hints[p.name] for p in reads]
+        if declared != list(slot_types):
+            raise TypeError(f"{owner}: residual() reads {declared} but is connected to "
+                            f"{list(slot_types)}. Fix: connect one state set per annotated "
+                            "state parameter, in order.")
+    if len(rest) != len(data_names):
+        raise TypeError(f"{owner}.residual takes {len(rest)} data argument(s) "
+                        f"{[p.name for p in rest]} but {len(data_names)} data array(s) "
+                        f"{list(data_names)} were given. Fix: pass data={{name: tensor}} in the "
+                        "order of the residual's data arguments.")
+    # The residual size: one evaluation on one item at identity states.
+    device = data[0].device if data else next(
+        (p.device for p in factor.parameters()), torch.device("cuda"))
+    with torch.no_grad():
+        args = [slot_types[k].identity(1, device) for k in read_slots] + [d[:1] for d in data]
+        out = factor.residual(*args)
+    if out.dim() != 2 or out.shape[0] != 1:
+        raise TypeError(f"{owner}.residual must return [n, m] (got shape {tuple(out.shape)} for "
+                        "n = 1).")
+    m = int(out.shape[1])
+    if factor.base is not None:
+        rows = factor.rows if factor.rows is not None else slice(0, base_residual_size)
+        r0, r1, _ = rows.indices(base_residual_size)
+        if r1 - r0 != m:
+            raise TypeError(f"{owner}: the correction returns {m} rows but rows={rows} selects "
+                            f"{r1 - r0} of the base's {base_residual_size}.")
+        size = base_residual_size
+    else:
+        r0, r1, size = 0, m, m
+    spec = FactorSpec(list(slot_types), read_slots, list(range(len(data_names))), (r0, r1), size,
+                      "forward")
+    mode = factor.jacobian
+    if mode == "auto":
+        mode = "reverse" if (r1 - r0) < len(spec.read_columns) else "forward"
+    if mode not in ("forward", "reverse"):
+        raise ValueError(f"{owner}.jacobian must be 'auto', 'forward' or 'reverse' (got "
+                         f"{mode!r}).")
+    spec.mode = mode
+    return spec
+
+
+def _annotations(fn: Callable) -> Dict[str, Any]:
+    try:
+        return inspect.get_annotations(fn, eval_str=True)
+    except Exception:  # an annotation that does not evaluate: not a state type
+        return {}
+
+
+# Built-in factors whose data has gradients: their residual in PyTorch, (states..., data...) ->
+# [n, m], the same function as the C++ kernel (tests check it). A data array's gradient is the
+# VJP of this function with the residual cotangent (one table; built-ins need no code for it).
+REFERENCE_RESIDUALS: Dict[str, Callable[..., torch.Tensor]] = {
+    "PriorVectorFactorBatch": lambda x, z: x - z,
+    "VectorBetweenFactorBatch": lambda a, b, d: a - b - d,
+    "SE3PriorFactorBatch": lambda X, Z: se3_log(mm(se3_inverse(Z), X)),
+    # Delta = B⁻¹ A (the inverse relative pose); residual Log(Delta A⁻¹ B).
+    "SE3BetweenFactorBatch": lambda A, B, D: se3_log(mm(D, mm(se3_inverse(A), B))),
+}
