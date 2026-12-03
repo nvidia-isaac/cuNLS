@@ -20,7 +20,7 @@
 #include <cstdint>
 
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/residual_batch.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 
 namespace cunls {
 

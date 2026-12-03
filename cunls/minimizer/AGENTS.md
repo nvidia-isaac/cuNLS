@@ -3,19 +3,38 @@
 Problem assembly, normal equations, and the GN / LM / augmented-Lagrangian / RANSAC loops. User
 guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 
+## Layout
+
+| Folder | Responsibility |
+|---|---|
+| `.` | The iteration loop and the minimizers: `minimizer.h`, `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h`, `augmented_lagrangian_minimizer.h`, the loop's state (`minimizer_state.h`, `problem_partition.h`, `device_reduction.h`) |
+| `problem/` | What is solved: `problem.h`, `residual_batch.h`, `jacobian_mode.h`, `problem_kernels.h` |
+| `linearization/` | The linear system of an iteration: `linear_system.h`, `normal_equations.h`, `schur_system.h`, `block_hessian_assembler.h`, `hessian_structure.h`, `bsr_matrix.h`, `sparse_matrix.h`, `numeric_diff_jacobian.h` |
+| `backward/` | Differentiating a solution: `backward.h` (public results), `implicit_gradient.h` (internal) |
+| `ransac/` | `ransac_minimizer.h` and its internals |
+
 ## Files
 
-- `problem.h`: `Problem` (non-owning graph of states and factors; `FindStructureError` returns the
-  first structural problem with its fix). `residual_batch.h`: `ResidualBatch` (factor + loss),
-  `EvaluateFactorCosts`.
+- `problem/problem.h`: `Problem` (non-owning graph of states and factors; `FindStructureError`
+  returns the first structural problem with its fix). `problem/residual_batch.h`: `ResidualBatch`
+  (factor + loss), `EvaluateFactorCosts`, and `PullBackCotangents` (the loss correction applied to
+  cotangents, for the backward pass).
 - `minimizer.h`: `TerminationReason` (ordered by severity), `MinimizerOptions`, `MinimizerSummary`,
   `Minimizer` (the one iteration loop: linear system, line search, structure reuse, per-subproblem
   bookkeeping; the private hooks `UpdateSystem` / `ClassifySteps` are the whole GN / LM
   difference; behaviour lives in free functions in `minimizer.cu`). `internal::InnerSolve` /
-  `InnerMinimize` are the AL's channel into the loop; `Initialize` is the one structure setup
-  (`InnerMinimize` runs it when the structure is not set up, the AL's `SetUp` for its inner
-  solver; it accepts constraint batches and bounds, `Minimize` rejects them for GN / LM);
-  `internal::SetUpStructure` / `BuildSystem` also serve tests.
+  `InnerMinimize` are the AL's channel into the loop; `internal::SystemRestriction` is the type of
+  its `restrict_system`; `Initialize` is the one structure setup (`InnerMinimize` runs it when the
+  structure is not set up, the AL's `SetUp` for its inner solver; it accepts constraint batches
+  and bounds, `Minimize` rejects them for GN / LM); `internal::SetUpStructure` / `BuildSystem`
+  also serve tests.
+- `Minimizer::Backward(stream, problem)`: the gradient of a loss on the last solution by implicit
+  differentiation. The caller writes dL/dx* into `SolutionCotangents(k)`; the call fills
+  `ResidualCotangents(i)` (dL/dr of every factor's raw residuals) and `ConstantStateGradients(k)`.
+  All three are buffers of the minimizer, sized in `Initialize` (capturable, nothing allocated per
+  call); `MinimizerOptions::backward_damping` regularizes. `internal::InnerBackward` re-linearizes
+  at the solution, applies an optional `SystemRestriction`, and runs `backward/`'s
+  `internal::ImplicitGradient` (solve, propagate, summarize; it owns the buffers).
 - `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h` (per-subproblem λ, fused
   λ-update + damping kernel; all LM state lives there).
 - `problem_partition.h`: `ProblemPartition` (subproblem maps and sums, the device step decision
@@ -24,15 +43,17 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   constraint batches by type; per-subproblem penalties and stopping on the device. The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
-  active-set refinements. GN / LM / RANSAC reject bounded problems.
-- `normal_equations.h`: `NormalEquations` owns H and its layout (BSR when tangent sizes share a
-  factor and the solver supports it, else CSR; chosen here only) and writes the working LHS
-  (scale, damping, mask) into the solver's `MatrixStorage()` in one kernel.
-- `hessian_structure.h` (GPU sparsity), `block_hessian_assembler.h` (one kernel for H and rhs),
-  `bsr_matrix.h`, `sparse_matrix.h` (CSR diagonal positions / extraction, SpMV, element-wise
-  ops), `minimizer_state.h` (snapshots).
-- `ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64);
-  internals in `ransac/` (`RansacLayout`, `SlotSet`, `HypothesisScorer`, `RunRansac`, kernels).
+  active-set refinements. GN / LM / RANSAC reject bounded problems. Its `Backward` passes
+  `HoldActiveBounds` as the restriction (zero sensitivity at active bounds) and differentiates
+  constraint batches through their AL rows (`ConstraintFactorBatchBase::PullBackCotangents`).
+- `linearization/normal_equations.h`: `NormalEquations` owns H and its layout (BSR when tangent
+  sizes share a factor and the solver supports it, else CSR; chosen here only) and writes the
+  working LHS (scale, damping, mask) into the solver's `MatrixStorage()` in one kernel.
+- `linearization/hessian_structure.h` (GPU sparsity), `linearization/block_hessian_assembler.h`
+  (one kernel for H and rhs), `linearization/bsr_matrix.h`, `linearization/sparse_matrix.h` (CSR
+  diagonal positions / extraction, SpMV, element-wise ops), `minimizer_state.h` (snapshots).
+- `ransac/ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64); internals
+  in `ransac/` (`RansacLayout`, `SlotSet`, `HypothesisScorer`, `RunRansac`, kernels).
 
 ## Iteration
 

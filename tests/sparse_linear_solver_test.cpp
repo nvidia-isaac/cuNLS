@@ -37,7 +37,7 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "tests/utils.h"
 
 namespace cunls {

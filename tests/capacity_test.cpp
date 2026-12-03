@@ -55,7 +55,7 @@
 #include "cunls/factor/prior/sl4_prior_factor_batch.h"
 #include "cunls/factor/reprojection_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/se3_state_batch.h"
 #include "cunls/state/similarity2_state_batch.h"

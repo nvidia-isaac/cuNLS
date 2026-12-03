@@ -21,7 +21,7 @@
 
 #include "cunls/common/cusparse_helper.h"
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
 
 namespace cunls {
 namespace {

@@ -43,7 +43,7 @@
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/minimizer/problem_partition.h"
 #include "cunls/robustifier/cauchy_loss_function_batch.h"
 #include "cunls/state/se3_state_batch.h"

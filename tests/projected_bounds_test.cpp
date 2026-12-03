@@ -41,9 +41,9 @@
 #include "cunls/factor/weighted_factor_batch.h"
 #include "cunls/minimizer/augmented_lagrangian_minimizer.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/jacobian_mode.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/vector_state_batch.h"
 #include "tests/utils.h"
 

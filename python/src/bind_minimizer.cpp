@@ -40,65 +40,96 @@
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 using cunls::LogError;  // used by THROW_ON_CUDA_ERROR
 
 namespace {
 
-/** One device pointer (or nullptr for None) per entry of an optional list. */
-template <typename T>
-std::vector<T *> PointerList(nb::handle list, const char *name) {
-  std::vector<T *> out;
-  if (list.is_none()) return out;
-  size_t i = 0;
-  for (nb::handle item : list) {
-    const std::string what = std::string(name) + "[" + std::to_string(i++) + "]";
-    out.push_back(item.is_none()
-                      ? nullptr
-                      : reinterpret_cast<T *>(extract_device_ptr(item, "float32", what.c_str())));
+using DeviceMatrix = nb::ndarray<float, nb::ndim<2>, nb::device::cuda, nb::c_contig>;
+
+/** A zero-copy CUDA view (DLPack) of `rows` x `cols` floats owned by `owner`. */
+DeviceMatrix View(const float *data, size_t rows, size_t cols, const cunls::Problem &problem,
+                  nb::handle owner) {
+  const size_t shape[2] = {rows, cols};
+  return DeviceMatrix(const_cast<float *>(data), 2, shape, owner, nullptr, nb::dtype<float>(),
+                      nb::device::cuda::value, problem.Device());
+}
+
+const cunls::StateBatch &StateBatchAt(const cunls::Problem &problem, size_t k) {
+  const auto &batches = problem.GetStateBatches();
+  if (k >= batches.size()) {
+    throw nb::index_error(("state batch " + std::to_string(k) + " out of range (the problem has " +
+                           std::to_string(batches.size()) + ")")
+                              .c_str());
   }
-  return out;
+  return *batches[k];
 }
 
-/** BackwardBuffers from the Python lists of backward() (None entries: nullptr). */
-cunls::BackwardBuffers MakeBackwardBuffers(nb::handle solution_cotangents,
-                                           nb::handle constant_state_gradients,
-                                           nb::handle residual_cotangents) {
-  cunls::BackwardBuffers buffers;
-  for (float *p : PointerList<float>(solution_cotangents, "solution_cotangents")) {
-    buffers.solution_cotangents.push_back(p);
+const cunls::FactorBatch &FactorBatchAt(const cunls::Problem &problem, size_t i) {
+  const auto &batches = problem.GetResidualBatches();
+  if (i >= batches.size()) {
+    throw nb::index_error(("residual batch " + std::to_string(i) +
+                           " out of range (the problem has " + std::to_string(batches.size()) + ")")
+                              .c_str());
   }
-  buffers.constant_state_gradients =
-      PointerList<float>(constant_state_gradients, "constant_state_gradients");
-  buffers.residual_cotangents = PointerList<float>(residual_cotangents, "residual_cotangents");
-  return buffers;
+  return *batches[i].GetFactorBatch();
 }
 
-/** backward() of a minimizer type T (Minimizer, AugmentedLagrangianMinimizer). */
-template <typename T>
-cunls::BackwardSummary Backward(T &self, cunls::CudaStream &stream, cunls::Problem &problem,
-                                nb::handle solution_cotangents, nb::handle constant_state_gradients,
-                                nb::handle residual_cotangents, float damping) {
-  const cunls::BackwardBuffers buffers =
-      MakeBackwardBuffers(solution_cotangents, constant_state_gradients, residual_cotangents);
-  cunls::BackwardOptions options;
-  options.damping = damping;
-  nb::gil_scoped_release release;
-  DeviceScope scope(problem.Device());
-  return self.Backward(stream.GetStream(), problem, buffers, options);
+/**
+ * The backward pass of a minimizer type T (Minimizer, AugmentedLagrangianMinimizer):
+ * backward() and the views of its buffers.
+ */
+template <typename T, typename Class>
+void BindBackward(Class &cls) {
+  cls.def(
+         "backward",
+         [](T &self, cunls::CudaStream &stream, const cunls::Problem &problem) {
+           nb::gil_scoped_release release;
+           DeviceScope scope(problem.Device());
+           return self.Backward(stream.GetStream(), problem);
+         },
+         nb::arg("stream"), nb::arg("problem"),
+         "Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit "
+         "differentiation: write dL/dx* into solution_cotangents(problem, k) first; afterwards "
+         "residual_cotangents(problem, i) holds dL/dr of every factor's raw residuals (a "
+         "constraint batch's: of its constraint values) and constant_state_gradients(problem, k) "
+         "the gradients of the constant states. The input z of a factor then has the gradient "
+         "(dr/dz)^T rbar. Robust losses: the robust weights are frozen at the solution. Returns a "
+         "BackwardSummary. Damping: MinimizerOptions.backward_damping.")
+      .def(
+          "solution_cotangents",
+          [](T &self, const cunls::Problem &problem, size_t k) {
+            const auto &batch = StateBatchAt(problem, k);
+            return View(self.SolutionCotangents(k), batch.NumActiveStates(), batch.TangentSize(),
+                        problem, nb::find(&self));
+          },
+          nb::arg("problem"), nb::arg("k"),
+          "dL/dx* of state batch k for the next backward(): a writable CUDA array (DLPack) of "
+          "num_active_states x tangent_size floats owned by the minimizer (tangent rows; rows of "
+          "constant states are ignored).")
+      .def(
+          "residual_cotangents",
+          [](T &self, const cunls::Problem &problem, size_t i) {
+            const auto &batch = FactorBatchAt(problem, i);
+            return View(self.ResidualCotangents(i), batch.NumActiveFactors(), batch.ResidualsSize(),
+                        problem, nb::find(&self));
+          },
+          nb::arg("problem"), nb::arg("i"),
+          "After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of "
+          "num_active_factors x residuals_size floats owned by the minimizer.")
+      .def(
+          "constant_state_gradients",
+          [](T &self, const cunls::Problem &problem, size_t k) {
+            const auto &batch = StateBatchAt(problem, k);
+            return View(self.ConstantStateGradients(k), batch.NumActiveStates(),
+                        batch.TangentSize(), problem, nb::find(&self));
+          },
+          nb::arg("problem"), nb::arg("k"),
+          "After backward(): dL/d(state) of state batch k's constant states, a CUDA array "
+          "(DLPack) of num_active_states x tangent_size floats owned by the minimizer (free "
+          "rows are 0).");
 }
-
-constexpr const char *kBackwardDoc =
-    "Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit "
-    "differentiation. solution_cotangents: one float32 device array (or None) per state batch, "
-    "dL/dx* in tangent coordinates (num_active_states x tangent_size). "
-    "constant_state_gradients (accumulated, tangent rows of the constant states) and "
-    "residual_cotangents (overwritten, one per residual batch, num_active_factors x "
-    "residuals_size: dL/dr of each factor's raw residuals, or of a constraint batch's "
-    "constraint values) are outputs, None to skip. damping: mu of (H + mu diag H). Robust "
-    "losses: the gradient with the robust weights frozen at the solution. Returns a "
-    "BackwardSummary.";
 
 }  // namespace
 
@@ -129,55 +160,54 @@ void bind_minimizer(nb::module_ &m) {
                s.message + "')";
       });
 
-  nb::class_<cunls::Minimizer>(
-      m, "Minimizer",
-      "Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer. Not "
-      "constructible; accepts either.")
-      .def(
-          "minimize",
-          [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem) {
-            cunls::MinimizerSummary summary;
-            {
-              nb::gil_scoped_release release;
-              DeviceScope scope(problem.Device());
-              summary = self.Minimize(stream.GetStream(), problem);
-            }
-            return summary;
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Minimize the problem's cost from its current states; the states are updated in "
-          "place. Returns a MinimizerSummary.")
-      .def(
-          "initialize",
-          [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem) {
-            nb::gil_scoped_release release;
-            DeviceScope scope(problem.Device());
-            self.Initialize(stream.GetStream(), problem);
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Set the problem's structure up without solving: the part of a first minimize() "
-          "call that synchronizes (Hessian pattern, subproblem maps, the linear solver's "
-          "analysis). Optional: minimize() does it itself when the structure is not set up. "
-          "Call it before capturing minimize() in a CUDA graph (real_time and reuse_structure "
-          "set; in base_options for Levenberg-Marquardt). Leaves the states unchanged; "
-          "synchronizes the stream. Raises "
-          "ValueError on a stream being captured.")
-      .def(
-          "subproblem_termination_reasons",
-          [](const cunls::Minimizer &self) {
-            return device_to_numpy(self.SubproblemTerminationReasons(), self.NumSubproblems());
-          },
-          "The last minimize() call's TerminationReason value of every subproblem "
-          "(Problem.set_problem_partition), as a numpy int array: e.g. "
-          "np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems "
-          "that did not converge.")
-      .def("backward", &Backward<cunls::Minimizer>, nb::arg("stream"), nb::arg("problem"),
-           nb::arg("solution_cotangents"), nb::arg("constant_state_gradients") = nb::none(),
-           nb::arg("residual_cotangents") = nb::none(), nb::arg("damping") = 0.0f, kBackwardDoc)
-      .def_prop_ro(
-          "options", [](const cunls::Minimizer &self) { return self.Options(); },
-          "Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options "
-          "with max_consecutive_rejected_steps widened by the damping's escalation room).");
+  auto minimizer =
+      nb::class_<cunls::Minimizer>(
+          m, "Minimizer",
+          "Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer. Not "
+          "constructible; accepts either.")
+          .def(
+              "minimize",
+              [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem) {
+                cunls::MinimizerSummary summary;
+                {
+                  nb::gil_scoped_release release;
+                  DeviceScope scope(problem.Device());
+                  summary = self.Minimize(stream.GetStream(), problem);
+                }
+                return summary;
+              },
+              nb::arg("stream"), nb::arg("problem"),
+              "Minimize the problem's cost from its current states; the states are updated in "
+              "place. Returns a MinimizerSummary.")
+          .def(
+              "initialize",
+              [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem) {
+                nb::gil_scoped_release release;
+                DeviceScope scope(problem.Device());
+                self.Initialize(stream.GetStream(), problem);
+              },
+              nb::arg("stream"), nb::arg("problem"),
+              "Set the problem's structure up without solving: the part of a first minimize() "
+              "call that synchronizes (Hessian pattern, subproblem maps, the linear solver's "
+              "analysis). Optional: minimize() does it itself when the structure is not set up. "
+              "Call it before capturing minimize() in a CUDA graph (real_time and reuse_structure "
+              "set; in base_options for Levenberg-Marquardt). Leaves the states unchanged; "
+              "synchronizes the stream. Raises "
+              "ValueError on a stream being captured.")
+          .def(
+              "subproblem_termination_reasons",
+              [](const cunls::Minimizer &self) {
+                return device_to_numpy(self.SubproblemTerminationReasons(), self.NumSubproblems());
+              },
+              "The last minimize() call's TerminationReason value of every subproblem "
+              "(Problem.set_problem_partition), as a numpy int array: e.g. "
+              "np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems "
+              "that did not converge.")
+          .def_prop_ro(
+              "options", [](const cunls::Minimizer &self) { return self.Options(); },
+              "Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options "
+              "with max_consecutive_rejected_steps widened by the damping's escalation room).");
+  BindBackward<cunls::Minimizer>(minimizer);
 
   nb::class_<cunls::GaussNewtonMinimizer, cunls::Minimizer>(
       m, "GaussNewtonMinimizer",
@@ -294,68 +324,65 @@ void bind_minimizer(nb::module_ &m) {
                std::to_string(s.num_problems) + ")";
       });
 
-  nb::class_<cunls::AugmentedLagrangianMinimizer>(
-      m, "AugmentedLagrangianMinimizer",
-      "Augmented Lagrangian solver for problems with constraint factor batches "
-      "(ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states "
-      "(VectorStateBatch.set_bounds), with a private inner Levenberg-Marquardt solver built "
-      "from options (an AugmentedLagrangianMinimizerOptions).")
-      .def(nb::init<const cunls::AugmentedLagrangianMinimizerOptions &>(),
-           nb::arg("options") = cunls::AugmentedLagrangianMinimizerOptions())
-      .def(
-          "minimize",
-          [](cunls::AugmentedLagrangianMinimizer &self, cunls::CudaStream &stream,
-             cunls::Problem &problem) {
-            cunls::AugmentedLagrangianMinimizerSummary summary;
-            {
-              nb::gil_scoped_release release;
-              DeviceScope scope(problem.Device());
-              summary = self.Minimize(stream.GetStream(), problem);
-            }
-            return summary;
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Minimize the objective subject to the constraint batches. Returns a "
-          "AugmentedLagrangianMinimizerSummary.")
-      .def("backward", &Backward<cunls::AugmentedLagrangianMinimizer>, nb::arg("stream"),
-           nb::arg("problem"), nb::arg("solution_cotangents"),
-           nb::arg("constant_state_gradients") = nb::none(),
-           nb::arg("residual_cotangents") = nb::none(), nb::arg("damping") = 0.0f,
-           "AugmentedLagrangianMinimizer: active box bounds have zero sensitivity; constraint "
-           "batches are differentiated through their augmented-Lagrangian rows (the KKT "
-           "sensitivity up to O(1/penalty)). See Minimizer.backward.")
-      .def(
-          "initialize",
-          [](cunls::AugmentedLagrangianMinimizer &self, cunls::CudaStream &stream,
-             cunls::Problem &problem) {
-            nb::gil_scoped_release release;
-            DeviceScope scope(problem.Device());
-            self.Initialize(stream.GetStream(), problem);
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Set the problem's structure up without solving: the part of a first minimize() "
-          "call that synchronizes (constraint maps, bounded columns, the inner solver's setup). "
-          "Optional: minimize() does it itself when the structure is not set up. Call it "
-          "before capturing minimize() in a CUDA graph (base_options.real_time and "
-          "reuse_structure set, no constraint batches). Leaves the states unchanged; the "
-          "multipliers and penalties of a new constraint layout start as in a first call. "
-          "Synchronizes the stream. Raises ValueError on a stream being captured.")
-      .def_prop_rw(
-          "options", [](const cunls::AugmentedLagrangianMinimizer &self) { return self.Options(); },
-          [](cunls::AugmentedLagrangianMinimizer &self,
-             const cunls::AugmentedLagrangianMinimizerOptions &options) {
-            self.SetOptions(options);
-          },
-          "Options of the following calls (a copy; assign a modified one). Assigning changes "
-          "the outer loop and the budget (base_options.max_num_iterations, "
-          "max_line_search_steps, real_time, reuse_structure) and keeps the warm-start state; "
-          "the inner solver keeps the damping, linear solver and tolerances it was built with "
-          "(create a new minimizer to change those).")
-      .def(
-          "subproblem_termination_reasons",
-          [](const cunls::AugmentedLagrangianMinimizer &self) {
-            return device_to_numpy(self.SubproblemTerminationReasons(), self.NumSubproblems());
-          },
-          "The TerminationReason value of every subproblem's last inner solve in the last "
-          "minimize() call (Problem.set_problem_partition), as a numpy int array.");
+  auto augmented_lagrangian =
+      nb::class_<cunls::AugmentedLagrangianMinimizer>(
+          m, "AugmentedLagrangianMinimizer",
+          "Augmented Lagrangian solver for problems with constraint factor batches "
+          "(ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states "
+          "(VectorStateBatch.set_bounds), with a private inner Levenberg-Marquardt solver built "
+          "from options (an AugmentedLagrangianMinimizerOptions).")
+          .def(nb::init<const cunls::AugmentedLagrangianMinimizerOptions &>(),
+               nb::arg("options") = cunls::AugmentedLagrangianMinimizerOptions())
+          .def(
+              "minimize",
+              [](cunls::AugmentedLagrangianMinimizer &self, cunls::CudaStream &stream,
+                 cunls::Problem &problem) {
+                cunls::AugmentedLagrangianMinimizerSummary summary;
+                {
+                  nb::gil_scoped_release release;
+                  DeviceScope scope(problem.Device());
+                  summary = self.Minimize(stream.GetStream(), problem);
+                }
+                return summary;
+              },
+              nb::arg("stream"), nb::arg("problem"),
+              "Minimize the objective subject to the constraint batches. Returns a "
+              "AugmentedLagrangianMinimizerSummary.")
+          .def(
+              "initialize",
+              [](cunls::AugmentedLagrangianMinimizer &self, cunls::CudaStream &stream,
+                 cunls::Problem &problem) {
+                nb::gil_scoped_release release;
+                DeviceScope scope(problem.Device());
+                self.Initialize(stream.GetStream(), problem);
+              },
+              nb::arg("stream"), nb::arg("problem"),
+              "Set the problem's structure up without solving: the part of a first minimize() "
+              "call that synchronizes (constraint maps, bounded columns, the inner solver's "
+              "setup). "
+              "Optional: minimize() does it itself when the structure is not set up. Call it "
+              "before capturing minimize() in a CUDA graph (base_options.real_time and "
+              "reuse_structure set, no constraint batches). Leaves the states unchanged; the "
+              "multipliers and penalties of a new constraint layout start as in a first call. "
+              "Synchronizes the stream. Raises ValueError on a stream being captured.")
+          .def_prop_rw(
+              "options",
+              [](const cunls::AugmentedLagrangianMinimizer &self) { return self.Options(); },
+              [](cunls::AugmentedLagrangianMinimizer &self,
+                 const cunls::AugmentedLagrangianMinimizerOptions &options) {
+                self.SetOptions(options);
+              },
+              "Options of the following calls (a copy; assign a modified one). Assigning changes "
+              "the outer loop and the budget (base_options.max_num_iterations, "
+              "max_line_search_steps, real_time, reuse_structure) and keeps the warm-start state; "
+              "the inner solver keeps the damping, linear solver and tolerances it was built with "
+              "(create a new minimizer to change those).")
+          .def(
+              "subproblem_termination_reasons",
+              [](const cunls::AugmentedLagrangianMinimizer &self) {
+                return device_to_numpy(self.SubproblemTerminationReasons(), self.NumSubproblems());
+              },
+              "The TerminationReason value of every subproblem's last inner solve in the last "
+              "minimize() call (Problem.set_problem_partition), as a numpy int array.");
+  BindBackward<cunls::AugmentedLagrangianMinimizer>(augmented_lagrangian);
 }

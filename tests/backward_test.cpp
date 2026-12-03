@@ -25,6 +25,7 @@
 
 #include "cunls/common/cuda_stream.h"
 #include "cunls/common/device_vector.h"
+#include "cunls/common/helper.h"
 #include "cunls/factor/between/vector_between_factor_batch.h"
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/factor/halfspace_factor_batch.h"
@@ -32,7 +33,7 @@
 #include "cunls/minimizer/augmented_lagrangian_minimizer.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/robustifier/cauchy_loss_function_batch.h"
 #include "cunls/state/vector_state_batch.h"
 #include "utils.h"
@@ -125,28 +126,35 @@ std::vector<T> Host(const DeviceVector<T> &v) {
   return out;
 }
 
+/** n floats of a device array. */
+std::vector<float> Read(const float *device, size_t n) {
+  std::vector<float> out(n);
+  THROW_ON_CUDA_ERROR(cudaMemcpy(out.data(), device, n * sizeof(float), cudaMemcpyDeviceToHost));
+  return out;
+}
+
+/** Writes x̄ of state batch k into a minimizer's SolutionCotangents(k). */
+template <typename M>
+void SetCotangent(M &minimizer, size_t k, const std::vector<float> &xbar) {
+  THROW_ON_CUDA_ERROR(cudaMemcpy(minimizer.SolutionCotangents(k), xbar.data(),
+                                 xbar.size() * sizeof(float), cudaMemcpyHostToDevice));
+}
+
 void ExpectLinearGradients(LinearProblem &lp, Minimizer &minimizer) {
   CudaStream stream;
   const auto summary = minimizer.Minimize(stream.GetStream(), lp.problem);
   ASSERT_TRUE(summary.Converged()) << summary.message;
   const size_t b = lp.num;
-  DeviceVector<float> xbar(LinearProblem::Cotangent(b));
-  DeviceVector<float> grads(std::vector<float>(4 * b, 0.f));
-  DeviceVector<float> rbar_prior(std::vector<float>(2 * b, 7.f));
-  DeviceVector<float> rbar_between(std::vector<float>(2 * b, 7.f));
-  BackwardBuffers buffers;
-  buffers.solution_cotangents = {xbar.data()};
-  buffers.constant_state_gradients = {grads.data()};
-  buffers.residual_cotangents = {rbar_prior.data(), rbar_between.data()};
-  const auto back = minimizer.Backward(stream.GetStream(), lp.problem, buffers);
+  SetCotangent(minimizer, 0, LinearProblem::Cotangent(b));
+  const auto back = minimizer.Backward(stream.GetStream(), lp.problem);
   EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
   ASSERT_EQ(back.num_problems_by_status.size(), static_cast<size_t>(kNumBackwardStatuses));
   EXPECT_EQ(back.num_problems_by_status[0], b);
 
   const auto a = LinearProblem::Cotangent(b);
-  const auto g = Host(grads);
-  const auto rp = Host(rbar_prior);
-  const auto rb = Host(rbar_between);
+  const auto g = Read(minimizer.ConstantStateGradients(0), 4 * b);
+  const auto rp = Read(minimizer.ResidualCotangents(0), 2 * b);
+  const auto rb = Read(minimizer.ResidualCotangents(1), 2 * b);
   const auto x = Host(lp.states);
   const auto z = LinearProblem::Values(b, 1.f);
   const auto d = LinearProblem::Values(b, 0.5f);
@@ -156,7 +164,7 @@ void ExpectLinearGradients(LinearProblem &lp, Minimizer &minimizer) {
       const float half_a = 0.5f * a[4 * i + k];
       EXPECT_NEAR(x[4 * i + k], 0.5f * (z[2 * i + k] + c[4 * i + 2 + k] - d[2 * i + k]), 1e-5f);
       EXPECT_NEAR(g[4 * i + 2 + k], half_a, 1e-5f) << "constant state " << i;
-      EXPECT_EQ(g[4 * i + k], 0.f) << "free state rows are left unchanged";
+      EXPECT_EQ(g[4 * i + k], 0.f) << "free state rows are zero";
       EXPECT_NEAR(rp[2 * i + k], -half_a, 1e-5f) << "prior " << i;
       EXPECT_NEAR(rb[2 * i + k], half_a, 1e-5f) << "between " << i;
     }
@@ -183,10 +191,6 @@ TEST(Backward, ColumnScalingGivesTheSameGradients) {
   ExpectLinearGradients(lp, lm);
 }
 
-// x and c both free, joined by the between only: H is singular (a gauge
-// freedom). BlockSparseCholesky pins the unknown of a zero pivot, so the
-// adjoint solve returns a particular solution, which gives the exact gradient
-// of any gauge-invariant loss: here L = a · (x* - c*), dL/dd = -a.
 TEST(Backward, EveryLinearSolverGivesTheSameGradients) {
   for (const auto type : {SparseLinearSolverType::cuDSS, SparseLinearSolverType::DenseLDLT,
                           SparseLinearSolverType::DenseCholesky, SparseLinearSolverType::DenseQR,
@@ -200,25 +204,27 @@ TEST(Backward, EveryLinearSolverGivesTheSameGradients) {
   }
 }
 
+// x and c both free, joined by the between only: H is singular (a gauge
+// freedom). BlockSparseCholesky pins the unknown of a zero pivot, so the
+// backward solve returns a particular solution, which gives the exact gradient
+// of any gauge-invariant loss: here L = a · (x* - c*), dL/dd = -a. With
+// backward_damping the system is regular and the result the same.
 TEST(Backward, GaugeInvariantLossOnAGaugeFreeProblem) {
-  LinearProblem lp(1, /*prior=*/false);
-  LevenbergMarquardtMinimizer lm;
-  CudaStream stream;
-  lm.Minimize(stream.GetStream(), lp.problem);
-  DeviceVector<float> xbar(std::vector<float>{1.f, 2.f, -1.f, -2.f});  // a on x, -a on c
-  DeviceVector<float> rbar(std::vector<float>(2, 7.f));
-  BackwardBuffers buffers;
-  buffers.solution_cotangents = {xbar.data()};
-  buffers.residual_cotangents = {rbar.data()};
-  const auto back = lm.Backward(stream.GetStream(), lp.problem, buffers);
-  EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
-  const auto r = Host(rbar);
-  EXPECT_NEAR(r[0], 1.f, 1e-5f);  // dL/dd = (∂r/∂d)ᵀ r̄ = -r̄ = -a
-  EXPECT_NEAR(r[1], 2.f, 1e-5f);
-  BackwardOptions damped;
-  damped.damping = 1e-3f;
-  EXPECT_EQ(lm.Backward(stream.GetStream(), lp.problem, buffers, damped).status,
-            BackwardStatus::kOk);
+  for (const float damping : {0.f, 1e-3f}) {
+    SCOPED_TRACE(damping);
+    LinearProblem lp(1, /*prior=*/false);
+    LevenbergMarquardtMinimizerOptions options;
+    options.base_options.backward_damping = damping;
+    LevenbergMarquardtMinimizer lm(options);
+    CudaStream stream;
+    lm.Minimize(stream.GetStream(), lp.problem);
+    SetCotangent(lm, 0, {1.f, 2.f, -1.f, -2.f});  // a on x, -a on c
+    const auto back = lm.Backward(stream.GetStream(), lp.problem);
+    EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
+    const auto r = Read(lm.ResidualCotangents(0), 2);
+    EXPECT_NEAR(r[0], 1.f, 1e-3f);  // dL/dd = (∂r/∂d)ᵀ r̄ = -r̄ = -a
+    EXPECT_NEAR(r[1], 2.f, 1e-3f);
+  }
 }
 
 TEST(Backward, IterationCapIsNotConverged) {
@@ -233,10 +239,8 @@ TEST(Backward, IterationCapIsNotConverged) {
   CudaStream stream;
   const auto forward = lm.Minimize(stream.GetStream(), lp.problem);
   ASSERT_EQ(forward.termination_reason, TerminationReason::MaxIterations) << forward.message;
-  DeviceVector<float> xbar(LinearProblem::Cotangent(2));
-  BackwardBuffers buffers;
-  buffers.solution_cotangents = {xbar.data()};
-  const auto back = lm.Backward(stream.GetStream(), lp.problem, buffers);
+  SetCotangent(lm, 0, LinearProblem::Cotangent(2));
+  const auto back = lm.Backward(stream.GetStream(), lp.problem);
   EXPECT_EQ(back.status, BackwardStatus::kNotConverged) << back.message;
   EXPECT_NE(back.message.find("max_num_iterations"), std::string::npos) << back.message;
 }
@@ -246,7 +250,7 @@ TEST(Backward, RequiresTheProblemLastSolved) {
   GaussNewtonMinimizer gn;
   CudaStream stream;
   gn.Minimize(stream.GetStream(), lp.problem);
-  EXPECT_THROW(gn.Backward(stream.GetStream(), other.problem, {}), std::invalid_argument);
+  EXPECT_THROW(gn.Backward(stream.GetStream(), other.problem), std::invalid_argument);
 }
 
 /**
@@ -273,15 +277,12 @@ TEST(Backward, RobustLossFreezesTheWeightsAtTheSolution) {
   problem.AddFactorBatch(&pb, {x.data()});
   auto lm = test_utils::MakeLevenbergMarquardt(test_utils::ConvergedSolveOptions(), 1e-12f);
   ASSERT_TRUE(lm->Minimize(stream.GetStream(), problem).Converged());
-  DeviceVector<float> xbar(a), r(std::vector<float>(2, 0.f));
-  BackwardBuffers buffers;
-  buffers.solution_cotangents = {xbar.data()};
-  buffers.residual_cotangents = {r.data(), nullptr};
-  EXPECT_EQ(lm->Backward(stream.GetStream(), problem, buffers).status, BackwardStatus::kOk);
+  SetCotangent(*lm, 0, a);
+  EXPECT_EQ(lm->Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
   const auto xs = Host(x);
   const float s = (xs[0] - 2.f) * (xs[0] - 2.f) + (xs[1] + 1.f) * (xs[1] + 1.f);
   const float w = 1.f / (1.f + s);
-  const auto rb = Host(r);
+  const auto rb = Read(lm->ResidualCotangents(0), 2);
   for (int k = 0; k < 2; ++k) EXPECT_NEAR(-rb[k], w / (w + 1.f) * a[k], 1e-4f) << k;
 }
 
@@ -305,12 +306,9 @@ TEST(Backward, ActiveBoundsHaveZeroSensitivity) {
   const auto xs = Host(x);
   EXPECT_NEAR(xs[0], 1.f, 1e-5f);
   EXPECT_NEAR(xs[1], 0.5f, 1e-5f);
-  DeviceVector<float> xbar(std::vector<float>{0.7f, -1.3f}), r(std::vector<float>(2, 7.f));
-  BackwardBuffers buffers;
-  buffers.solution_cotangents = {xbar.data()};
-  buffers.residual_cotangents = {r.data()};
-  EXPECT_EQ(al.Backward(stream.GetStream(), problem, buffers).status, BackwardStatus::kOk);
-  const auto rb = Host(r);
+  SetCotangent(al, 0, {0.7f, -1.3f});
+  EXPECT_EQ(al.Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
+  const auto rb = Read(al.ResidualCotangents(0), 2);
   EXPECT_NEAR(-rb[0], 0.f, 1e-6f);    // held at the bound
   EXPECT_NEAR(-rb[1], -1.3f, 1e-5f);  // free: dx*/dz = 1
 }
@@ -344,13 +342,10 @@ TEST(Backward, EqualityConstraintMatchesKkt) {
   EXPECT_NEAR(xs[0], 2.f - 0.75f, 1e-4f);
   EXPECT_NEAR(xs[1], 0.5f - 0.75f, 1e-4f);
   const std::vector<float> w{0.7f, -1.3f};
-  DeviceVector<float> xbar(w), rp(std::vector<float>(2, 0.f)), rc(std::vector<float>(1, 0.f));
-  BackwardBuffers buffers;
-  buffers.solution_cotangents = {xbar.data()};
-  buffers.residual_cotangents = {rp.data(), rc.data()};
-  EXPECT_EQ(al.Backward(stream.GetStream(), problem, buffers).status, BackwardStatus::kOk);
-  const auto p = Host(rp);
-  const auto c = Host(rc);
+  SetCotangent(al, 0, w);
+  EXPECT_EQ(al.Backward(stream.GetStream(), problem).status, BackwardStatus::kOk);
+  const auto p = Read(al.ResidualCotangents(0), 2);
+  const auto c = Read(al.ResidualCotangents(1), 1);
   const float aw = w[0] + w[1];
   // O(1/ρ) of the AL penalty: a loose tolerance.
   EXPECT_NEAR(-p[0], w[0] - aw / 2, 2e-2f);

@@ -36,8 +36,8 @@
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/jacobian_mode.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
 
 // Python arrays to raw device pointers. inspect_device_array accepts a plain
 // int (a device pointer, unchecked), an object with __cuda_array_interface__
@@ -376,6 +376,10 @@ void bind_types(nb::module_ &m) {
       .def(nb::init<>())
       .def_rw("max_num_iterations", &cunls::MinimizerOptions::max_num_iterations,
               "Maximum iterations of one minimize() call. Default: 50.")
+      .def_rw("backward_damping", &cunls::MinimizerOptions::backward_damping,
+              "mu of backward()'s system (H + mu diag H) lambda = xbar: 0 (default) gives the "
+              "exact implicit gradient, a small positive value a gradient for problems with a "
+              "gauge freedom (at the cost of a bias).")
       .def_rw("real_time", &cunls::MinimizerOptions::real_time,
               "Fixed budget without host synchronization: exactly max_num_iterations "
               "iterations, each with exactly max_line_search_steps line-search evaluations; "

@@ -43,9 +43,9 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/ba_hessian_vector_product.h"
-#include "cunls/minimizer/bsr_matrix.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/linearization/bsr_matrix.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/vector_state_batch.h"
 #include "tests/utils.h"
 

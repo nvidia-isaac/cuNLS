@@ -23,7 +23,7 @@
 
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
-#include "cunls/minimizer/hessian_structure.h"
+#include "cunls/minimizer/linearization/hessian_structure.h"
 
 namespace cunls {
 

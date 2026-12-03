@@ -32,9 +32,9 @@
 #include "cunls/common/log.h"
 #include "cunls/minimizer/augmented_lagrangian_minimizer.h"
 #include "cunls/minimizer/device_reduction.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 #include "cunls/minimizer/problem_partition.h"
-#include "cunls/minimizer/residual_batch.h"
-#include "cunls/minimizer/sparse_matrix.h"
 #include "cunls/robustifier/trivial_loss_function_batch.h"
 #include "cunls/state/state_batch.h"
 #include "cunls/state/state_batch_ops.h"
@@ -608,9 +608,8 @@ void AugmentedLagrangianMinimizer::Initialize(cudaStream_t stream, const Problem
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 }
 
-BackwardSummary AugmentedLagrangianMinimizer::Backward(cudaStream_t stream, Problem &problem,
-                                                       const BackwardBuffers &buffers,
-                                                       const BackwardOptions &options) {
+BackwardSummary AugmentedLagrangianMinimizer::Backward(cudaStream_t stream,
+                                                       const Problem &problem) {
   if (problem_ != &problem) {
     throw std::invalid_argument(
         "AugmentedLagrangianMinimizer::Backward: the problem is not the one this minimizer solved "
@@ -623,7 +622,7 @@ BackwardSummary AugmentedLagrangianMinimizer::Backward(cudaStream_t stream, Prob
       return HoldActiveBounds(s, state, system, rhs, step);
     };
   }
-  return internal::InnerBackward(minimizer_, stream, problem, buffers, options, hold_bounds);
+  return internal::InnerBackward(minimizer_, stream, problem, hold_bounds);
 }
 
 AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream,

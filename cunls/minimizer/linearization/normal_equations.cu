@@ -20,10 +20,10 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
-#include "cunls/minimizer/normal_equations.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linearization/normal_equations.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/minimizer/problem_partition.h"
-#include "cunls/minimizer/sparse_matrix.h"
 
 namespace cunls {
 
