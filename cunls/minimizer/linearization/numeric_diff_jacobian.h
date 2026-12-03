@@ -25,7 +25,7 @@
 
 #include "cunls/common/device_vector.h"
 #include "cunls/common/types.h"
-#include "cunls/minimizer/jacobian_mode.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
 
 namespace cunls {
 

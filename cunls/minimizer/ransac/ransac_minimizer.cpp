@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 
 #include <stdexcept>
 #include <string>

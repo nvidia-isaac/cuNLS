@@ -4,7 +4,7 @@ Robust Estimation with RANSAC
 
 cuNLS ships two RANSAC minimizers, ``RansacGaussNewtonMinimizer`` and
 ``RansacLevenbergMarquardtMinimizer``, with the common base ``RansacMinimizer``
-(Python ``pycunls``; C++ header :code:`cunls/minimizer/ransac_minimizer.h`). They solve the
+(Python ``pycunls``; C++ header :code:`cunls/minimizer/ransac/ransac_minimizer.h`). They solve the
 same :cpp:class:`Problem` as the regular minimizers, but they assume that some
 measurements are **gross outliers**: wrong data association, not just noise.
 They find the estimate that most measurements agree with, refine it on those

@@ -65,6 +65,10 @@ def test_named_pycunls_api_exists():
                 continue
             try:
                 importlib.import_module(f"pycunls.{name}")
+            except ModuleNotFoundError as error:
+                # A subpackage with an optional dependency (pycunls.torch without torch) exists.
+                if (error.name or "").split(".")[0] == "pycunls":
+                    missing.add(f"{f.relative_to(REPO)}: pycunls.{name}")
             except ImportError:
                 missing.add(f"{f.relative_to(REPO)}: pycunls.{name}")
     assert not missing, "docs name API that does not exist:\n" + "\n".join(sorted(missing))

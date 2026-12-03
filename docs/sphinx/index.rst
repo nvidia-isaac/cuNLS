@@ -56,6 +56,7 @@ Guides
    mpc
    custom_factors_and_states
    numeric_jacobians
+   differentiation
 
 ===============================================================================
 C++ API

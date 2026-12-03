@@ -64,19 +64,20 @@ class Solver:
                 self._initialized = True
             self.summary = self.minimizer.minimize(self._stream, self.batched.core)
 
-    def backward(self, cotangents: List[torch.Tensor], damping: float
+    def backward(self, cotangents: List[torch.Tensor]
                  ) -> Tuple[List[torch.Tensor], List[Optional[torch.Tensor]]]:
         """dL/dx* (ambient, ``[B * count, *shape]`` per state name) -> the residual cotangents of
-        every factor batch and the constant states' tangent gradients (None without constants)."""
-        batched = self.batched
+        every factor batch and the constant states' tangent gradients (None without constants).
+        The results are views of the minimizer's buffers, valid until the next backward."""
+        batched, core = self.batched, self.batched.core
         blocks = list(batched.states.values())
-        tangent = [b.kind.to_tangent(b.buffer, g).reshape(b.buffer.shape[0], -1).contiguous()
-                   for b, g in zip(blocks, cotangents)]
-        constant = [torch.zeros(b.buffer.shape[0], b.kind.tangent, device=batched.device)
-                    if b.has_constants else None for b in blocks]
-        rbars = [torch.empty(f.table.shape[0], f.evaluated.residuals_size, device=batched.device)
-                 for f in batched.factors]
         with self._on_solver_stream():
-            self.backward_summary = self.minimizer.backward(
-                self._stream, batched.core, tangent, constant, rbars, damping)
+            for k, (b, g) in enumerate(zip(blocks, cotangents)):
+                view = torch.from_dlpack(self.minimizer.solution_cotangents(core, k))
+                view.copy_(b.kind.to_tangent(b.buffer, g).reshape(view.shape))
+            self.backward_summary = self.minimizer.backward(self._stream, core)
+            rbars = [torch.from_dlpack(self.minimizer.residual_cotangents(core, i))
+                     for i in range(len(batched.factors))]
+            constant = [torch.from_dlpack(self.minimizer.constant_state_gradients(core, k))
+                        if b.has_constants else None for k, b in enumerate(blocks)]
         return rbars, constant

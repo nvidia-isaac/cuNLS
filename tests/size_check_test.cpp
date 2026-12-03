@@ -31,8 +31,8 @@
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 #include "cunls/state/vector_state_batch.h"
 
 namespace cunls {

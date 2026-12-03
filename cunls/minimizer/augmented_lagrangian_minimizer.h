@@ -26,7 +26,7 @@
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 
@@ -287,22 +287,30 @@ class AugmentedLagrangianMinimizer {
 
   /**
    * @brief Gradients of a loss on the solution of the last Minimize(problem),
-   * by implicit differentiation (see Minimizer::Backward: same buffers,
-   * options, statuses and capture rules).
+   * by implicit differentiation: Minimizer::Backward of the inner solver, with
+   * its buffers (SolutionCotangents(), ResidualCotangents(),
+   * ConstantStateGradients()), statuses and capture rules.
    *
    * Box bounds: the components held at a bound at the solution (where the
    * steepest-descent direction points out of the box) have zero sensitivity;
-   * they are held in the adjoint system as in the inner solves. Constraint
-   * batches are differentiated through their augmented-Lagrangian rows at the
-   * final multipliers and penalties: the same as the KKT sensitivity of the
-   * active constraints up to O(1/ρ). Their residual cotangents are those of
-   * the constraint values (ConstraintFactorBatchBase::PullBackCotangents).
+   * they are held in the system as in the inner solves. Constraint batches
+   * are differentiated through their augmented-Lagrangian rows at the final
+   * multipliers and penalties: the KKT sensitivity of the active constraints
+   * up to O(1/ρ). Their residual cotangents are those of the constraint
+   * values (ConstraintFactorBatchBase::PullBackCotangents).
    *
    * @throws std::invalid_argument if the problem is not the one last solved,
    *         or as Minimizer::Backward.
    */
-  BackwardSummary Backward(cudaStream_t stream, Problem &problem, const BackwardBuffers &buffers,
-                           const BackwardOptions &options = {});
+  BackwardSummary Backward(cudaStream_t stream, const Problem &problem);
+  /** @brief See Minimizer::SolutionCotangents. */
+  float *SolutionCotangents(size_t k) { return minimizer_.SolutionCotangents(k); }
+  /** @brief See Minimizer::ResidualCotangents. */
+  const float *ResidualCotangents(size_t i) const { return minimizer_.ResidualCotangents(i); }
+  /** @brief See Minimizer::ConstantStateGradients. */
+  const float *ConstantStateGradients(size_t k) const {
+    return minimizer_.ConstantStateGradients(k);
+  }
   /** @brief Options of the following Minimize() calls. */
   const AugmentedLagrangianMinimizerOptions &Options() const { return options_; }
 

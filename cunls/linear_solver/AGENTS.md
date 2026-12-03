@@ -20,7 +20,7 @@ the matrix in place. `SetRowActivity` is advisory. Factory: `sparse_linear_solve
   `DenseQRSolver` (cuSOLVER).
 - `cuDSSLinearSolver` (CSR only; `Initialize` analyzes the pattern, each `Solve` factorizes).
 - `BlockSparsePCGSolver`: block-Jacobi LDLT preconditioner, `H p` by
-  `MultiplyBSRValuesByDenseVector` (`minimizer/bsr_matrix.h`), cuSPARSE
+  `MultiplyBSRValuesByDenseVector` (`minimizer/linearization/bsr_matrix.h`), cuSPARSE
   (`CUSPARSE_SPMV_CSR_ALG2` in `deterministic_mode`) or `BaHessianProduct`
   (`ba_hessian_vector_product.h`: bundle adjustment, fixed-point sums, bit-identical); block
   layout as `(count, size)` segments; convergence polled every K iterations.

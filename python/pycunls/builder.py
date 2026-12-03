@@ -53,7 +53,8 @@ from pycunls.diagnostics import diagnose, evaluate
 _MINIMIZER_OPTIONS = ("max_num_iterations", "state_tolerance", "cost_tolerance",
                       "max_consecutive_rejected_steps", "max_line_search_steps",
                       "sparse_linear_solver_type", "linear_system", "column_scaling",
-                      "jacobian_mode", "reuse_structure", "disable_safety_checks", "real_time")
+                      "jacobian_mode", "reuse_structure", "disable_safety_checks", "real_time",
+                      "backward_damping")
 _LM_OPTIONS = ("initial_lambda", "relative_reduction_tolerance", "lambda_upscale",
                "lambda_downscale", "lambda_max", "lambda_min", "min_diagonal",
                "step_accept_threshold", "lambda_downscale_threshold")

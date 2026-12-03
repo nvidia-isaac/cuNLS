@@ -35,8 +35,8 @@
 #include "bindings.h"
 #include "cunls/common/cuda_stream.h"
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 
 namespace {
 
