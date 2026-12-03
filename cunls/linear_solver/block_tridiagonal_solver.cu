@@ -47,6 +47,47 @@ __global__ void gather_rhs_kernel(const float *rhs, const int *row_slot, size_t 
   if (r < rows) vectors[row_slot[r]] = rhs[r];
 }
 
+/** A reduced row of the normal equations: its subproblem, stage and position in the stage. */
+struct Unknown {
+  int problem, stage, offset;
+};
+
+/**
+ * Per nonzero of the CSR matrix (a warp per row): its slot in the block storage, the
+ * diagonal block of its row's stage or the block coupling the stage to the next; -1 for the
+ * lower block (the factorization reads the upper one). A nonzero coupling two subproblems or
+ * stages further apart than one sets `error` (once): {1 or 2, row stage, column stage}.
+ */
+__global__ void EntrySlotKernel(int num_rows, const int *row_offsets, const int *col_ids,
+                                const Unknown *unknowns, int num_stages, int m, size_t c_offset,
+                                int *entry_slot, int *error) {
+  const int warp =
+      static_cast<int>((blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x) / kWarp);
+  const int lane = threadIdx.x % kWarp;
+  if (warp >= num_rows) return;
+  const Unknown a = unknowns[warp];
+  const size_t mm = static_cast<size_t>(m) * m;
+  const size_t base = static_cast<size_t>(a.problem * num_stages + a.stage) * mm;
+  for (int e = row_offsets[warp] + lane; e < row_offsets[warp + 1]; e += kWarp) {
+    const Unknown c = unknowns[col_ids[e]];
+    int slot = -1, code = 0;
+    if (a.problem != c.problem) {
+      code = 1;
+    } else if (c.stage == a.stage) {
+      slot = static_cast<int>(base + a.offset * m + c.offset);
+    } else if (c.stage == a.stage + 1) {
+      slot = static_cast<int>(c_offset + base + a.offset * m + c.offset);
+    } else if (c.stage != a.stage - 1) {
+      code = 2;
+    }
+    entry_slot[e] = slot;
+    if (code != 0 && atomicCAS(error, 0, code) == 0) {
+      error[1] = a.stage;
+      error[2] = c.stage;
+    }
+  }
+}
+
 __global__ void scatter_solution_kernel(const float *vectors, const int *row_slot, size_t rows,
                                         float *result) {
   const size_t r = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -352,9 +393,6 @@ bool BlockTridiagonalSolver::Initialize(cudaStream_t stream, const Problem &prob
 
   // Every unknown (reduced row) in the order of the normal equations: state
   // batches in order, their non-constant states in order, tangent components.
-  struct Unknown {
-    int problem, stage, offset;
-  };
   std::vector<Unknown> unknowns;
   unknowns.reserve(num_rows_);
   num_problems_ = static_cast<int>(problem.NumProblems());
@@ -410,31 +448,28 @@ bool BlockTridiagonalSolver::Initialize(cudaStream_t stream, const Problem &prob
     const Unknown &u = unknowns[r];
     row_slot[r] = (u.problem * K + u.stage) * m + u.offset;
   }
-  const std::vector<int> offsets = Download(spd_matrix.row_offsets.data(), num_rows_ + 1);
-  const std::vector<int> cols = Download(spd_matrix.col_ids.data(), spd_matrix.NumNonZeros());
-  std::vector<int> entry_slot(cols.size(), -1);
-  for (size_t r = 0; r < num_rows_; ++r) {
-    const Unknown &a = unknowns[r];
-    for (int e = offsets[r]; e < offsets[r + 1]; ++e) {
-      const Unknown &c = unknowns[cols[e]];
-      if (a.problem != c.problem) {
-        return Fail("the matrix couples two subproblems");
-      }
-      const size_t base = static_cast<size_t>(a.problem * K + a.stage) * mm;
-      if (c.stage == a.stage) {
-        entry_slot[e] = static_cast<int>(base + a.offset * m + c.offset);
-      } else if (c.stage == a.stage + 1) {
-        entry_slot[e] = static_cast<int>(c_offset + base + a.offset * m + c.offset);
-      } else if (c.stage != a.stage - 1) {
-        return Fail("the matrix couples stages " + std::to_string(a.stage) + " and " +
-                    std::to_string(c.stage) + ": it is not block tridiagonal in stage order");
-      }
-    }
-  }
   if (2 * c_offset > static_cast<size_t>(INT32_MAX)) {
     return Fail("the block storage exceeds 2^31 floats");
   }
-  entry_slot_ = dvector<int>(entry_slot);
+  // The block slot of every nonzero, on the device (the matrix has millions of nonzeros).
+  const dvector<Unknown> d_unknowns(unknowns);
+  dvector<int> error(std::vector<int>{0, 0, 0});
+  entry_slot_.resize(spd_matrix.NumNonZeros());
+  if (num_rows_ > 0) {
+    const size_t threads = num_rows_ * static_cast<size_t>(kWarp);
+    EntrySlotKernel<<<static_cast<unsigned>((threads + kThreads - 1) / kThreads), kThreads, 0,
+                      stream>>>(static_cast<int>(num_rows_), spd_matrix.row_offsets.data(),
+                                spd_matrix.col_ids.data(), d_unknowns.data(), K, m, c_offset,
+                                entry_slot_.data(), error.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  const std::vector<int> h_error = Download(error.data(), 3);
+  if (h_error[0] == 1) return Fail("the matrix couples two subproblems");
+  if (h_error[0] == 2) {
+    return Fail("the matrix couples stages " + std::to_string(h_error[1]) + " and " +
+                std::to_string(h_error[2]) + ": it is not block tridiagonal in stage order");
+  }
   row_slot_ = dvector<int>(row_slot);
   stage_sizes_ = dvector<int>(stage_sizes);
   blocks_.resize(2 * c_offset);

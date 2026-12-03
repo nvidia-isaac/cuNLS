@@ -1,14 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Benchmark of pycunls.torch: a training step through a batched quadrotor MPC layer.
+"""Benchmark of pycunls.torch: a training step through a batched quadrotor MPC (the problem of
+examples/neural_dynamics_mpc.py: B drones x N steps, LM with a fixed iteration budget).
 
-The problem of examples/neural_dynamics_mpc.py (B drones x N steps, LM with a fixed iteration
-budget, block-tridiagonal solver) with the dynamics written as
+Dynamics (--modes):
   builtin       the C++ QuadrotorFactorBatch
   hybrid        QuadrotorFactorBatch + a PyTorch MLP correction (--hidden)
   torch         the whole model as a pycunls.torch.Factor (+ the MLP with --hidden > 0)
   torch-eager   the same without torch.compile and without replay from C++
-Reports the median forward (solve) and backward times of a training step.
+Structures (--structures):
+  uniform       every drone plans N steps (one structure, set up once)
+  mixed         every drone a random horizon in [N/2, N], new in every step: a new batch
+                structure per step (drones grouped by horizon, joined by pt.Problem.batch)
+Reports medians: problem building (Python), setup of a new structure, forward, backward.
 
     python torch_layer_benchmark.py --drones 4096 --hidden 64
 """
@@ -28,8 +32,8 @@ import pycunls
 import pycunls.torch as pt
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
-from neural_dynamics_mpc import (ARM, G, INERTIA, MASS, TORQUE, LearnedQuadrotor,  # noqa: E402
-                                 mlp, mpc_problem, parameters, scenario)
+from neural_dynamics_mpc import (ARM, G, INERTIA, MASS, SLOTS, TORQUE,  # noqa: E402
+                                 LearnedQuadrotor, Planner, mlp, parameters, scenario)
 
 
 class Quadrotor(pt.Factor):
@@ -59,38 +63,62 @@ class Quadrotor(pt.Factor):
         return torch.cat([r_pose, v1 - v0 - dtc * acc, w1 - w0 - dtc * wdot], -1)
 
 
-def make_layer(mode: str, drones: int, horizon: int, hidden: int, iterations: int):
+def make_planner(mode: str, horizon: int, hidden: int, iterations: int,
+                 linear_solver: str = "BlockTridiagonal") -> Planner:
     if mode == "builtin":
-        prob = mpc_problem(horizon, pycunls.QuadrotorFactorBatch, parameters=parameters())
+        dynamics = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=SLOTS, data=("dt",),
+                              parameters=parameters())
     elif mode == "hybrid":
-        prob = mpc_problem(horizon, LearnedQuadrotor(hidden))
+        dynamics = LearnedQuadrotor(hidden)
     else:
-        prob = mpc_problem(horizon, Quadrotor(hidden))
+        dynamics = Quadrotor(hidden)
+    planner = Planner(horizon, dynamics, iterations).cuda()
     fast = mode != "torch-eager"
-    return pt.SolveLayer(prob, drones, iterations=iterations, linear_solver="BlockTridiagonal",
-                         compile=fast, record=fast)
+    planner.solver = pt.Solver(iterations=iterations, linear_solver=linear_solver,
+                               compile=fast, record=fast)
+    return planner
 
 
-def run(mode: str, drones: int, horizon: int, hidden: int, iterations: int, repeats: int):
+def run(mode: str, structures: str, drones: int, horizon: int, hidden: int, iterations: int,
+        repeats: int, linear_solver: str):
     torch.manual_seed(0)
-    layer = make_layer(mode, drones, horizon, hidden, iterations)
+    planner = make_planner(mode, horizon, hidden, iterations, linear_solver)
     gen = torch.Generator(device="cuda")
     gen.manual_seed(0)
-    inputs, goal = scenario(drones, horizon, gen)
-    goal_input = inputs["goal"].clone().requires_grad_(True)
-    forward, backward = [], []
-    for _ in range(repeats + 1):
+    rng = np.random.default_rng(0)
+    start, velocity, goal = scenario(drones, gen)
+    goal = goal.requires_grad_(True)
+    times = {"build": [], "setup": [], "forward": [], "backward": []}
+    for step in range(repeats + 2):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        sol = layer(**{**inputs, "goal": goal_input})
-        loss = (sol.pose[:, -1, :3, 3] - goal).square().sum()
+        if structures == "uniform":
+            p, pose, _ = planner.build(start, velocity, goal, horizon)
+        else:
+            horizons = rng.integers(horizon // 2, horizon + 1, drones)
+            parts = []
+            for h in np.unique(horizons):
+                idx = torch.as_tensor(np.flatnonzero(horizons == h), device="cuda")
+                parts.append(planner.build(start[idx], velocity[idx], goal[idx], int(h))[0])
+            p, pose = pt.Problem.batch(parts), "pose"
         torch.cuda.synchronize()
         t1 = time.perf_counter()
+        before = planner.solver.num_structures
+        sol = planner.solver(p)
+        last = sol.flat(pose)[sol.counts(pose).cumsum(0) - 1]          # last pose per drone
+        loss = last[:, :3, 3].square().sum()
+        torch.cuda.synchronize()
+        t2 = time.perf_counter()
         loss.backward()
         torch.cuda.synchronize()
-        forward.append(t1 - t0)
-        backward.append(time.perf_counter() - t1)
-    return 1e3 * float(np.median(forward[1:])), 1e3 * float(np.median(backward[1:])), sol
+        t3 = time.perf_counter()
+        if step < 2:
+            continue                                   # compilation, first recording
+        times["build"].append(t1 - t0)
+        times["backward"].append(t3 - t2)
+        new = planner.solver.num_structures != before or structures == "mixed"
+        times["setup" if new else "forward"].append(t2 - t1)
+    return {k: 1e3 * float(np.median(v)) if v else float("nan") for k, v in times.items()}
 
 
 def main():
@@ -101,17 +129,19 @@ def main():
     ap.add_argument("--hidden", type=int, default=64)
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--modes", default="builtin,hybrid,torch,torch-eager")
+    ap.add_argument("--structures", default="uniform,mixed")
+    ap.add_argument("--linear-solver", default="BlockTridiagonal")
     a = ap.parse_args()
-    reference = None
-    print(f"{a.drones} drones x {a.horizon} steps, {a.iterations} LM iterations, MLP {a.hidden}")
-    for mode in a.modes.split(","):
-        fwd, bwd, sol = run(mode, a.drones, a.horizon, a.hidden, a.iterations, a.repeats)
-        note = ""
-        if mode == "builtin":
-            reference = sol
-        elif reference is not None and a.hidden == 0:
-            note = "  max|thrust - builtin| %.1e" % (sol.thrust - reference.thrust).abs().max()
-        print(f"  {mode:12s} forward {fwd:8.2f} ms   backward {bwd:7.2f} ms{note}", flush=True)
+    print(f"{a.drones} drones x {a.horizon} steps, {a.iterations} LM iterations, MLP {a.hidden}, "
+          f"{a.linear_solver}")
+    for structures in a.structures.split(","):
+        for mode in a.modes.split(","):
+            t = run(mode, structures, a.drones, a.horizon, a.hidden, a.iterations, a.repeats,
+                    a.linear_solver)
+            solve = (f"setup+forward {t['setup']:8.2f} ms" if structures == "mixed"
+                     else f"forward {t['forward']:8.2f} ms")
+            print(f"  {structures:8s} {mode:12s} build {t['build']:6.2f} ms   {solve}   "
+                  f"backward {t['backward']:7.2f} ms", flush=True)
 
 
 if __name__ == "__main__":

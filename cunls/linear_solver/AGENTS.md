@@ -29,8 +29,9 @@ the matrix in place. `SetRowActivity` is advisory. Factory: `sparse_linear_solve
   graph-capturable unless safety checks read back the singular-pivot count.
 - `BlockSparseCholeskySolver` (`block_sparse_cholesky_{solver,analysis}.h`): the default and the
   Schur complement's solver. `Initialize`: supervariables and their graph on the GPU,
-  minimum-degree or nested-dissection ordering by a cost model (`AnalyzeCholesky`, host),
-  supernodes amalgamated and cut into panels of <= 64 columns, level schedule, assembly and
+  per connected component (identical components analyzed once, their panels copied with
+  offsets) minimum-degree or nested-dissection ordering by a cost model (`AnalyzeCholesky`,
+  host), supernodes amalgamated and cut into panels of <= 64 columns, level schedule, assembly and
   update maps. Every policy of the numeric phase (warps or CTAs, warp width, which panels have
   a backward step) is decided there, once, as `CholeskyPlan::program`, a list of
   launches over one `Task` array; `SolveStoredMatrix` replays it from one launch site
