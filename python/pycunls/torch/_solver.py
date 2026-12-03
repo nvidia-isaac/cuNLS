@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """The minimizer of a :class:`BatchedProblem` and the two calls a layer makes: the solve and
-the C++ part of the backward pass, ordered on PyTorch's current stream."""
+its gradient (a ``SolutionGradient``), ordered on PyTorch's current stream."""
 
 from __future__ import annotations
 
@@ -34,10 +34,12 @@ class Solver:
     with the caller's and can be captured into the caller's CUDA graph). Nothing synchronizes
     the host unless ``real_time`` is off, when the minimizer reads its progress back."""
 
-    def __init__(self, batched: BatchedProblem, method: str, options: Dict[str, Any]):
+    def __init__(self, batched: BatchedProblem, method: str, options: Dict[str, Any],
+                 backward_damping: float = 0.0):
         self.batched = batched
         self.real_time = bool(options.get("real_time", False))
         self.minimizer = make_solver(method, batched.constrained, options, "SolveLayer")
+        self.gradient = _core.SolutionGradient(self.minimizer, damping=backward_damping)
         self.summary: Any = None
         self.backward_summary: Any = None
         self._initialized = False
@@ -61,23 +63,30 @@ class Solver:
         with self._on_solver_stream():
             if not self._initialized:
                 self.minimizer.initialize(self._stream, self.batched.core)
+                self._initialize_gradient()
                 self._initialized = True
             self.summary = self.minimizer.minimize(self._stream, self.batched.core)
+
+    def _initialize_gradient(self) -> None:
+        """Sizes the gradient's buffers and keeps tensor views of them (fixed until the next
+        initialize, so every backward reuses them)."""
+        gradient, blocks = self.gradient, list(self.batched.states.values())
+        gradient.initialize(self._stream, self.batched.core)
+        self._xbar = [torch.from_dlpack(gradient.solution_cotangents(k))
+                      for k in range(len(blocks))]
+        self._rbars = [torch.from_dlpack(gradient.residual_cotangents(i))
+                       for i in range(len(self.batched.factors))]
+        self._constant = [torch.from_dlpack(gradient.constant_state_gradients(k))
+                          if b.has_constants else None for k, b in enumerate(blocks)]
 
     def backward(self, cotangents: List[torch.Tensor]
                  ) -> Tuple[List[torch.Tensor], List[Optional[torch.Tensor]]]:
         """dL/dx* (ambient, ``[B * count, *shape]`` per state name) -> the residual cotangents of
         every factor batch and the constant states' tangent gradients (None without constants).
-        The results are views of the minimizer's buffers, valid until the next backward."""
-        batched, core = self.batched, self.batched.core
-        blocks = list(batched.states.values())
+        The results are views of the gradient's buffers, valid until the next backward."""
+        blocks = list(self.batched.states.values())
         with self._on_solver_stream():
-            for k, (b, g) in enumerate(zip(blocks, cotangents)):
-                view = torch.from_dlpack(self.minimizer.solution_cotangents(core, k))
+            for view, b, g in zip(self._xbar, blocks, cotangents):
                 view.copy_(b.kind.to_tangent(b.buffer, g).reshape(view.shape))
-            self.backward_summary = self.minimizer.backward(self._stream, core)
-            rbars = [torch.from_dlpack(self.minimizer.residual_cotangents(core, i))
-                     for i in range(len(batched.factors))]
-            constant = [torch.from_dlpack(self.minimizer.constant_state_gradients(core, k))
-                        if b.has_constants else None for k, b in enumerate(blocks)]
-        return rbars, constant
+            self.backward_summary = self.gradient.backward(self._stream, self.batched.core)
+        return self._rbars, self._constant

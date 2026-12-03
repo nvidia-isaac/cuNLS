@@ -543,7 +543,6 @@ void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
       LogError(msg);
       throw std::runtime_error(msg);
     }
-    gradient_.SetUp(stream, problem, partition_, system_.rhs.size());
   }
   // Set up only once the setup's work has completed.
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
@@ -794,62 +793,49 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
   return done();
 }
 
-BackwardSummary Minimizer::Backward(cudaStream_t stream, const Problem &problem) {
-  return internal::InnerBackward(*this, stream, problem, {});
-}
-
-/**
- * The backward pass: the system at the solution (as Minimize() builds it),
- * restricted by the caller, then the implicit gradient's solve, propagation
- * and summary.
- */
-BackwardSummary internal::InnerBackward(Minimizer &m, cudaStream_t stream, const Problem &problem,
-                                        const SystemRestriction &restriction) {
-  const auto start = std::chrono::steady_clock::now();
+internal::SolutionLinearization internal::LinearizeAtSolution(
+    Minimizer &m, cudaStream_t stream, const Problem &problem,
+    const SystemRestriction &restriction) {
   if (m.structure_.problem != &problem || StructureSignature(problem) != m.structure_.signature) {
     throw std::invalid_argument(
-        "Minimizer::Backward: the problem is not the one this minimizer solved last, or its sizes "
-        "changed since (got another structure, expected that of the last Minimize call). Fix: "
-        "call Minimize(stream, problem) on this minimizer first.");
+        "SolutionGradient::Backward: the problem is not the one the minimizer solved last, or its "
+        "sizes changed since (got another structure, expected that of the last Minimize call). "
+        "Fix: call Minimize(stream, problem) first, and SolutionGradient::Initialize after a "
+        "change of structure.");
   }
-  const bool fixed = m.options_.real_time;
-  if (internal::StreamIsCapturing(stream) && !fixed) {
+  SolutionLinearization at;
+  at.real_time = m.options_.real_time;
+  if (internal::StreamIsCapturing(stream) && !at.real_time) {
     throw std::invalid_argument(
-        "Minimizer::Backward: the stream is being captured into a CUDA graph, but the call reads "
-        "its statuses back (got real_time=false, expected true). Fix: set "
+        "SolutionGradient::Backward: the stream is being captured into a CUDA graph, but the call "
+        "reads its statuses back (got real_time=false, expected true). Fix: set "
         "MinimizerOptions::real_time, or call Backward outside the capture.");
   }
-  auto range = m.profiler_domain_.CreateDomainRange("Backward");
-  BackwardSummary summary;
   if (m.state_ops_.NumReducedStates() == 0) {
-    summary.status = BackwardStatus::kNoFreeStates;
-    summary.num_problems_by_status.assign(kNumBackwardStatuses, 0);
-    summary.num_problems_by_status[static_cast<int>(BackwardStatus::kNoFreeStates)] =
-        problem.NumProblems();
-    summary.message = "Nothing to differentiate: every state is constant.";
-  } else {
-    // The solution is the problem's states, as Minimize() left them.
-    MinimizerSystem &system = m.system_;
-    m.current_state_.Recreate(stream, problem);
-    BuildSystem(stream, problem, m.current_state_, m.options_, system, m.scratch_);
-    LinearSystem &linear_system = *system.linear_system;
-    if (restriction) restriction(stream, m.current_state_, linear_system, system.rhs, nullptr);
-    const bool scaled = m.options_.column_scaling != ColumnScaling::None;
-    m.gradient_.Solve(stream, m.options_.backward_damping, linear_system,
-                      scaled ? &system.column_scale : nullptr, m.partition_,
-                      m.partition_.Termination(), system.rhs, system.step);
-    const auto &residual_batches = problem.GetResidualBatches();
-    std::vector<bool> analytic(residual_batches.size());
-    for (size_t i = 0; i < analytic.size(); ++i) {
-      analytic[i] = problem.JacobianModeFor(i, m.options_.jacobian_mode) == JacobianMode::kAnalytic;
-    }
-    m.gradient_.Propagate(stream, problem, m.current_state_, linear_system,
-                          system.factor_jacobians.data(), analytic, system.step);
-    summary = m.gradient_.Summarize(stream, fixed);
+    at.no_free_states = true;
+    return at;
   }
-  summary.time_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-  return summary;
+  // The solution is the problem's states, as Minimize() left them.
+  MinimizerSystem &system = m.system_;
+  m.current_state_.Recreate(stream, problem);
+  BuildSystem(stream, problem, m.current_state_, m.options_, system, m.scratch_);
+  if (restriction)
+    restriction(stream, m.current_state_, *system.linear_system, system.rhs, nullptr);
+  at.system = system.linear_system.get();
+  at.column_scale =
+      m.options_.column_scaling != ColumnScaling::None ? &system.column_scale : nullptr;
+  at.rhs = &system.rhs;
+  at.step = &system.step;
+  at.jacobians = system.factor_jacobians.data();
+  at.state = &m.current_state_;
+  at.partition = &m.partition_;
+  const auto &residual_batches = problem.GetResidualBatches();
+  at.analytic.resize(residual_batches.size());
+  for (size_t i = 0; i < residual_batches.size(); ++i) {
+    at.analytic[i] =
+        problem.JacobianModeFor(i, m.options_.jacobian_mode) == JacobianMode::kAnalytic;
+  }
+  return at;
 }
 
 }  // namespace cunls

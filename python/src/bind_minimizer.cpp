@@ -37,6 +37,7 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/minimizer/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/backward/solution_gradient.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/minimizer.h"
@@ -76,59 +77,15 @@ const cunls::FactorBatch &FactorBatchAt(const cunls::Problem &problem, size_t i)
   return *batches[i].GetFactorBatch();
 }
 
-/**
- * The backward pass of a minimizer type T (Minimizer, AugmentedLagrangianMinimizer):
- * backward() and the views of its buffers.
- */
-template <typename T, typename Class>
-void BindBackward(Class &cls) {
-  cls.def(
-         "backward",
-         [](T &self, cunls::CudaStream &stream, const cunls::Problem &problem) {
-           nb::gil_scoped_release release;
-           DeviceScope scope(problem.Device());
-           return self.Backward(stream.GetStream(), problem);
-         },
-         nb::arg("stream"), nb::arg("problem"),
-         "Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit "
-         "differentiation: write dL/dx* into solution_cotangents(problem, k) first; afterwards "
-         "residual_cotangents(problem, i) holds dL/dr of every factor's raw residuals (a "
-         "constraint batch's: of its constraint values) and constant_state_gradients(problem, k) "
-         "the gradients of the constant states. The input z of a factor then has the gradient "
-         "(dr/dz)^T rbar. Robust losses: the robust weights are frozen at the solution. Returns a "
-         "BackwardSummary. Damping: MinimizerOptions.backward_damping.")
-      .def(
-          "solution_cotangents",
-          [](T &self, const cunls::Problem &problem, size_t k) {
-            const auto &batch = StateBatchAt(problem, k);
-            return View(self.SolutionCotangents(k), batch.NumActiveStates(), batch.TangentSize(),
-                        problem, nb::find(&self));
-          },
-          nb::arg("problem"), nb::arg("k"),
-          "dL/dx* of state batch k for the next backward(): a writable CUDA array (DLPack) of "
-          "num_active_states x tangent_size floats owned by the minimizer (tangent rows; rows of "
-          "constant states are ignored).")
-      .def(
-          "residual_cotangents",
-          [](T &self, const cunls::Problem &problem, size_t i) {
-            const auto &batch = FactorBatchAt(problem, i);
-            return View(self.ResidualCotangents(i), batch.NumActiveFactors(), batch.ResidualsSize(),
-                        problem, nb::find(&self));
-          },
-          nb::arg("problem"), nb::arg("i"),
-          "After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of "
-          "num_active_factors x residuals_size floats owned by the minimizer.")
-      .def(
-          "constant_state_gradients",
-          [](T &self, const cunls::Problem &problem, size_t k) {
-            const auto &batch = StateBatchAt(problem, k);
-            return View(self.ConstantStateGradients(k), batch.NumActiveStates(),
-                        batch.TangentSize(), problem, nb::find(&self));
-          },
-          nb::arg("problem"), nb::arg("k"),
-          "After backward(): dL/d(state) of state batch k's constant states, a CUDA array "
-          "(DLPack) of num_active_states x tangent_size floats owned by the minimizer (free "
-          "rows are 0).");
+/** The problem of `gradient`'s last initialize(), or a Python error with the fix. */
+const cunls::Problem &SetUpProblem(const cunls::SolutionGradient &gradient) {
+  const cunls::Problem *problem = gradient.SetUpProblem();
+  if (problem == nullptr) {
+    throw nb::value_error(
+        "SolutionGradient: not initialized (got no problem, expected one). Fix: call "
+        "initialize(stream, problem) first.");
+  }
+  return *problem;
 }
 
 }  // namespace
@@ -148,7 +105,7 @@ void bind_minimizer(nb::module_ &m) {
       .value("SingularSystem", cunls::BackwardStatus::kSingularSystem,
              "H at the solution could not be factored: the subproblem's gradients are zero.");
 
-  nb::class_<cunls::BackwardSummary>(m, "BackwardSummary", "Result of Minimizer.backward.")
+  nb::class_<cunls::BackwardSummary>(m, "BackwardSummary", "Result of SolutionGradient.backward.")
       .def_ro("status", &cunls::BackwardSummary::status,
               "Most severe BackwardStatus over the subproblems (Ok in real time).")
       .def_ro("num_problems_by_status", &cunls::BackwardSummary::num_problems_by_status,
@@ -207,7 +164,6 @@ void bind_minimizer(nb::module_ &m) {
               "options", [](const cunls::Minimizer &self) { return self.Options(); },
               "Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options "
               "with max_consecutive_rejected_steps widened by the damping's escalation room).");
-  BindBackward<cunls::Minimizer>(minimizer);
 
   nb::class_<cunls::GaussNewtonMinimizer, cunls::Minimizer>(
       m, "GaussNewtonMinimizer",
@@ -384,5 +340,95 @@ void bind_minimizer(nb::module_ &m) {
               },
               "The TerminationReason value of every subproblem's last inner solve in the last "
               "minimize() call (Problem.set_problem_partition), as a numpy int array.");
-  BindBackward<cunls::AugmentedLagrangianMinimizer>(augmented_lagrangian);
+
+  nb::class_<cunls::SolutionGradient>(
+      m, "SolutionGradient",
+      "Gradients of a loss L(x*) on a minimizer's solution x* with respect to the problem's "
+      "inputs, by implicit differentiation (one linear solve with the minimizer's system). After "
+      "minimizer.minimize(stream, problem): initialize(stream, problem) once per structure, write "
+      "dL/dx* into solution_cotangents(k), call backward(stream, problem), then read "
+      "residual_cotangents(i) (dL/dr of every factor's raw residuals; the input z of a factor has "
+      "the gradient (dr/dz)^T rbar) and constant_state_gradients(k). Robust losses: the robust "
+      "weights are frozen at the solution. AugmentedLagrangianMinimizer: active bounds have zero "
+      "sensitivity; constraint batches get the cotangent of their constraint values. The "
+      "minimizer must outlive this object (it is kept alive).")
+      .def(
+          "__init__",
+          [](cunls::SolutionGradient *self, cunls::Minimizer &minimizer, float damping) {
+            new (self) cunls::SolutionGradient(minimizer, cunls::SolutionGradientOptions{damping});
+          },
+          nb::arg("minimizer"), nb::arg("damping") = 0.0f, nb::keep_alive<1, 2>(),
+          "The gradient of a GaussNewtonMinimizer's or LevenbergMarquardtMinimizer's solutions. "
+          "damping: mu of the system (H + mu diag H) lambda = xbar; 0 (default) gives the exact "
+          "gradient, a small positive value a gradient for problems with a gauge freedom no "
+          "constant state fixes (at the cost of a bias).")
+      .def(
+          "__init__",
+          [](cunls::SolutionGradient *self, cunls::AugmentedLagrangianMinimizer &minimizer,
+             float damping) {
+            new (self) cunls::SolutionGradient(minimizer, cunls::SolutionGradientOptions{damping});
+          },
+          nb::arg("minimizer"), nb::arg("damping") = 0.0f, nb::keep_alive<1, 2>(),
+          "The gradient of an AugmentedLagrangianMinimizer's solutions (bounds and constraints).")
+      .def(
+          "initialize",
+          [](cunls::SolutionGradient &self, cunls::CudaStream &stream,
+             const cunls::Problem &problem) {
+            nb::gil_scoped_release release;
+            DeviceScope scope(problem.Device());
+            self.Initialize(stream.GetStream(), problem);
+          },
+          nb::arg("stream"), nb::arg("problem"), nb::keep_alive<1, 3>(),
+          "Set up for problem (the one the minimizer solves): sizes every buffer, "
+          "solution_cotangents start at zero. Call again when the structure changes. Allocates "
+          "and synchronizes the stream.")
+      .def(
+          "backward",
+          [](cunls::SolutionGradient &self, cunls::CudaStream &stream,
+             const cunls::Problem &problem) {
+            nb::gil_scoped_release release;
+            DeviceScope scope(problem.Device());
+            return self.Backward(stream.GetStream(), problem);
+          },
+          nb::arg("stream"), nb::arg("problem"),
+          "Gradients of the last minimize(problem)'s solution: reads solution_cotangents, writes "
+          "residual_cotangents and constant_state_gradients. Allocates nothing; with "
+          "base_options.real_time reads nothing back (capturable). Returns a BackwardSummary. "
+          "Raises ValueError if problem is not the one of initialize() and of the minimizer's "
+          "last solve.")
+      .def(
+          "solution_cotangents",
+          [](cunls::SolutionGradient &self, size_t k) {
+            const cunls::Problem &problem = SetUpProblem(self);
+            const auto &batch = StateBatchAt(problem, k);
+            return View(self.SolutionCotangents(k), batch.NumActiveStates(), batch.TangentSize(),
+                        problem, nb::find(&self));
+          },
+          nb::arg("k"),
+          "dL/dx* of state batch k for the next backward(): a writable CUDA array (DLPack) of "
+          "num_active_states x tangent_size floats owned by this object (tangent rows; rows of "
+          "constant states are ignored).")
+      .def(
+          "residual_cotangents",
+          [](cunls::SolutionGradient &self, size_t i) {
+            const cunls::Problem &problem = SetUpProblem(self);
+            const auto &batch = FactorBatchAt(problem, i);
+            return View(self.ResidualCotangents(i), batch.NumActiveFactors(), batch.ResidualsSize(),
+                        problem, nb::find(&self));
+          },
+          nb::arg("i"),
+          "After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of "
+          "num_active_factors x residuals_size floats owned by this object.")
+      .def(
+          "constant_state_gradients",
+          [](cunls::SolutionGradient &self, size_t k) {
+            const cunls::Problem &problem = SetUpProblem(self);
+            const auto &batch = StateBatchAt(problem, k);
+            return View(self.ConstantStateGradients(k), batch.NumActiveStates(),
+                        batch.TangentSize(), problem, nb::find(&self));
+          },
+          nb::arg("k"),
+          "After backward(): dL/d(state) of state batch k's constant states, a CUDA array "
+          "(DLPack) of num_active_states x tangent_size floats owned by this object (free rows "
+          "are 0).");
 }

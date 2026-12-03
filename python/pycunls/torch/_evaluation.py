@@ -38,40 +38,45 @@ from ._factors import Factor, FactorSpec
 
 class Linearizer:
     """Residuals and Jacobians of a :class:`Factor` on gathered states (``[n, *shape]`` per
-    read slot) and data rows."""
+    read slot) and data rows.
+
+    ``residual`` and ``linearize`` are closures over the factor, not methods: a compiled bound
+    method would make the linearizer a reference cycle, freed by the garbage collector at an
+    arbitrary time (possibly inside a user's CUDA graph capture, which a free invalidates)."""
 
     def __init__(self, factor: Factor, spec: FactorSpec, compile: bool):
-        self.factor, self.spec = factor, spec
-        self._slots = [spec.slots[k] for k in spec.reads]
+        self._slots = slots = [spec.slots[k] for k in spec.reads]
         self._basis: Dict[Tuple[int, torch.device], List[torch.Tensor]] = {}
-        residual, linearize = self._residual, self._linearize
+        reverse = spec.mode == "reverse"
+
+        def residual(states: List[torch.Tensor], data: List[torch.Tensor]) -> torch.Tensor:
+            return factor.residual(*states, *data)
+
+        def linearize(states: List[torch.Tensor], data: List[torch.Tensor],
+                      basis: List[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+            """(r [n, m], J [n, m, read columns]): J by AD of r(x ⊞ δ) at δ = 0."""
+            def f(*deltas):
+                moved = [s.plus(x, d) for s, x, d in zip(slots, states, deltas)]
+                return factor.residual(*moved, *data)
+
+            zeros = [x.new_zeros(x.shape[0], s.tangent) for s, x in zip(slots, states)]
+            if reverse:                           # one VJP per row (items are independent)
+                r, vjp = torch.func.vjp(f, *zeros)
+                m = r.shape[1]
+                rows = torch.eye(m, dtype=r.dtype, device=r.device)[:, None, :].expand(
+                    m, r.shape[0], m)
+                return r, torch.cat(torch.func.vmap(vjp)(rows), -1).permute(1, 0, 2)
+            r = f(*zeros)                         # one JVP per column
+
+            def column(*tangents):
+                return torch.func.jvp(f, tuple(zeros), tangents)[1]
+
+            return r, torch.func.vmap(column)(*basis).permute(1, 2, 0)
+
         if compile:
             residual = torch.compile(residual, dynamic=False)
             linearize = torch.compile(linearize, dynamic=False)
         self.residual, self.linearize = residual, linearize
-
-    def _residual(self, states: List[torch.Tensor], data: List[torch.Tensor]) -> torch.Tensor:
-        return self.factor.residual(*states, *data)
-
-    def _linearize(self, states: List[torch.Tensor], data: List[torch.Tensor],
-                   basis: List[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(r [n, m], J [n, m, read columns]): J by AD of r(x ⊞ δ) at δ = 0."""
-        def f(*deltas):
-            moved = [s.plus(x, d) for s, x, d in zip(self._slots, states, deltas)]
-            return self.factor.residual(*moved, *data)
-
-        zeros = [x.new_zeros(x.shape[0], s.tangent) for s, x in zip(self._slots, states)]
-        if self.spec.mode == "reverse":       # one VJP per row (items are independent)
-            r, vjp = torch.func.vjp(f, *zeros)
-            m = r.shape[1]
-            rows = torch.eye(m, dtype=r.dtype, device=r.device)[:, None, :].expand(m, r.shape[0], m)
-            return r, torch.cat(torch.func.vmap(vjp)(rows), -1).permute(1, 0, 2)
-        r = f(*zeros)                         # one JVP per column
-
-        def column(*tangents):
-            return torch.func.jvp(f, tuple(zeros), tangents)[1]
-
-        return r, torch.func.vmap(column)(*basis).permute(1, 2, 0)
 
     def basis(self, n: int, device) -> List[torch.Tensor]:
         """Forward mode: per read slot ``[J, n, T]``, the tangent of every read column."""
@@ -97,7 +102,8 @@ def _gather_kernel(pointers: wp.array2d(dtype=wp.uint64), slot: int,
 
 
 class _CallSite:
-    """One evaluation site: cuNLS's buffers for it as PyTorch views, and its work."""
+    """One evaluation site: cuNLS's buffers for it as PyTorch views, and its work. It does not
+    hold its batch (no reference cycle: see :class:`Linearizer`)."""
 
     def __init__(self, batch: "TorchFactorBatch", res_ptr: int, jac_ptr: int, sp_ptr: int,
                  ids_ptr: int, n: int):
@@ -107,7 +113,7 @@ class _CallSite:
         def view(ptr, dtype, shape):
             return wp.array(ptr=ptr, dtype=dtype, shape=shape, device=wd, copy=False)
 
-        self.batch, self.raw, self.n = batch, (res_ptr, jac_ptr, sp_ptr, ids_ptr), n
+        self.raw, self.n = (res_ptr, jac_ptr, sp_ptr, ids_ptr), n
         self.res = wp.to_torch(view(res_ptr, wp.float32, (n, spec.residual_size)))
         self.jac = (wp.to_torch(view(jac_ptr, wp.float32, (n, spec.residual_size,
                                                           sum(s.tangent for s in spec.slots))))
@@ -119,9 +125,9 @@ class _CallSite:
                        for k in spec.reads]
         self.columns = torch.as_tensor(spec.read_columns, device=device)
 
-    def run(self) -> None:
+    def run(self, batch: "TorchFactorBatch") -> None:
         """Evaluates on the current stream: the built-in base (if any), then the PyTorch part."""
-        batch, spec = self.batch, self.batch.spec
+        spec = batch.spec
         stream = torch.cuda.current_stream().cuda_stream
         res_ptr, jac_ptr, sp_ptr, ids_ptr = self.raw
         if batch.base is not None:
@@ -171,7 +177,7 @@ class TorchFactorBatch(_core.CustomFactorBatch):
         stream = torch.cuda.ExternalStream(stream_handle, device=self.device)
         with torch.cuda.stream(stream), torch.no_grad():
             if not self.record or torch.cuda.is_current_stream_capturing():
-                site.run()                    # direct (or into the user's capture)
+                site.run(self)                # direct (or into the user's capture)
             else:
                 self._record(key, site, stream)
         return True
@@ -180,10 +186,10 @@ class TorchFactorBatch(_core.CustomFactorBatch):
         """Records the site's work as a CUDA graph (after one warm-up run: lazy initialization
         and compilation stay out of the graph), runs it, and hands it to C++: later evaluations
         at this site launch it without calling Python."""
-        site.run()
+        site.run(self)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            site.run()
+            site.run(self)
         self._graphs[key] = graph
         self.register_graph(key[0], key[1], key[2], key[3], key[4], graph.raw_cuda_graph_exec())
 

@@ -33,7 +33,8 @@ disagree strongly at the solution.
 * **Constraints**: differentiated through their augmented-Lagrangian rows at the final multipliers
   and penalties, the KKT sensitivity up to O(1/penalty).
 * **Gauge freedom**: the gradient of a gauge-invariant loss is exact; otherwise hold a state
-  constant, or set ``MinimizerOptions.backward_damping``.
+  constant, or set a damping (``SolutionGradient(minimizer, damping=...)``, ``SolveLayer(...,
+  backward_damping=...)``).
 
 PyTorch: a solve as a layer
 ---------------------------
@@ -71,17 +72,28 @@ other arguments are its data. A hybrid factor adds a PyTorch correction to a bui
 C++ and the low-level Python API
 --------------------------------
 
-``Minimizer::Backward(stream, problem)`` (Python ``backward(stream, problem)``, on every minimizer
-and on :class:`pycunls.AugmentedLagrangianMinimizer`) differentiates the last solve:
+:class:`pycunls.SolutionGradient` (C++ ``cunls::SolutionGradient``) differentiates the solutions
+of one minimizer (any :class:`pycunls.Minimizer`, or a :class:`pycunls.AugmentedLagrangianMinimizer`);
+the minimizer itself knows nothing about gradients:
 
-1. Write ``dL/dx*`` into ``SolutionCotangents(k)`` (Python ``solution_cotangents(problem, k)``,
-   a CUDA array), one row per state in tangent coordinates.
-2. Call ``Backward``. It returns a :class:`pycunls.BackwardSummary`: the worst
+.. code-block:: python
+
+   gradient = pycunls.SolutionGradient(minimizer)           # damping=0.0: the exact gradient
+   minimizer.minimize(stream, problem)
+   gradient.initialize(stream, problem)                     # once per structure: sizes buffers
+   torch.from_dlpack(gradient.solution_cotangents(0)).copy_(dL_dx)   # dL/dx*, tangent rows
+   summary = gradient.backward(stream, problem)             # one linear solve
+   rbar = torch.from_dlpack(gradient.residual_cotangents(0))         # dL/dr of factor batch 0
+
+1. Write ``dL/dx*`` into ``solution_cotangents(k)`` (C++ ``SolutionCotangents(k)``), a CUDA
+   array with one row per state in tangent coordinates.
+2. Call ``backward``. It returns a :class:`pycunls.BackwardSummary`: the worst
    :class:`pycunls.BackwardStatus` over the subproblems (``Ok``, ``NoFreeStates``,
    ``NotConverged``, ``SingularSystem``) and a message with the fix.
-3. Read ``ResidualCotangents(i)``: ``dL/dr`` of every factor's raw residuals. The gradient of any
-   input ``z`` of a factor is ``(∂r/∂z)ᵀ r̄``. Read ``ConstantStateGradients(k)`` for the constant
-   states.
+3. Read ``residual_cotangents(i)``: ``dL/dr`` of every factor's raw residuals. The gradient of any
+   input ``z`` of a factor is ``(∂r/∂z)ᵀ r̄``. Read ``constant_state_gradients(k)`` for the
+   constant states.
 
-The buffers belong to the minimizer and are sized by ``Initialize``: a backward pass allocates
-nothing and, with ``real_time``, reads nothing back, so it can be captured in a CUDA graph.
+The buffers belong to the ``SolutionGradient`` and are sized by ``initialize``: a backward pass
+allocates nothing and, with ``real_time``, reads nothing back, so it can be captured in a CUDA
+graph.

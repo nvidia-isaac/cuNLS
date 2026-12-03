@@ -186,15 +186,6 @@ class MinimizerOptions:
     def max_num_iterations(self, arg: int, /) -> None: ...
 
     @property
-    def backward_damping(self) -> float:
-        """
-        mu of backward()'s system (H + mu diag H) lambda = xbar: 0 (default) gives the exact implicit gradient, a small positive value a gradient for problems with a gauge freedom (at the cost of a bias).
-        """
-
-    @backward_damping.setter
-    def backward_damping(self, arg: float, /) -> None: ...
-
-    @property
     def real_time(self) -> bool:
         """
         Fixed budget without host synchronization: exactly max_num_iterations iterations, each with exactly max_line_search_steps line-search evaluations; the summary has NaN costs and TerminationReason.NotDetermined. The structure setup synchronizes; with reuse_structure, calls on a structure initialize() (or an earlier call) set up can be captured in a CUDA graph. In AugmentedLagrangianMinimizerOptions.base_options it makes the whole augmented Lagrangian call real time. Needs disable_safety_checks (the default): the safety checks read solver failures back. Default: False.
@@ -2406,7 +2397,7 @@ class BackwardStatus(enum.IntEnum):
     """
 
 class BackwardSummary:
-    """Result of Minimizer.backward."""
+    """Result of SolutionGradient.backward."""
 
     @property
     def status(self) -> BackwardStatus:
@@ -2450,26 +2441,6 @@ class Minimizer:
     def options(self) -> MinimizerOptions:
         """
         Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options with max_consecutive_rejected_steps widened by the damping's escalation room).
-        """
-
-    def backward(self, stream: CudaStream, problem: Problem) -> BackwardSummary:
-        """
-        Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit differentiation: write dL/dx* into solution_cotangents(problem, k) first; afterwards residual_cotangents(problem, i) holds dL/dr of every factor's raw residuals (a constraint batch's: of its constraint values) and constant_state_gradients(problem, k) the gradients of the constant states. The input z of a factor then has the gradient (dr/dz)^T rbar. Robust losses: the robust weights are frozen at the solution. Returns a BackwardSummary. Damping: MinimizerOptions.backward_damping.
-        """
-
-    def solution_cotangents(self, problem: Problem, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
-        """
-        dL/dx* of state batch k for the next backward(): a writable CUDA array (DLPack) of num_active_states x tangent_size floats owned by the minimizer (tangent rows; rows of constant states are ignored).
-        """
-
-    def residual_cotangents(self, problem: Problem, i: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
-        """
-        After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of num_active_factors x residuals_size floats owned by the minimizer.
-        """
-
-    def constant_state_gradients(self, problem: Problem, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
-        """
-        After backward(): dL/d(state) of state batch k's constant states, a CUDA array (DLPack) of num_active_states x tangent_size floats owned by the minimizer (free rows are 0).
         """
 
 class GaussNewtonMinimizer(Minimizer):
@@ -2693,24 +2664,46 @@ class AugmentedLagrangianMinimizer:
         The TerminationReason value of every subproblem's last inner solve in the last minimize() call (Problem.set_problem_partition), as a numpy int array.
         """
 
+class SolutionGradient:
+    """
+    Gradients of a loss L(x*) on a minimizer's solution x* with respect to the problem's inputs, by implicit differentiation (one linear solve with the minimizer's system). After minimizer.minimize(stream, problem): initialize(stream, problem) once per structure, write dL/dx* into solution_cotangents(k), call backward(stream, problem), then read residual_cotangents(i) (dL/dr of every factor's raw residuals; the input z of a factor has the gradient (dr/dz)^T rbar) and constant_state_gradients(k). Robust losses: the robust weights are frozen at the solution. AugmentedLagrangianMinimizer: active bounds have zero sensitivity; constraint batches get the cotangent of their constraint values. The minimizer must outlive this object (it is kept alive).
+    """
+
+    @overload
+    def __init__(self, minimizer: Minimizer, damping: float = 0.0) -> None:
+        """
+        The gradient of a GaussNewtonMinimizer's or LevenbergMarquardtMinimizer's solutions. damping: mu of the system (H + mu diag H) lambda = xbar; 0 (default) gives the exact gradient, a small positive value a gradient for problems with a gauge freedom no constant state fixes (at the cost of a bias).
+        """
+
+    @overload
+    def __init__(self, minimizer: AugmentedLagrangianMinimizer, damping: float = 0.0) -> None:
+        """
+        The gradient of an AugmentedLagrangianMinimizer's solutions (bounds and constraints).
+        """
+
+    def initialize(self, stream: CudaStream, problem: Problem) -> None:
+        """
+        Set up for problem (the one the minimizer solves): sizes every buffer, solution_cotangents start at zero. Call again when the structure changes. Allocates and synchronizes the stream.
+        """
+
     def backward(self, stream: CudaStream, problem: Problem) -> BackwardSummary:
         """
-        Gradients of a loss L(x*) on the last minimize(problem)'s solution, by implicit differentiation: write dL/dx* into solution_cotangents(problem, k) first; afterwards residual_cotangents(problem, i) holds dL/dr of every factor's raw residuals (a constraint batch's: of its constraint values) and constant_state_gradients(problem, k) the gradients of the constant states. The input z of a factor then has the gradient (dr/dz)^T rbar. Robust losses: the robust weights are frozen at the solution. Returns a BackwardSummary. Damping: MinimizerOptions.backward_damping.
+        Gradients of the last minimize(problem)'s solution: reads solution_cotangents, writes residual_cotangents and constant_state_gradients. Allocates nothing; with base_options.real_time reads nothing back (capturable). Returns a BackwardSummary. Raises ValueError if problem is not the one of initialize() and of the minimizer's last solve.
         """
 
-    def solution_cotangents(self, problem: Problem, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+    def solution_cotangents(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
         """
-        dL/dx* of state batch k for the next backward(): a writable CUDA array (DLPack) of num_active_states x tangent_size floats owned by the minimizer (tangent rows; rows of constant states are ignored).
-        """
-
-    def residual_cotangents(self, problem: Problem, i: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
-        """
-        After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of num_active_factors x residuals_size floats owned by the minimizer.
+        dL/dx* of state batch k for the next backward(): a writable CUDA array (DLPack) of num_active_states x tangent_size floats owned by this object (tangent rows; rows of constant states are ignored).
         """
 
-    def constant_state_gradients(self, problem: Problem, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+    def residual_cotangents(self, i: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
         """
-        After backward(): dL/d(state) of state batch k's constant states, a CUDA array (DLPack) of num_active_states x tangent_size floats owned by the minimizer (free rows are 0).
+        After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of num_active_factors x residuals_size floats owned by this object.
+        """
+
+    def constant_state_gradients(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        After backward(): dL/d(state) of state batch k's constant states, a CUDA array (DLPack) of num_active_states x tangent_size floats owned by this object (free rows are 0).
         """
 
 class Problem:

@@ -165,7 +165,7 @@ class ResidualBatch {
    * @brief Maps cotangents of the loss-scaled residuals (the rows Evaluate()
    * returns) to cotangents of the raw residuals: r̄_raw = C r̄ per factor, with
    * C the correction Evaluate() applies to each Jacobian column (the Triggs
-   * correction, symmetric). Used by Minimizer::Backward. Without a loss
+   * correction, symmetric). Used by SolutionGradient::Backward. Without a loss
    * function C = I and nothing is done.
    *
    * @param stream CUDA stream.

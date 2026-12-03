@@ -16,6 +16,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -23,7 +24,8 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/factor/constraint_factor_batch.h"
-#include "cunls/minimizer/backward/implicit_gradient.h"
+#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/backward/solution_gradient.h"
 #include "cunls/minimizer/linearization/sparse_matrix.h"
 #include "cunls/minimizer/minimizer.h"
 #include "cunls/minimizer/problem/residual_batch.h"
@@ -45,7 +47,6 @@ const char *ToString(BackwardStatus status) {
   return "Unknown";
 }
 
-namespace internal {
 namespace {
 
 constexpr int kThreads = 256;
@@ -210,7 +211,7 @@ std::string Describe(const BackwardSummary &summary) {
     out << " " << count(BackwardStatus::kSingularSystem)
         << " have a singular system at the solution, so their gradients are zero (a gauge "
            "freedom or an unconstrained state; fix: hold a state constant, add a prior, or set "
-           "MinimizerOptions::backward_damping > 0);";
+           "SolutionGradientOptions::damping > 0);";
   }
   std::string text = out.str();
   text.back() = '.';
@@ -219,19 +220,32 @@ std::string Describe(const BackwardSummary &summary) {
 
 }  // namespace
 
-void ImplicitGradient::SetUp(cudaStream_t stream, const Problem &problem,
-                             const ProblemPartition &partition, size_t num_columns) {
+SolutionGradient::SolutionGradient(Minimizer &minimizer, const SolutionGradientOptions &options)
+    : linearize_([&minimizer](cudaStream_t stream, const Problem &problem) {
+        return internal::LinearizeAtSolution(minimizer, stream, problem, {});
+      }),
+      options_(options) {}
+
+SolutionGradient::SolutionGradient(AugmentedLagrangianMinimizer &minimizer,
+                                   const SolutionGradientOptions &options)
+    : linearize_([&minimizer](cudaStream_t stream, const Problem &problem) {
+        return internal::LinearizeAtSolution(minimizer, stream, problem);
+      }),
+      options_(options) {}
+
+void SolutionGradient::Initialize(cudaStream_t stream, const Problem &problem) {
   const auto &state_batches = problem.GetStateBatches();
   if (state_batches.size() > static_cast<size_t>(kMaxBatches)) {
-    throw std::invalid_argument("Minimizer::Initialize: the backward pass supports at most " +
-                                std::to_string(kMaxBatches) + " state batches (got " +
+    throw std::invalid_argument("SolutionGradient::Initialize: at most " +
+                                std::to_string(kMaxBatches) + " state batches are supported (got " +
                                 std::to_string(state_batches.size()) +
                                 "). Fix: merge state batches of the same type.");
   }
+  problem_ = nullptr;  // set up only once the setup below completes
   column_offsets_.resize(state_batches.size());
   solution_cotangents_.resize(state_batches.size());
   constant_gradients_.resize(state_batches.size());
-  int first_column = 0;
+  int num_columns = 0;
   for (size_t k = 0; k < state_batches.size(); ++k) {
     const StateBatch *batch = state_batches[k];
     const size_t floats = batch->NumActiveStates() * batch->TangentSize();
@@ -239,9 +253,9 @@ void ImplicitGradient::SetUp(cudaStream_t stream, const Problem &problem,
     constant_gradients_[k].resize(floats);
     THROW_ON_CUDA_ERROR(
         cudaMemsetAsync(solution_cotangents_[k].data(), 0, floats * sizeof(float), stream));
-    ComputeStateColumnOffsets(stream, first_column, batch, column_offsets_[k]);
-    first_column += static_cast<int>((batch->NumActiveStates() - batch->NumConstStates()) *
-                                     batch->TangentSize());
+    ComputeStateColumnOffsets(stream, num_columns, batch, column_offsets_[k]);
+    num_columns += static_cast<int>((batch->NumActiveStates() - batch->NumConstStates()) *
+                                    batch->TangentSize());
   }
   size_t raw = 0, workspace = 0;
   const auto &residual_batches = problem.GetResidualBatches();
@@ -250,26 +264,59 @@ void ImplicitGradient::SetUp(cudaStream_t stream, const Problem &problem,
     const FactorBatch *fb = residual_batches[i].GetFactorBatch();
     residual_cotangents_[i].resize(fb->NumActiveFactors() * fb->ResidualsSize());
     if (fb->StateSizes().size() > static_cast<size_t>(kMaxSlots)) {
-      throw std::invalid_argument(
-          "Minimizer::Initialize: the backward pass supports factors of at most " +
-          std::to_string(kMaxSlots) + " state slots (got " +
-          std::to_string(fb->StateSizes().size()) + ").");
+      throw std::invalid_argument("SolutionGradient::Initialize: factors of at most " +
+                                  std::to_string(kMaxSlots) + " state slots are supported (got " +
+                                  std::to_string(fb->StateSizes().size()) + ").");
     }
     raw = std::max(raw, fb->NumActiveFactors() * fb->ResidualsSize());
     workspace = std::max(workspace, ResidualBatchWorkspaceNumFloats(fb->NumActiveFactors()));
   }
   raw_residuals_.resize(raw);
   workspace_.resize(workspace);
-  const size_t num_problems = partition.NumProblems();
+  const size_t num_problems = problem.NumProblems();
   lambda_squared_.resize(num_problems);
   status_.resize(num_problems);
   h_status_.resize(num_problems);
-  damping_.resize(num_columns);
+  damping_.resize(static_cast<size_t>(num_columns));
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  problem_ = &problem;
 }
 
-void ImplicitGradient::Solve(cudaStream_t stream, float damping, LinearSystem &system,
-                             const dvector<float> *column_scale, ProblemPartition &partition,
-                             const int *termination, dvector<float> &rhs, dvector<float> &lambda) {
+BackwardSummary SolutionGradient::Backward(cudaStream_t stream, const Problem &problem) {
+  const auto start = std::chrono::steady_clock::now();
+  if (problem_ != &problem) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the problem is not the one of Initialize() (got another "
+        "problem, expected the one set up). Fix: call Initialize(stream, problem) first.");
+  }
+  internal::SolutionLinearization at = linearize_(stream, problem);
+  BackwardSummary summary;
+  if (at.no_free_states) {
+    summary.status = BackwardStatus::kNoFreeStates;
+    summary.num_problems_by_status.assign(kNumBackwardStatuses, 0);
+    summary.num_problems_by_status[static_cast<int>(BackwardStatus::kNoFreeStates)] =
+        problem.NumProblems();
+    summary.message = "Nothing to differentiate: every state is constant.";
+  } else {
+    if (at.rhs->size() != damping_.size()) {
+      throw std::invalid_argument(
+          "SolutionGradient::Backward: the problem's free states changed since Initialize() (got " +
+          std::to_string(at.rhs->size()) + " free columns, expected " +
+          std::to_string(damping_.size()) + "). Fix: call Initialize(stream, problem) again.");
+    }
+    Solve(stream, at);
+    Propagate(stream, problem, at);
+    summary = Summarize(stream, at.real_time);
+  }
+  summary.time_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  return summary;
+}
+
+void SolutionGradient::Solve(cudaStream_t stream, internal::SolutionLinearization &at) {
+  LinearSystem &system = *at.system;
+  dvector<float> &rhs = *at.rhs;
+  dvector<float> &lambda = *at.step;
   // rhs = S x̄ over the free columns, zero where the system's mask holds a column.
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(rhs.data(), 0, rhs.size() * sizeof(float), stream));
   for (size_t k = 0; k < solution_cotangents_.size(); ++k) {
@@ -281,38 +328,39 @@ void ImplicitGradient::Solve(cudaStream_t stream, float damping, LinearSystem &s
         solution_cotangents_[k].data(), rhs.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
-  if (column_scale != nullptr) {
-    ElementwiseMultiplyInPlace(stream, rhs.data(), column_scale->data(), rhs.size());
+  if (at.column_scale != nullptr) {
+    ElementwiseMultiplyInPlace(stream, rhs.data(), at.column_scale->data(), rhs.size());
   }
   if (const dvector<float> *mask = system.Mask()) {
     ElementwiseMultiplyInPlace(stream, rhs.data(), mask->data(), rhs.size());
   }
   system.SetDamping(nullptr);
-  if (damping > 0.f) {
+  if (options_.damping > 0.f) {
     system.ExtractScaledHessianDiagonal(stream, damping_);
-    ScaleKernel<<<Blocks(damping_.size()), kThreads, 0, stream>>>(damping_.size(), damping,
+    ScaleKernel<<<Blocks(damping_.size()), kThreads, 0, stream>>>(damping_.size(), options_.damping,
                                                                   damping_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     system.SetDamping(&damping_);
   }
   system.SetRowActivity(nullptr);
   const bool solved = system.Solve(stream, rhs, lambda);
-  if (column_scale != nullptr) {
-    ElementwiseMultiplyInPlace(stream, lambda.data(), column_scale->data(), lambda.size());
+  if (at.column_scale != nullptr) {
+    ElementwiseMultiplyInPlace(stream, lambda.data(), at.column_scale->data(), lambda.size());
   }
+  ProblemPartition &partition = *at.partition;
   partition.SumRows(stream, lambda.data(), nullptr, nullptr, lambda_squared_.data());
   const int num_problems = static_cast<int>(status_.size());
-  StatusKernel<<<Blocks(num_problems), kThreads, 0, stream>>>(
-      num_problems, termination, lambda_squared_.data(), solved ? 0 : 1, status_.data());
+  StatusKernel<<<Blocks(num_problems), kThreads, 0, stream>>>(num_problems, partition.Termination(),
+                                                              lambda_squared_.data(),
+                                                              solved ? 0 : 1, status_.data());
   ZeroSingularRowsKernel<<<Blocks(lambda.size()), kThreads, 0, stream>>>(
       lambda.size(), partition.RowProblem(), status_.data(), lambda.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
-void ImplicitGradient::Propagate(cudaStream_t stream, const Problem &problem,
-                                 const MinimizerState &state, const LinearSystem &system,
-                                 const float *jacobians, const std::vector<bool> &analytic,
-                                 const dvector<float> &lambda) {
+void SolutionGradient::Propagate(cudaStream_t stream, const Problem &problem,
+                                 const internal::SolutionLinearization &at) {
+  const MinimizerState &state = *at.state;
   const auto &state_batches = problem.GetStateBatches();
   BatchTable table{};
   table.num_batches = static_cast<int>(state_batches.size());
@@ -325,6 +373,7 @@ void ImplicitGradient::Propagate(cudaStream_t stream, const Problem &problem,
                       static_cast<int>(state_batches[k]->AmbientSize()), column_offsets_[k].data(),
                       gradient.data()};
   }
+  const float *jacobians = at.jacobians;
   const auto &residual_batches = problem.GetResidualBatches();
   for (size_t i = 0; i < residual_batches.size(); ++i) {
     const ResidualBatch &rb = residual_batches[i];
@@ -338,9 +387,9 @@ void ImplicitGradient::Propagate(cudaStream_t stream, const Problem &problem,
     float *rbar = residual_cotangents_[i].data();
     float *const *pointers = state.GetStatePointers()[i].data();
     if (n > 0) {
-      const int *order = analytic[i] ? system.EvaluationOrder(i) : nullptr;
+      const int *order = at.analytic[i] ? at.system->EvaluationOrder(i) : nullptr;
       ItemGradientKernel<<<Blocks(n), kThreads, 0, stream>>>(
-          n, m, num_columns, order, pointers, slots, table, lambda.data(), jacobians, rbar);
+          n, m, num_columns, order, pointers, slots, table, at.step->data(), jacobians, rbar);
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       // r̄ of the rows the system holds -> r̄ of the batch's raw residuals.
       if (const auto *con = dynamic_cast<const ConstraintFactorBatchBase *>(&fb)) {
@@ -354,17 +403,17 @@ void ImplicitGradient::Propagate(cudaStream_t stream, const Problem &problem,
   }
 }
 
-float *ImplicitGradient::SolutionCotangents(size_t k) { return solution_cotangents_.at(k).data(); }
+float *SolutionGradient::SolutionCotangents(size_t k) { return solution_cotangents_.at(k).data(); }
 
-const float *ImplicitGradient::ConstantStateGradients(size_t k) const {
+const float *SolutionGradient::ConstantStateGradients(size_t k) const {
   return constant_gradients_.at(k).data();
 }
 
-const float *ImplicitGradient::ResidualCotangents(size_t i) const {
+const float *SolutionGradient::ResidualCotangents(size_t i) const {
   return residual_cotangents_.at(i).data();
 }
 
-BackwardSummary ImplicitGradient::Summarize(cudaStream_t stream, bool real_time) {
+BackwardSummary SolutionGradient::Summarize(cudaStream_t stream, bool real_time) {
   BackwardSummary summary;
   if (real_time) {
     summary.message = "Real-time backward pass: statuses were not read back.";
@@ -384,5 +433,4 @@ BackwardSummary ImplicitGradient::Summarize(cudaStream_t stream, bool real_time)
   return summary;
 }
 
-}  // namespace internal
 }  // namespace cunls
