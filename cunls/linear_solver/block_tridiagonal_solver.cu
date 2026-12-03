@@ -104,9 +104,8 @@ __host__ __device__ constexpr int MaxWarpsPerBlock() {
 template <int M, int kWarps>
 __global__ void __launch_bounds__(kWarp *kWarps)
     block_tridiagonal_kernel(int num_problems, int num_stages, const int *__restrict__ stage_sizes,
-                             const float *source, StageModifications mods, float *blocks,
-                             size_t c_offset, float *__restrict__ vectors,
-                             int *__restrict__ num_singular) {
+                             float *__restrict__ blocks, size_t c_offset,
+                             float *__restrict__ vectors, int *__restrict__ num_singular) {
   constexpr int LD = M + 1;            // rows read one per lane: conflict free
   constexpr int LW = (M + 3) / 4 * 4;  // rows read by every lane (broadcast, float4)
   constexpr int MM = M * M;
@@ -115,8 +114,7 @@ __global__ void __launch_bounds__(kWarp *kWarps)
   __shared__ float Cbuf_all[kWarps][2][M * LD];            // C_k, then W_{k+1}
   __shared__ __align__(16) float Wsh_all[kWarps][M * LW];  // rows of W (W_k, then W_{k+1})
   __shared__ float bbuf_all[kWarps][2][kWarp];
-  __shared__ float damping_all[kWarps][2][kWarp];  // damping of stage k (prefetched with it)
-  __shared__ int size_buf_all[kWarps][2][2];       // sizes of stages k and k + 1
+  __shared__ int size_buf_all[kWarps][2][2];  // sizes of stages k and k + 1
 
   const int warp = threadIdx.x / kWarp;
   const int p = blockIdx.x * kWarps + warp;
@@ -126,39 +124,19 @@ __global__ void __launch_bounds__(kWarp *kWarps)
   auto &Cbuf = Cbuf_all[warp];
   float *Wsh = Wsh_all[warp];
   auto &bbuf = bbuf_all[warp];
-  auto &damping_buf = damping_all[warp];
   auto &size_buf = size_buf_all[warp];
   const int row = lane < M ? lane : 0;  // lanes past M read row 0 and never write
   const int K = num_stages;
   float *D = blocks + static_cast<size_t>(p) * K * MM;
   float *C = blocks + c_offset + static_cast<size_t>(p) * K * MM;
-  // The forward pass reads the matrix from `source` (the blocks themselves, or
-  // the caller's unmodified H) and applies `mods` as it loads each stage.
-  const float *Dsrc = source + static_cast<size_t>(p) * K * MM;
-  const float *Csrc = source + c_offset + static_cast<size_t>(p) * K * MM;
-  const bool modified = mods.scale != nullptr || mods.damping != nullptr || mods.mask != nullptr;
-  const bool damping_only =
-      mods.damping != nullptr && mods.scale == nullptr && mods.mask == nullptr;
-  // Lane i: stage k's row i modifications (scale, damping, mask).
-  auto load_mods = [&](int k, float &scale, float &damping, float &mask) {
-    const size_t slot = (static_cast<size_t>(p) * K + k) * M + row;
-    scale = mods.scale != nullptr ? mods.scale[slot] : 1.f;
-    damping = mods.damping != nullptr ? mods.damping[slot] : 0.f;
-    mask = mods.mask != nullptr ? mods.mask[slot] : 1.f;
-  };
   float *b = vectors + static_cast<size_t>(p) * K * M;
   const int *sizes = stage_sizes + static_cast<size_t>(p) * K;
 
   auto prefetch = [&](int k) {
     const int buf = k & 1;
-    PrefetchBlock<M, LD>(Dbuf[buf], Dsrc + static_cast<size_t>(k) * MM, lane);
-    if (k + 1 < K) PrefetchBlock<M, LD>(Cbuf[buf], Csrc + static_cast<size_t>(k) * MM, lane);
+    PrefetchBlock<M, LD>(Dbuf[buf], D + static_cast<size_t>(k) * MM, lane);
+    if (k + 1 < K) PrefetchBlock<M, LD>(Cbuf[buf], C + static_cast<size_t>(k) * MM, lane);
     if (lane < M) __pipeline_memcpy_async(&bbuf[buf][lane], b + k * M + lane, sizeof(float));
-    if (damping_only && lane < M) {
-      __pipeline_memcpy_async(&damping_buf[buf][lane],
-                              mods.damping + (static_cast<size_t>(p) * K + k) * M + lane,
-                              sizeof(float));
-    }
     if (lane < 2 && k + lane < K) {
       __pipeline_memcpy_async(&size_buf[buf][lane], sizes + k + lane, sizeof(int));
     }
@@ -183,31 +161,6 @@ __global__ void __launch_bounds__(kWarp *kWarps)
     for (int c = 0; c < M; ++c) {
       s[c] = lane < size ? Ds[row * LD + c] : (c == lane ? 1.f : 0.f);
       c_row[c] = (k + 1 < K && lane < size && c < next_size) ? Cs[row * LD + c] : 0.f;
-    }
-    if (damping_only) {  // the common case (Levenberg-Marquardt): no shuffles
-      const float damping = lane < size ? damping_buf[buf][lane] : 0.f;
-#pragma unroll
-      for (int c = 0; c < M; ++c) {
-        if (c == lane) s[c] += damping;
-      }
-    } else if (modified) {  // S H S + damping on the diagonal; masked unknowns held
-      float scale, damping, mask, next_scale = 1.f, next_damping, next_mask = 1.f;
-      load_mods(k, scale, damping, mask);
-      if (k + 1 < K) load_mods(k + 1, next_scale, next_damping, next_mask);
-#pragma unroll
-      for (int c = 0; c < M; ++c) {
-        const float scale_c = __shfl_sync(kFull, scale, c);
-        const float mask_c = __shfl_sync(kFull, mask, c);
-        const float next_scale_c = __shfl_sync(kFull, next_scale, c);
-        const float next_mask_c = __shfl_sync(kFull, next_mask, c);
-        if (lane < size) {
-          float v = s[c] * scale * scale_c;
-          if (c == lane) v += damping;
-          if (mask == 0.f || mask_c == 0.f) v = c == lane ? (v > 0.f ? v : 1.f) : 0.f;
-          s[c] = v;
-          c_row[c] *= (mask == 0.f || next_mask_c == 0.f) ? 0.f : scale * next_scale_c;
-        }
-      }
     }
     __syncwarp();
     if (k + 1 < K) prefetch(k + 1);  // the other buffer: free since stage k - 1
@@ -341,8 +294,7 @@ __global__ void __launch_bounds__(kWarp *kWarps)
   }
 }
 
-using KernelPtr = void (*)(int, int, const int *, const float *, StageModifications, float *,
-                           size_t, float *, int *);
+using KernelPtr = void (*)(int, int, const int *, float *, size_t, float *, int *);
 
 template <int... Ms>
 constexpr std::array<KernelPtr, sizeof...(Ms)> MakeKernelTable(std::integer_sequence<int, Ms...>) {
@@ -448,18 +400,6 @@ void BlockTridiagonalSolver::ClearMatrixStorage(cudaStream_t stream) {
 
 bool BlockTridiagonalSolver::SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
                                                dvector<float> &result) {
-  return Run(stream, blocks_.data(), {}, rhs, result);
-}
-
-bool BlockTridiagonalSolver::SolveBlocks(cudaStream_t stream, const float *hessian,
-                                         const StageModifications &mods, const dvector<float> &rhs,
-                                         dvector<float> &result) {
-  return Run(stream, hessian, mods, rhs, result);
-}
-
-bool BlockTridiagonalSolver::Run(cudaStream_t stream, const float *source,
-                                 const StageModifications &mods, const dvector<float> &rhs,
-                                 dvector<float> &result) {
   if (rhs.size() != num_rows_ || result.size() != num_rows_) {
     return Fail("rhs / result size does not match the system the solver was initialized for");
   }
@@ -476,8 +416,8 @@ bool BlockTridiagonalSolver::Run(cudaStream_t stream, const float *source,
   const KernelPtr kernel = packed ? kPackedKernels[stage_size_ - 1] : kKernels[stage_size_ - 1];
   const unsigned grid = static_cast<unsigned>((num_problems_ + warps - 1) / warps);
   kernel<<<grid, kWarp * warps, 0, stream>>>(static_cast<int>(num_problems_), num_stages_,
-                                             stage_sizes_.data(), source, mods, blocks_.data(),
-                                             c_offset, vectors_.data(), num_singular_.data());
+                                             stage_sizes_.data(), blocks_.data(), c_offset,
+                                             vectors_.data(), num_singular_.data());
   scatter_solution_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(
       vectors_.data(), row_slot_.data(), num_rows_, result.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
