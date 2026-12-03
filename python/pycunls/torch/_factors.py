@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from .. import _pycunls_core as _core
-from ._lie import mm, se3_inverse, se3_log
+from ._lie import mm, se3_inverse, se3_log, so3_log
 from ._states import StateType
 
 
@@ -173,6 +173,26 @@ class VectorPrior(Builtin):
 
     def item_shapes(self, slots):
         return {"target": slots[0].shape}
+
+
+class SO3Prior(Builtin):
+    """Pulls an SO(3) rotation to ``target`` (``[3, 3]``): r = Log(targetᵀ R)."""
+
+    def __init__(self):
+        super().__init__(_core.SO3PriorFactorBatch, slots=("rotation",), data=("target",))
+
+    def item_shapes(self, slots):
+        return {"target": (3, 3)}
+
+
+class SO3Between(Builtin):
+    """Relates SO(3) rotations a and b by ``delta`` (``[3, 3]``): r = Log(aᵀ b delta)."""
+
+    def __init__(self):
+        super().__init__(_core.SO3BetweenFactorBatch, slots=("a", "b"), data=("delta",))
+
+    def item_shapes(self, slots):
+        return {"delta": (3, 3)}
 
 
 class PointToPoint(Builtin):
@@ -325,6 +345,8 @@ REFERENCE_RESIDUALS: Dict[str, Callable[..., torch.Tensor]] = {
     "SE3PriorFactorBatch": lambda X, Z: se3_log(mm(se3_inverse(Z), X)),
     # Delta = B⁻¹ A (the inverse relative pose); residual Log(Delta A⁻¹ B).
     "SE3BetweenFactorBatch": lambda A, B, D: se3_log(mm(D, mm(se3_inverse(A), B))),
+    "SO3PriorFactorBatch": lambda R, Z: so3_log(mm(Z.transpose(-1, -2), R)),
+    "SO3BetweenFactorBatch": lambda A, B, D: so3_log(mm(mm(A.transpose(-1, -2), B), D)),
     "PointToPointFactorBatch": lambda T, p, q: p - _transform(T, q),
     "PointToPlaneFactorBatch": lambda T, p, q, n: (n * (p - _transform(T, q))).sum(-1, True),
     "ReprojectionFactorBatch": lambda T, P, z: _project(T, P) - z,

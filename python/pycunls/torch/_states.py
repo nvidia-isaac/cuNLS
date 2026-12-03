@@ -152,29 +152,41 @@ def Vector(dim: int) -> StateType:
 
 
 class States:
-    """A named set of states of one problem instance, returned by
-    :meth:`pycunls.torch.Problem.add_state`. Index it like a tensor to connect factors:
-    ``pose[:-1]``, ``pose[1:]``, ``pose[0]``, ``pose[[0, 3]]`` or ``pose`` itself (all)."""
+    """A named set of states, returned by :meth:`pycunls.torch.Problem.add_state`. Index it
+    like a tensor to connect factors: ``pose[:-1]``, ``pose[1:]``, ``pose[0]``, ``pose[-1]``,
+    ``pose[[0, 3]]`` or ``pose`` itself (all). With per-instance counts the index applies to
+    every instance's own states (``pose[-1]``: each instance's last)."""
 
-    def __init__(self, name: str, kind: StateType, count: int):
-        self.name, self.kind, self.count = name, kind, count
+    def __init__(self, name: str, kind: StateType, counts: np.ndarray):
+        self.name, self.kind, self.counts = name, kind, counts
 
     def __getitem__(self, key) -> "StateRef":
-        return StateRef(self, np.arange(self.count)[_numpy_key(key)])
-
-    def __len__(self) -> int:
-        return self.count
+        return StateRef(self, _numpy_key(key))
 
     def __repr__(self) -> str:
-        return f"States({self.name!r}, {self.kind!r}, count={self.count})"
+        counts = sorted(set(self.counts.tolist()))
+        return f"States({self.name!r}, {self.kind!r}, count={counts[0] if len(counts) == 1 else counts})"
 
 
 class StateRef:
-    """Some states of a :class:`States`, one per factor (a single one is broadcast)."""
+    """Some states of a :class:`States`, one per factor (a single one is broadcast): an index
+    applied to each instance's states."""
 
-    def __init__(self, states: States, indices: Any):
-        self.states = states
-        self.indices = np.atleast_1d(np.asarray(indices, dtype=np.int64))
+    def __init__(self, states: States, key: Any):
+        self.states, self.key = states, key
+
+    def resolve(self, count: int) -> np.ndarray:
+        """The indices it selects among ``count`` states (an IndexError if out of range)."""
+        return np.atleast_1d(np.arange(count)[self.key]).astype(np.int64)
+
+    def key_repr(self) -> tuple:
+        """The index as a hashable description (part of the structure key)."""
+        k = self.key
+        if isinstance(k, slice):
+            return ("slice", k.start, k.stop, k.step)
+        if isinstance(k, (int, np.integer)):
+            return ("int", int(k))
+        return ("array", np.asarray(k).tobytes(), np.asarray(k).dtype.str)
 
 
 def _numpy_key(key):

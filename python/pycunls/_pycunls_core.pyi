@@ -836,7 +836,7 @@ class SO3BetweenFactorBatch(FactorBatch):
 
     SO3BetweenFactorBatch (factor)
       states: [SO3StateBatch, SO3StateBatch]
-      residual (3): Log(Delta * T_left^-1 * T_right)
+      residual (3): Log(T_left^-1 * T_right * Delta)
       deltas: Delta per factor: 3x3 rotation matrix, row-major
       relative: yes (needs an anchor: a constant state or a prior)
       use: Relative SO(3) measurement between two states (odometry, loop closures, pose graphs).

@@ -27,7 +27,7 @@ import torch
 from .. import _pycunls_core as _core
 from ._evaluation import Linearizer, TorchFactorBatch
 from ._factors import REFERENCE_RESIDUALS, Factor, FactorSpec, describe
-from ._problem import FactorSet, Problem, StateSet
+from ._problem import FactorSet, Problem, StateSet, flatten_padded
 
 
 @dataclasses.dataclass
@@ -57,10 +57,12 @@ class FactorBlock:
     data: List[torch.Tensor]                 # per data name: [total n, *item]
     weight: Optional[torch.Tensor]           # [total n] per-factor weights (weighted sets)
     pointers: torch.Tensor                   # [total n, slots] uint64 state addresses
-    raw: torch.Tensor                        # [total n, m] raw residuals (weight gradients)
+    raw: torch.Tensor                        # [total n, m] raw residuals at the solution
     evaluated: Any                           # the batch that evaluates (custom or built-in)
     spec: Optional[FactorSpec]               # PyTorch factors only
     reference: Optional[Callable]            # built-ins with data gradients (REFERENCE_RESIDUALS)
+    raw_jacobians: Optional[torch.Tensor] = None  # [total n, m, columns], when evaluated
+    rho: Optional[torch.Tensor] = None       # [total n, 3] ρ, ρ', ρ'' of a robust loss
 
     @property
     def module(self) -> Optional[Factor]:
@@ -95,16 +97,15 @@ class Structure:
         self.value_shapes = [tuple(v.shape) for v in values]
         data = self._per_set(values[len(self.states):])
         for k, f in enumerate(problem.factor_sets):
-            if sum(seg.n * seg.reps for seg in f.segments):
+            if f.total:
                 self._blocks_of.append(k)
                 self.factors.append(self._factor_block(f, data[k], linearizers, compile))
         B = self.num_instances
         self._ids = [self._ints(np.repeat(np.arange(B), b.counts)) for b in self.states]
         self.core.set_problem_partition(B, self._ids)
         if stages:   # the block-tridiagonal solver: a state's stage is its index in its set
-            self._stages = [self._ints(np.concatenate(
-                [np.tile(np.arange(seg.count), seg.reps) for seg in b.set.segments]))
-                for b in self.states]
+            self._stages = [self._ints(np.arange(b.counts.sum()) - np.repeat(b.offsets, b.counts))
+                            for b in self.states]
             self.core.set_state_stages(self._stages)
         #: Bounds or constraints: solved with the augmented Lagrangian.
         self.constrained = (
@@ -155,11 +156,21 @@ class Structure:
                 out.append((positions, None))
         return out
 
-    def raw_residuals(self, block: FactorBlock) -> torch.Tensor:
+    def raw_residuals(self, block: FactorBlock, jacobians: bool = False) -> torch.Tensor:
         """The residuals of ``block`` at the current states before weights and losses, ``[total n,
-        m]``: one evaluation of the factor batch (on the current stream) into ``block.raw``."""
-        out = block.raw            # persistent: a PyTorch factor caches its call site by address
-        block.evaluated.evaluate_items(out.data_ptr(), 0, block.pointers.data_ptr(),
+        m]``, and with ``jacobians`` their Jacobians ``[total n, m, columns]`` in
+        ``block.raw_jacobians``: one evaluation of the factor batch (on the current stream). The
+        buffers are persistent: a PyTorch factor caches its call site by address."""
+        out = block.raw
+        jac = 0
+        if jacobians:
+            if block.raw_jacobians is None:
+                columns = sum(self.states[self.slot_index(block, k)].kind.tangent
+                              for k in range(len(block.set.slots)))
+                block.raw_jacobians = torch.empty(out.shape[0], out.shape[1], columns,
+                                                  device=self.device)
+            jac = block.raw_jacobians.data_ptr()
+        block.evaluated.evaluate_items(out.data_ptr(), jac, block.pointers.data_ptr(),
                                        torch.cuda.current_stream().cuda_stream, 0, len(out))
         return out
 
@@ -200,7 +211,8 @@ class Structure:
         offsets = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
         total = int(counts.sum())
         buffer = torch.empty((total,) + kind.shape, device=self.device)
-        fixed_np = np.concatenate([seg.fixed.reshape(-1) for seg in s.segments])
+        fixed_np = np.concatenate([seg.fixed[np.arange(seg.fixed.shape[1])[None, :]
+                                             < seg.counts[:, None]] for seg in s.segments])
         fixed = torch.as_tensor(fixed_np, device=self.device)
         constant = self._ints(np.flatnonzero(fixed_np)) if fixed_np.any() else None
         if constant is not None:
@@ -208,8 +220,8 @@ class Structure:
         batch = kind.batch(buffer, total, constant)
         if any(seg.bounds is not None for seg in s.segments):
             lower, upper = (torch.cat([
-                (seg.bounds[i].reshape((-1,) + kind.shape) if seg.bounds is not None else
-                 torch.full((seg.reps * seg.count,) + kind.shape, sign * float("inf"),
+                (flatten_padded(seg.bounds[i], seg.counts) if seg.bounds is not None else
+                 torch.full((int(seg.counts.sum()),) + kind.shape, sign * float("inf"),
                             device=self.device))
                 for seg in s.segments]).contiguous() for i, sign in ((0, -1.0), (1, 1.0)))
             batch.set_bounds(lower, upper)
@@ -219,7 +231,7 @@ class Structure:
 
     def _factor_block(self, f: FactorSet, values: List[torch.Tensor],
                       linearizers: Dict[tuple, Linearizer], compile: bool) -> FactorBlock:
-        total = sum(seg.n * seg.reps for seg in f.segments)
+        total = f.total
         weight = (torch.empty_like(values[-1], memory_format=torch.contiguous_format)
                   if f.weighted else None)
         values = values[:len(f.data)]
@@ -279,8 +291,7 @@ class Structure:
         slot_offsets = np.stack([self.states[self._names[n]].offsets for n in f.slots], 1)
         parts, b = [], 0
         for seg in f.segments:
-            if seg.n:
-                offs = slot_offsets[b:b + seg.reps]                       # [reps, slots]
-                parts.append((seg.indices[None] + offs[:, None]).reshape(-1, len(f.slots)))
+            if seg.total:
+                parts.append(seg.table(slot_offsets[b:b + seg.reps]))
             b += seg.reps
         return np.concatenate(parts)

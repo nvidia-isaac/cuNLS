@@ -13,10 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The PyTorch part of the backward pass: from the residual cotangents and constant-state
-gradients the C++ pass returns, to the gradients of the problem's values (factor data, fixed
-states' values) and of the PyTorch factors' parameters, by ``torch.func`` VJPs of the factors'
-residuals."""
+"""The PyTorch part of the backward pass: from the C++ pass's adjoints λ (and residual
+cotangents r̄ for constraints) to the gradients of the problem's values (factor data, weights,
+fixed states' values) and of the PyTorch factors' parameters.
+
+At the solution the cost gradient vanishes: ∇F = Σ ρ'(sᵢ) J̃ᵢᵀ R̃ᵢ = 0, with R̃ = w r the weighted
+residual, J̃ = w J, s = |R̃|² and ρ the robust loss (ρ' = 1 without). For any input θ,
+dL/dθ = -λᵀ ∂(∇F)/∂θ, the derivative of one scalar per factor:
+
+    dL/dθ = ∂/∂θ  -Σᵢ ρ'(sᵢ(θ)) (J̃ᵢ(θ) λᵢ) · R̃ᵢ(θ)
+
+It covers the residuals' values, their Jacobians (a JVP along λ), the weights and the robust
+loss (ρ' varies through ρ''): exact up to the Gauss-Newton H of λ. PyTorch evaluates r and Jλ
+for PyTorch factors and built-ins with a reference residual; the C++ factor evaluates them for
+the rest (a hybrid's base rows, built-ins whose weights only are differentiated)."""
 
 from __future__ import annotations
 
@@ -28,56 +38,89 @@ import torch
 from ._evaluation import bucket, compiled
 from ._structure import FactorBlock, Structure
 
-_VjpFn = Callable[..., Tuple[torch.Tensor, ...]]
+_GradFn = Callable[..., Tuple[torch.Tensor, ...]]
 
-#: Adds the part of the gradient through the factors' Jacobians (see GradientMap); False only
-#: for measuring what it changes.
-_JACOBIAN_TERM = True
+#: False: only the part through the residuals' values (r̄ · ∂r/∂θ), the gradient before revision
+#: 9, for measuring what the exact objective changes. Weights then get no gradient.
+_EXACT = True
+
+
+@dataclasses.dataclass
+class _BlockPlan:
+    """What one factor block's gradients need, decided before the C++ pass (the engine
+    evaluates on the solver's stream what ``cpp_residuals`` / ``cpp_jacobians`` ask for)."""
+    needed: Tuple[int, ...]                 # data arrays differentiated
+    named: Dict[str, torch.Tensor]          # module parameters differentiated
+    weight: bool                            # its weights differentiated
+    torch_residual: bool                    # PyTorch evaluates its residual (module/reference)
+    cpp_residuals: bool                     # needs r from the C++ factor (and ρ if robust)
+    cpp_jacobians: bool                     # needs J from the C++ factor
+
+    @property
+    def active(self) -> bool:
+        return bool(self.needed or self.named or self.weight)
 
 
 class GradientMap:
     """Maps the C++ backward pass's outputs to value and parameter gradients.
 
-    One VJP function per factor set and set of differentiated data arrays, built on first use
-    and (with ``compile``) ``torch.compile``'d with automatic dynamic shapes: the VJPs are many
-    small kernels, so eager PyTorch would spend more time launching them than the solver spends
-    differentiating. The functions are shared by every structure (batch) the factor set is in.
-    """
+    One gradient function per factor set and set of differentiated inputs, built on first use
+    and (with ``compile``) compiled: the work is many small kernels. The functions are shared by
+    every structure (batch) the factor set is in; item counts are padded to buckets so that a
+    few compiled shapes serve every batch."""
 
     def __init__(self, compile: bool):
         self.compile = compile
-        self._fns: Dict[tuple, _VjpFn] = {}
+        self._fns: Dict[tuple, _GradFn] = {}
 
     def plan(self, structure: Structure, wanted: Sequence[bool]) -> List[_BlockPlan]:
-        """Per factor block, what its gradients need (decided before the C++ pass, so its raw
-        residuals are evaluated on the solver's stream)."""
+        """Per factor block, what its gradients need."""
         out = []
         for block, (positions, weight_at) in zip(structure.factors, structure.value_index()):
             weight = weight_at is not None and wanted[weight_at]
             needed = tuple(i for i, pos in enumerate(positions) if wanted[pos])
+            named = {}
             if block.module is not None:
                 needed = tuple(i for i in needed if i in block.spec.data)
-            named = ({n: p for n, p in block.module.named_parameters() if p.requires_grad}
-                     if block.module is not None else {})
-            exact = (_JACOBIAN_TERM and bool(needed or named) and block.set.loss is None
-                     and block.set.constraint is None)
-            out.append(_BlockPlan(needed, named, weight, exact, weight or exact))
+                named = {n: p for n, p in block.module.named_parameters() if p.requires_grad}
+            torch_residual = block.module is not None or block.reference is not None
+            if needed and not torch_residual:
+                raise NotImplementedError(
+                    f"pycunls.torch: the data {[block.set.data[i] for i in needed]} of "
+                    f"{block.set.factor!r} has no gradient (a built-in factor without a PyTorch "
+                    "reference residual). Fix: pass it without requires_grad, model the "
+                    "parameter as a fixed state, or write the factor as a pycunls.torch.Factor.")
+            hybrid = block.module is not None and block.module.base is not None
+            active = bool(needed or named or weight)
+            constraint = block.set.constraint is not None
+            cpp_r = active and not constraint and (
+                hybrid or not torch_residual or block.set.loss is not None)
+            cpp_j = active and not constraint and (hybrid or not torch_residual)
+            out.append(_BlockPlan(needed, named, weight, torch_residual, cpp_r, cpp_j))
         return out
 
-    def __call__(self, structure: Structure, plan: List["_BlockPlan"], rbars: List[torch.Tensor],
+    def prepare(self, structure: Structure, plan: List[_BlockPlan], stream) -> None:
+        """On the solver's stream, after the C++ pass: the C++ evaluations the plan asks for, and
+        ρ, ρ', ρ'' of robust losses at the solution."""
+        for block, bp in zip(structure.factors, plan):
+            if not bp.cpp_residuals:
+                continue
+            r = structure.raw_residuals(block, jacobians=bp.cpp_jacobians)
+            loss = block.set.loss
+            if loss is not None:
+                w2 = block.weight[:, None] ** 2 if block.weight is not None else 1.0
+                s = (w2 * r * r).sum(-1).contiguous()
+                if block.rho is None or len(block.rho) != len(s):
+                    block.rho = torch.empty(len(s), 3, device=s.device)
+                loss.evaluate(s, block.rho, len(s), stream)
+
+    def __call__(self, structure: Structure, plan: List[_BlockPlan], rbars: List[torch.Tensor],
                  constant: List[Optional[torch.Tensor]], lambdas: List[torch.Tensor],
                  wanted: Sequence[bool], params: Sequence[torch.Tensor]
                  ) -> Tuple[List[Optional[torch.Tensor]], List[torch.Tensor]]:
         """Gradients of the values ``wanted`` (``Problem.values()`` order; None for the others)
-        and of ``params``, from the C++ pass's residual cotangents r̄ = -Jλ, constant-state
-        gradients and adjoints λ (per state set). Free states' rows get zero (the solution does
-        not depend on the initial guess).
-
-        dL/dθ = -λᵀ ∂(∇F)/∂θ with ∇F = Σ Jᵀ r: the part through the residuals' values is
-        Σ r̄ · ∂r/∂θ; the part through the Jacobians, -Σ r · ∂(Jλ)/∂θ, is added for factors
-        without a robust loss or constraint (one JVP along λ in the same compiled function).
-        It vanishes at zero residual, and is what makes the gradient exact for any residual up
-        to the Gauss-Newton H of λ."""
+        and of ``params``. Free states' rows get zero (the solution does not depend on the
+        initial guess); constant states' through their residual values (C++)."""
         grads: List[Optional[torch.Tensor]] = [None] * len(wanted)
         for k, (block, g) in enumerate(zip(structure.states, constant)):
             if wanted[k]:
@@ -87,55 +130,78 @@ class GradientMap:
         index = {id(p): i for i, p in enumerate(params)}
         for block, bp, rbar, (positions, weight_at) in zip(structure.factors, plan, rbars,
                                                            structure.value_index()):
-            raw = block.raw                    # evaluated by the engine where bp.raw
-            if bp.weight:
-                # dL/dw = -λᵀ ∂(∇F)/∂w with ∇F = Σ w² J_rᵀ r: 2 w (J_r λ)ᵀ r = 2 r̄ · r, r̄ = -J λ
-                # the cotangent of w r. Exact at any residual: w scales the Jacobian too.
-                grads[weight_at] = 2 * (rbar * raw).sum(-1)
-            needed, named, exact = bp.needed, bp.named, bp.exact
-            if not needed and not named:
+            if not bp.active:
                 continue
-            if block.module is None and block.reference is None:
-                raise NotImplementedError(
-                    f"pycunls.torch: the data {[block.set.data[i] for i in needed]} of "
-                    f"{block.set.factor!r} has no gradient (a built-in factor without a PyTorch "
-                    "reference residual). Fix: pass it without requires_grad, model the "
-                    "parameter as a fixed state, or write the factor as a pycunls.torch.Factor.")
-            w = block.weight[:, None] if block.weight is not None else None
-            if w is not None:
-                rbar = rbar * w                              # the cotangent of r
-            r0, r1 = block.spec.rows if block.module is not None else (0, rbar.shape[1])
-            rbar = rbar[:, r0:r1].contiguous()
-            slots = block.spec.reads if block.module is not None else range(len(block.set.slots))
-            states = [structure.factor_states(block)[k] for k in slots]
-            lam = rw = None
-            if exact:
-                lam = [structure.slot_values(block, k, lambdas) for k in slots]
-                rw = raw[:, r0:r1] if w is None else (w * w) * raw[:, r0:r1]
-                rw = rw.contiguous()
-            fn = self._function((block.set.ident(), needed, exact),
-                                lambda: _gradient_fn(block, structure, needed, exact))
-            # Bucketed item counts (few compiled shapes across batch structures): padding rows
-            # repeat real items and get zero cotangents, so they add nothing.
-            n = rbar.shape[0]
-            pad = _padding(n, rbar.device)
-            data = block.data
-            if pad is not None:
-                states, data = [x[pad] for x in states], [d[pad] for d in data]
-                rbar = _zero_tail(rbar[pad], n)
-                if exact:
-                    lam, rw = [x[pad] for x in lam], _zero_tail(rw[pad], n)
-            g_params, *g_data = fn(named, states, data, rbar, lam, rw)
-            g_data = [g[:n] for g in g_data]
+            if block.set.constraint is not None or not _EXACT:
+                if block.weight is not None:
+                    rbar = rbar * block.weight[:, None]     # the cotangent of r
+                g_params, g_data = self._constraint(structure, block, bp, rbar)
+                g_weight = None
+            else:
+                g_params, g_data, g_weight = self._objective(structure, block, bp, lambdas)
             for n, g in g_params.items():
-                j = index.get(id(named[n]))
+                j = index.get(id(bp.named[n]))
                 if j is not None:
                     param_grads[j] = param_grads[j] + g
-            for i, g in zip(needed, g_data):
+            for i, g in zip(bp.needed, g_data):
                 grads[positions[i]] = g
+            if g_weight is not None:
+                grads[weight_at] = g_weight
         return grads, param_grads
 
-    def _function(self, key, build: Callable[[], _VjpFn]) -> _VjpFn:
+    # -- factors (with or without a robust loss) -------------------------------------------------
+
+    def _objective(self, structure: Structure, block: FactorBlock, bp: _BlockPlan,
+                   lambdas: List[torch.Tensor]):
+        slots = (block.spec.reads if block.module is not None
+                 else range(len(block.set.slots)))
+        states = [structure.factor_states(block)[k] for k in slots] if bp.torch_residual else []
+        lam = [structure.slot_values(block, k, lambdas) for k in slots] if bp.torch_residual \
+            else []
+        r_cpp = jl_cpp = None
+        if bp.cpp_jacobians:            # J λ of every row, from the C++ Jacobians
+            r_cpp = block.raw
+            lam_all = torch.cat([structure.slot_values(block, k, lambdas)
+                                 for k in range(len(block.set.slots))], -1)
+            jl_cpp = (block.raw_jacobians * lam_all[:, None, :]).sum(-1)
+        robust = block.set.loss is not None
+        rho = block.rho if robust else None
+        weight = block.weight
+        n = len(block.raw)
+        pad = _padding(n, block.raw.device)
+        data = block.data
+        valid = torch.ones(n, device=block.raw.device)
+        if pad is not None:
+            take = lambda x: x[pad] if x is not None else None   # noqa: E731
+            states, lam, data = [take(x) for x in states], [take(x) for x in lam], \
+                [take(d) for d in data]
+            r_cpp, jl_cpp, rho, weight = take(r_cpp), take(jl_cpp), take(rho), take(weight)
+            valid = (torch.arange(len(pad), device=pad.device) < n).float()
+        key = (block.set.ident(), bp.needed, bp.weight, bp.torch_residual, bp.cpp_jacobians,
+               robust, weight is not None)
+        fn = self._function(key, lambda: _objective_fn(block, structure, bp, robust,
+                                                      weight is not None))
+        g_params, g_data, g_weight = fn(bp.named, states, data, weight, lam, r_cpp, jl_cpp, rho,
+                                        valid)
+        g_data = [g[:n] for g in g_data]
+        return g_params, g_data, (g_weight[:n] if g_weight is not None else None)
+
+    # -- constraints: the values term through r̄ (the augmented-Lagrangian rows) ---------------
+    # (and every factor with _EXACT off)
+
+    def _constraint(self, structure: Structure, block: FactorBlock, bp: _BlockPlan,
+                    rbar: torch.Tensor):
+        r0, r1 = block.spec.rows if block.module is not None else (0, rbar.shape[1])
+        slots = (block.spec.reads if block.module is not None
+                 else range(len(block.set.slots)))
+        states = [structure.factor_states(block)[k] for k in slots]
+        rbar = rbar[:, r0:r1].contiguous()
+        fn = self._function((block.set.ident(), bp.needed, "constraint"),
+                            lambda: _values_fn(block, bp))
+        g_params, *g_data = fn(bp.named, states, block.data, rbar)
+        return g_params, g_data
+
+    def _function(self, key, build: Callable[[], _GradFn]) -> _GradFn:
         fn = self._fns.get(key)
         if fn is None:
             fn = build()
@@ -145,68 +211,98 @@ class GradientMap:
         return fn
 
 
-@dataclasses.dataclass
-class _BlockPlan:
-    """What one factor block's gradients need."""
-    needed: Tuple[int, ...]                 # data arrays differentiated
-    named: Dict[str, torch.Tensor]          # module parameters differentiated
-    weight: bool                            # its weights differentiated
-    exact: bool                             # with the Jacobian term
-    raw: bool                               # needs its raw residuals
+def _residual_fn(block: FactorBlock):
+    """(parameters, states, data) -> residual rows PyTorch evaluates (a module's, or a built-in's
+    reference residual)."""
+    module = block.module
+    if module is not None:
+        spec = block.spec
+        buffers = dict(module.named_buffers())
+
+        def residual(p, states, data):
+            inputs = list(states) + [data[i] for i in spec.data]
+            return torch.func.functional_call(module, {**p, **buffers}, tuple(inputs))
+        return residual
+    reference = block.reference
+
+    def residual(p, states, data):
+        return reference(*states, *data)
+    return residual
+
+
+def _objective_fn(block: FactorBlock, structure: Structure, bp: _BlockPlan, robust: bool,
+                  weighted: bool) -> _GradFn:
+    """(parameters, states, data, w, λ, r_cpp, Jλ_cpp, ρ, valid) -> (parameter gradients, data
+    gradients, weight gradient or None) of -Σ ρ'(s) (J̃λ)·R̃ (see the module docstring)."""
+    needed, want_w = bp.needed, bp.weight
+    residual = _residual_fn(block) if bp.torch_residual else None
+    if block.module is not None:
+        kinds = [block.spec.slots[k] for k in block.spec.reads]
+        r0, r1 = block.spec.rows
+    else:
+        kinds = [structure.states[structure.slot_index(block, k)].kind
+                 for k in range(len(block.set.slots))]
+        r0 = r1 = None
+    hybrid = bp.cpp_jacobians and residual is not None      # C++ rows + PyTorch rows
+
+    def fn(params, states, data, w, lam, r_cpp, jl_cpp, rho, valid):
+        def objective(p, *wrt):
+            args = list(data)
+            for i, d in zip(needed, wrt):
+                args[i] = d
+            ww = wrt[len(needed)] if want_w else w
+            if residual is not None:
+                def moved(*deltas):
+                    return residual(p, [kd.plus(x, d) for kd, x, d in zip(kinds, states, deltas)],
+                                    args)
+
+                zeros = tuple(x.new_zeros(x.shape[0], kd.tangent) for kd, x in zip(kinds, states))
+                c, jl = torch.func.jvp(moved, zeros, tuple(lam))
+                if hybrid:      # the C++ values at θ₀ plus what PyTorch changes in its rows
+                    R = torch.cat([r_cpp[:, :r0], r_cpp[:, r0:r1] + (c - c.detach()),
+                                   r_cpp[:, r1:]], -1)
+                    JL = torch.cat([jl_cpp[:, :r0], jl_cpp[:, r0:r1] + (jl - jl.detach()),
+                                    jl_cpp[:, r1:]], -1)
+                else:
+                    R, JL = c, jl
+            else:
+                R, JL = r_cpp, jl_cpp
+            if ww is not None:
+                R, JL = ww[:, None] * R, ww[:, None] * JL
+            dot = (JL * R).sum(-1)
+            if robust:          # ρ'(s(θ)) to first order: exact derivative at the solution
+                s = (R * R).sum(-1)
+                dot = (rho[:, 1] + rho[:, 2] * (s - s.detach())) * dot
+            return -(valid * dot).sum()
+
+        wrt = [data[i] for i in needed] + ([w] if want_w else [])
+        g = torch.func.grad(objective, argnums=tuple(range(1 + len(wrt))))(params, *wrt)
+        g_params, g_rest = g[0], list(g[1:])
+        g_weight = g_rest.pop() if want_w else None
+        return g_params, g_rest, g_weight
+
+    return fn
+
+
+def _values_fn(block: FactorBlock, bp: _BlockPlan) -> _GradFn:
+    """(parameters, states, data, r̄) -> (parameter gradients, *data gradients) of Σ c · r̄."""
+    residual = _residual_fn(block)
+    needed = bp.needed
+
+    def fn(params, states, data, rbar):
+        def objective(p, *wrt):
+            args = list(data)
+            for i, d in zip(needed, wrt):
+                args[i] = d
+            return (residual(p, states, args) * rbar).sum()
+
+        return torch.func.grad(objective, argnums=tuple(range(1 + len(needed))))(
+            params, *[data[i] for i in needed])
+
+    return fn
 
 
 def _padding(n: int, device) -> Optional[torch.Tensor]:
     """Row indices padding n items to bucket(n), or None."""
     m = bucket(n)
     return torch.arange(m, device=device) % n if m > n else None
-
-
-def _zero_tail(x: torch.Tensor, n: int) -> torch.Tensor:
-    x = x.clone()
-    x[n:] = 0
-    return x
-
-
-def _gradient_fn(block: FactorBlock, structure: Structure, needed: Tuple[int, ...],
-                 exact: bool) -> _VjpFn:
-    """(parameters, states, data, r̄, λ, w² r) -> (parameter gradients, *gradients of the data
-    arrays ``needed``) of Σ c · r̄ - Σ w² r · (J_c λ), c the residual PyTorch evaluates (a
-    module's, or a built-in's reference residual) and J_c its state Jacobian (the second term
-    only when ``exact``)."""
-    module = block.module
-    if module is not None:
-        spec = block.spec
-        buffers = dict(module.named_buffers())
-        kinds = [spec.slots[k] for k in spec.reads]
-
-        def residual(p, states, data):
-            inputs = list(states) + [data[i] for i in spec.data]
-            return torch.func.functional_call(module, {**p, **buffers}, tuple(inputs))
-    else:
-        reference = block.reference
-        kinds = [structure.states[structure.slot_index(block, k)].kind
-                 for k in range(len(block.set.slots))]
-
-        def residual(p, states, data):
-            return reference(*states, *data)
-
-    def fn(params, states, data, rbar, lam, rw):
-        def objective(p, *wrt):
-            args = list(data)
-            for i, d in zip(needed, wrt):
-                args[i] = d
-            if not exact:
-                return (residual(p, states, args) * rbar).sum()
-
-            def moved(*deltas):
-                return residual(p, [kind.plus(x, d) for kind, x, d in zip(kinds, states, deltas)],
-                                args)
-
-            zeros = tuple(x.new_zeros(x.shape[0], kind.tangent) for kind, x in zip(kinds, states))
-            c, jl = torch.func.jvp(moved, zeros, tuple(lam))
-            return (c * rbar).sum() - (jl * rw).sum()
-
-        return torch.func.grad(objective, argnums=tuple(range(1 + len(needed))))(
-            params, *[data[i] for i in needed])
-
-    return fn

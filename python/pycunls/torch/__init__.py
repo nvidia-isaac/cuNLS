@@ -51,7 +51,7 @@ implicit differentiation at the solution (one extra linear solve).
 """
 
 from ._factors import (Builtin, Data, Factor, PnP, PointToPlane, PointToPoint, Reprojection,
-                       SE3Between, SE3Prior, VectorBetween, VectorPrior)
+                       SE3Between, SE3Prior, SO3Between, SO3Prior, VectorBetween, VectorPrior)
 from ._lie import mm, mv, se3_exp, se3_hat, se3_inverse, se3_log, so3_exp, so3_hat, so3_log
 from ._problem import Problem
 from ._solver import Solution, Solver
@@ -59,7 +59,7 @@ from ._states import SE3, SO3, States, StateType, Vector
 
 __all__ = [
     "Problem", "Solver", "Solution", "Factor", "Data", "Builtin", "SE3Prior", "SE3Between",
-    "VectorPrior", "VectorBetween", "PointToPoint", "PointToPlane", "Reprojection", "PnP",
+    "SO3Prior", "SO3Between", "VectorPrior", "VectorBetween", "PointToPoint", "PointToPlane", "Reprojection", "PnP",
     "States", "StateType", "SE3", "SO3", "Vector", "mm", "mv", "so3_hat", "so3_exp", "so3_log",
     "se3_hat", "se3_exp", "se3_log", "se3_inverse",
 ]

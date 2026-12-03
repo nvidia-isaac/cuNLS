@@ -4,14 +4,17 @@
 learning the inputs of factors see learned_registration.py).
 
 Every drone of a batch plans N thrust commands to reach its goal with cuNLS (one subproblem per
-drone). The planner's model is cuNLS's QuadrotorFactorBatch (no air
-drag) plus a small MLP correction of the acceleration written in PyTorch: a hybrid factor, the
-analytic part in C++, only the MLP differentiated by PyTorch. The "real" drones (a
-differentiable PyTorch simulator) have drag. Training minimizes the real distance to the goal
-after executing the plan: gradients flow from the simulator through the MPC solution (implicit
-differentiation) into the MLP.
+drone). The planner's dynamics have no air drag and a small learned MLP correction of the
+acceleration, as one of two factors (--dynamics):
+  hybrid   cuNLS's QuadrotorFactorBatch (C++, analytic) plus the MLP in PyTorch on its velocity
+           rows: only the MLP is differentiated by PyTorch;
+  torch    the whole model written as a pycunls.torch.Factor (a user-defined factor).
+The "real" drones (a differentiable PyTorch simulator) have drag. Training minimizes the real
+distance to the goal after executing the plan: gradients flow from the simulator through the MPC
+solution (implicit differentiation) into the MLP. With --mixed every drone gets its own horizon
+in every step: the same planner code, a batch of different structures.
 
-    python neural_dynamics_mpc.py --drones 1024 --steps 200
+    python neural_dynamics_mpc.py --drones 1024 --steps 200 [--dynamics torch] [--mixed 10]
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ def mlp(hidden: int) -> torch.nn.Module:
     return net
 
 
-class LearnedQuadrotor(pt.Factor):
+class HybridQuadrotor(pt.Factor):
     """QuadrotorFactorBatch (C++, analytic) + a learned acceleration on the velocity rows:
     r_v = v1 - v0 - dt (a_nominal + a_learned)."""
     base = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=SLOTS, data=("dt",),
@@ -63,8 +66,36 @@ class LearnedQuadrotor(pt.Factor):
         return -dt[:, None] * self.net(torch.cat([v0, w0, f / (MASS * G)], -1))
 
 
+class TorchQuadrotor(pt.Factor):
+    """The same model written entirely in PyTorch (Euler step of QuadrotorFactorBatch's
+    equations) with the learned acceleration; ``hidden=0``: without it."""
+
+    def __init__(self, hidden: int = 64):
+        super().__init__()
+        a = ARM / math.sqrt(2.0)
+        self.register_buffer("sx", torch.tensor([1.0, -1.0, 1.0, -1.0]) * a)
+        self.register_buffer("sy", torch.tensor([-1.0, 1.0, 1.0, -1.0]) * a)
+        self.register_buffer("yaw", torch.tensor([-TORQUE, -TORQUE, TORQUE, TORQUE]))
+        self.register_buffer("J", torch.tensor(INERTIA))
+        self.register_buffer("gravity", torch.tensor([0.0, 0.0, G]))
+        self.net = mlp(hidden) if hidden > 0 else None
+
+    def residual(self, T0: pt.SE3, v0: pt.Vector(3), w0: pt.Vector(3), f: pt.Vector(4),
+                 T1: pt.SE3, v1: pt.Vector(3), w1: pt.Vector(3), dt: pt.Data()):
+        R, dtc = T0[:, :3, :3], dt[:, None]
+        pred = pt.mm(T0, pt.se3_exp(torch.cat([w0, pt.mv(R.transpose(1, 2), v0)], -1) * dtc))
+        r_pose = pt.se3_log(pt.mm(pt.se3_inverse(pred), T1))
+        acc = R[:, :, 2] * f.sum(-1, keepdim=True) / MASS - self.gravity
+        if self.net is not None:
+            acc = acc + self.net(torch.cat([v0, w0, f / (MASS * G)], -1))
+        tau = torch.stack([(self.sy * f).sum(-1), -(self.sx * f).sum(-1),
+                           (self.yaw * f).sum(-1)], -1)
+        wdot = (tau - torch.cross(w0, self.J * w0, dim=-1)) / self.J
+        return torch.cat([r_pose, v1 - v0 - dtc * acc, w1 - w0 - dtc * wdot], -1)
+
+
 class Planner(torch.nn.Module):
-    """The MPC of a batch of drones as a layer: (start pose, velocity, goal) -> thrusts.
+    """The MPC of a batch of drones as a layer: (start pose, velocity, goal) -> plan.
 
     Per drone: poses, velocities and body rates 0..N (state 0 fixed: the measured state),
     thrusts 0..N-1, the dynamics, and costs that are weak next to the dynamics (whose residuals
@@ -75,10 +106,11 @@ class Planner(torch.nn.Module):
         self.horizon, self.dynamics = horizon, dynamics
         self.solver = pt.Solver(iterations=iterations, linear_solver="BlockTridiagonal")
 
-    def build(self, start, velocity, goal, horizon: int):
-        """The MPC problem of a batch of drones with one horizon; returns it and its pose and
-        thrust handles. start, goal [B, 4, 4], velocity [B, 3]."""
-        N = horizon
+    def forward(self, start, velocity, goal, horizons=None):
+        """start, goal [B, 4, 4], velocity [B, 3]; ``horizons`` [B] (optional): every drone's
+        own horizon. Returns (pose [B, H + 1, 4, 4], thrust [B, H, 4]), H the longest horizon,
+        padded with zeros past a drone's own."""
+        N = self.horizon if horizons is None else horizons      # a number or one per drone
         p = pt.Problem(batch_size=start.shape[0])
         pose = p.add_state(pt.SE3, N + 1, init=start[:, None], fixed=0, name="pose")
         vel = p.add_state(pt.Vector(3), N + 1, init=velocity[:, None], fixed=0, name="vel")
@@ -89,26 +121,8 @@ class Planner(torch.nn.Module):
         p.add_factor(pt.SE3Prior(), pose, target=goal[:, None], weight=0.02)
         p.add_factor(pt.SE3Prior(), pose[-1], target=goal[:, None], weight=0.2)
         p.add_factor(pt.VectorPrior(), thrust, target=HOVER, weight=0.01)
-        return p, pose, thrust
-
-    def forward(self, start, velocity, goal, horizons=None):
-        """Plans every drone: (pose [B, H + 1, 4, 4], thrust [B, H, 4]), H the longest horizon.
-
-        ``horizons`` ([B] ints, optional) gives every drone its own horizon: the drones of one
-        horizon form one problem, and pt.Problem.batch joins them into one solve of a batch of
-        different structures. A drone's plan is padded after its horizon."""
-        if horizons is None:
-            p, pose, thrust = self.build(start, velocity, goal, self.horizon)
-            sol = self.solver(p)
-            return sol[pose], sol[thrust]
-        groups = [(int(h), torch.nonzero(horizons == h).flatten())
-                  for h in torch.unique(horizons)]
-        parts = [self.build(start[i], velocity[i], goal[i], h)[0] for h, i in groups]
-        sol = self.solver(pt.Problem.batch(parts))
-        back = torch.argsort(torch.cat([i for _, i in groups]))    # back to the drones' order
-        pose, _ = sol.padded("pose")
-        thrust, _ = sol.padded("thrust")
-        return pose[back], thrust[back]
+        sol = self.solver(p)
+        return sol[pose], sol[thrust]
 
 
 def real_step(T, v, w, f):
@@ -164,13 +178,17 @@ def main():
     ap.add_argument("--horizon", type=int, default=20)
     ap.add_argument("--steps", type=int, default=200, help="training steps")
     ap.add_argument("--hidden", type=int, default=64)
+    ap.add_argument("--dynamics", choices=("hybrid", "torch"), default="hybrid",
+                    help="the planner's dynamics factor: a built-in with a PyTorch correction, "
+                         "or the whole model as a user-defined PyTorch factor")
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--mixed", type=int, default=0, metavar="H_MIN",
                     help="train with a random horizon in [H_MIN, --horizon] per drone and step "
                          "(batches of different structures); evaluate at several horizons")
     a = ap.parse_args()
     torch.manual_seed(0)
-    planner = Planner(a.horizon, LearnedQuadrotor(a.hidden)).cuda()
+    dynamics = (HybridQuadrotor if a.dynamics == "hybrid" else TorchQuadrotor)(a.hidden)
+    planner = Planner(a.horizon, dynamics).cuda()
     opt = torch.optim.Adam(planner.parameters(), lr=a.lr)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.steps, eta_min=a.lr / 30)
     test = torch.Generator(device="cuda")
