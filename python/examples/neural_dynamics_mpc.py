@@ -152,6 +152,7 @@ def main():
     torch.manual_seed(0)
     layer, factor = build(a.drones, a.steps, a.hidden)
     opt = torch.optim.Adam(layer.parameters(), lr=a.lr)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.epochs, eta_min=a.lr / 30)
     test_gen = torch.Generator(device="cuda")
 
     def evaluate():
@@ -170,6 +171,7 @@ def main():
         opt.zero_grad()
         loss.backward()
         opt.step()
+        schedule.step()
         if epoch % 10 == 0 or epoch == a.epochs - 1:
             print(f"epoch {epoch:3d}: real final error {math.sqrt(loss.item()):.3f} m "
                   f"({layer.last_backward.message})")
