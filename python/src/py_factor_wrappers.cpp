@@ -39,8 +39,12 @@ bool PyFactorBatch::Evaluate(float *residuals, float *jacobians, float const *co
                       reinterpret_cast<uintptr_t>(jacobians),
                       reinterpret_cast<uintptr_t>(state_pointers),
                       reinterpret_cast<uintptr_t>(factor_ids), num_items};
+    // While the stream is being captured (a user's graph of the whole solve), the evaluation
+    // must be recorded into that graph: call Python, which evaluates in place.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) (void)cudaGetLastError();
     std::lock_guard<std::mutex> lock(graphs_mutex_);
-    auto it = graphs_.find(key);
+    auto it = capture == cudaStreamCaptureStatusNone ? graphs_.find(key) : graphs_.end();
     if (it != graphs_.end()) {
       if (cudaGraphLaunch(it->second, stream) != cudaSuccess) return false;
       ++graph_launches_;

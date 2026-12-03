@@ -278,3 +278,30 @@ def test_hybrid_factor_equals_the_same_factor_in_pytorch():
     loss_h().backward()
     loss_f().backward()
     assert torch.allclose(hybrid.w.grad, full.w.grad, atol=1e-5)
+
+
+@pytest.mark.parametrize("torch_factors", [False, True])
+def test_weighted_factor_gradients_match_closed_form(torch_factors):
+    """Prior weight w: x* = (w² z + c - d) / (w² + 1)."""
+    B, w = 3, 2.0
+    prob = pt.Problem()
+    prob.add_states("x", pt.Vector(2), B)
+    prob.add_states("c", pt.Vector(2), B, constant=list(range(B)))
+    i = np.arange(B)
+    z, d = torch.randn(B, 2), torch.randn(B, 2)
+    if torch_factors:
+        prob.add_factor(Prior(), [("x", i)], data={"z": z}, weight=w)
+        prob.add_factor(Between(), [("c", i), ("x", i)], data={"d": d})
+    else:
+        prob.add_factor(pycunls.PriorVectorFactorBatch, [("x", i)], data={"z": z}, weight=w)
+        prob.add_factor(pycunls.VectorBetweenFactorBatch, [("c", i), ("x", i)], data={"d": d})
+    layer = pt.SolveLayer(prob, method="lm")
+    z = z.cuda().requires_grad_(True)
+    c = torch.randn(B, 2, device="cuda", requires_grad=True)
+    out = layer(x=torch.zeros(B, 2, device="cuda"), c=c, z=z, d=d.cuda())
+    w2 = w * w
+    assert torch.allclose(out["x"], (w2 * z + c - d.cuda()) / (w2 + 1), atol=1e-5)
+    a = torch.randn(B, 2, device="cuda")
+    (out["x"] * a).sum().backward()
+    assert torch.allclose(z.grad, w2 / (w2 + 1) * a, atol=1e-5)
+    assert torch.allclose(c.grad, a / (w2 + 1), atol=1e-5)

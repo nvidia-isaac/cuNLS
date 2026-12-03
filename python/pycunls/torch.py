@@ -274,6 +274,10 @@ class Factor(torch.nn.Module):
     def residual(self, *args):  # pragma: no cover - abstract
         raise NotImplementedError
 
+    def forward(self, *args):
+        """Same as :meth:`residual` (so ``torch.func.functional_call`` can call it)."""
+        return self.residual(*args)
+
 
 @dataclasses.dataclass
 class Builtin:
@@ -400,6 +404,11 @@ class _TorchFactorBatch(_core.CustomFactorBatch):
         raw = (res_ptr, jac_ptr, sp_ptr)
         stream = torch.cuda.ExternalStream(stream_handle, device=self.device)
         with torch.cuda.stream(stream), torch.no_grad():
+            if torch.cuda.is_current_stream_capturing():
+                # A user's capture of the whole solve: evaluate in place (recorded into it).
+                self._run(res, jac, ptrs, ids_ptr, states, n, stream_handle, raw)
+                self.stats["evaluate"] += 1
+                return True
             g = self._graphs.get(key) if self.record else None
             if g is not None:  # record="python": replay from Python
                 g.replay()
@@ -502,6 +511,7 @@ class _FactorEntry:
     table: torch.Tensor             # [n, slots] int32 state indices
     slot_states: List[str]
     data_gradient: Optional[Callable]  # built-ins: PyTorch residual for data gradients
+    weight: float = 1.0             # residual scale (WeightedFactorBatch around the batch)
 
 
 # Built-in factors whose data has gradients: their residual in PyTorch, (states..., data...) ->
@@ -553,7 +563,8 @@ class Problem:
 
     def add_factor(self, factor, connect: Sequence[Tuple[str, Any]],
                    data: Optional[Dict[str, torch.Tensor]] = None, loss=None,
-                   compile: bool = False, record: bool = False, **kwargs) -> None:
+                   weight: float = 1.0, compile: bool = False, record: bool = False,
+                   **kwargs) -> None:
         """Adds a factor batch: a :class:`Factor` instance or a built-in factor class.
 
         Args:
@@ -561,6 +572,7 @@ class Problem:
             connect: One ``(state name, indices[n])`` per slot.
             data: Named per-factor tensors ``[n, ...]`` (layer inputs by these names). For a
                 built-in class, its measurement arrays in constructor order.
+            weight: Scale of the factor's residuals (its cost is weighted by weight²).
             compile: PyTorch factors: ``torch.compile`` the residual and linearization.
             record: PyTorch factors: record each call site's evaluation as a CUDA graph once;
                 ``"cpp"`` (or True): later evaluations launch it from C++, no Python;
@@ -607,10 +619,14 @@ class Problem:
             batch = factor(*bufs, capacity=n, **kwargs)
             kind, grad = "builtin", _BUILTIN_RESIDUALS.get(factor.__name__)
         batch.set_num_active_factors(n)
-        self.problem.add_factor_batch(batch, batches, table, loss)
+        solved = batch
+        if weight != 1.0:
+            solved = _core.WeightedFactorBatch(batch, float(weight))
+            self._keep.append(batch)
+        self.problem.add_factor_batch(solved, batches, table, loss)
         self._keep.append(table)
         self.factors.append(_FactorEntry(kind, batch, factor if kind == "torch" else None,
-                                         names, bufs, table, slot_names, grad))
+                                         names, bufs, table, slot_names, grad, float(weight)))
 
     def set_partition(self, num_problems: int, problem_ids: Dict[str, Any]) -> None:
         """Independent subproblems: ``problem_ids[name][i]`` is the subproblem of state i."""
@@ -661,20 +677,63 @@ def _make_minimizer(method: str, options: Dict[str, Any]):
     raise ValueError(f"SolveLayer: method must be 'lm' or 'gn' (got {method!r})")
 
 
-class _SolveFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, layer: "SolveLayer", names: Tuple[str, ...], *tensors):
-        inputs = dict(zip(names, tensors[:len(names)]))
-        out = layer._forward(inputs)
-        ctx.layer, ctx.names = layer, names
-        ctx.num_params = len(tensors) - len(names)
-        return tuple(out[nm] for nm in layer.output_names)
+# The solve and its backward pass are opaque PyTorch custom ops: torch.compile sees one node
+# each (no graph break, nothing traced inside), and autograd calls the backward op. A layer is
+# found by its id; the op's inputs are the call's keyword tensors and the PyTorch factors'
+# parameters (so autograd returns their gradients).
+_LAYERS: Dict[int, "SolveLayer"] = {}
 
-    @staticmethod
-    def backward(ctx, *grads):
-        layer = ctx.layer
-        g_in, g_params = layer._backward(dict(zip(layer.output_names, grads)), ctx.names)
-        return (None, None) + tuple(g_in[nm] for nm in ctx.names) + tuple(g_params)
+
+@torch.library.custom_op("pycunls::solve", mutates_args=())
+def _solve_op(layer_id: int, names: str, inputs: List[torch.Tensor],
+              params: List[torch.Tensor]) -> List[torch.Tensor]:
+    layer = _LAYERS[layer_id]
+    out = layer._forward(dict(zip(names.split(","), inputs)))
+    return [out[nm] for nm in layer.output_names]
+
+
+@_solve_op.register_fake
+def _solve_fake(layer_id, names, inputs, params):
+    layer = _LAYERS[layer_id]
+    return [torch.empty(st.buffer.shape, device=layer.prob.device)
+            for st in layer.prob.states.values()]
+
+
+@torch.library.custom_op("pycunls::solve_backward", mutates_args=())
+def _solve_backward_op(layer_id: int, names: str, grads: List[torch.Tensor],
+                       params: List[torch.Tensor]) -> List[torch.Tensor]:
+    layer = _LAYERS[layer_id]
+    core = layer._backward_core(grads)
+    g_in, g_params = layer._backward_inputs(core, names.split(","), list(params))
+    return g_in + g_params
+
+
+@_solve_backward_op.register_fake
+def _solve_backward_fake(layer_id, names, grads, params):
+    layer = _LAYERS[layer_id]
+    prob = layer.prob
+    out = []
+    for nm in names.split(","):
+        src = prob.states[nm].buffer if nm in prob.states else prob.data[nm]
+        out.append(torch.empty(src.shape, device=prob.device))
+    return out + [torch.empty_like(p) for p in params]
+
+
+def _solve_setup(ctx, inputs, output):
+    ctx.layer_id, ctx.names = inputs[0], inputs[1]
+    ctx.num_inputs = len(inputs[2])
+    ctx.save_for_backward(*inputs[3])
+
+
+def _solve_backward(ctx, grads):
+    layer = _LAYERS[ctx.layer_id]
+    grads = [g if g is not None else torch.zeros(st.buffer.shape, device=layer.prob.device)
+             for g, st in zip(grads, layer.prob.states.values())]
+    out = _solve_backward_op(ctx.layer_id, ctx.names, grads, list(ctx.saved_tensors))
+    return None, None, out[:ctx.num_inputs], out[ctx.num_inputs:]
+
+
+_solve_op.register_autograd(_solve_backward, setup_context=_solve_setup)
 
 
 class SolveLayer(torch.nn.Module):
@@ -704,6 +763,7 @@ class SolveLayer(torch.nn.Module):
         self.last_summary = None
         self.last_backward = None
         self._initialized = False
+        _LAYERS[id(self)] = self
 
     def forward(self, **inputs):
         unknown = [k for k in inputs if k not in self.prob.states and k not in self.prob.data]
@@ -712,7 +772,8 @@ class SolveLayer(torch.nn.Module):
                             f"{list(self.prob.states)}, data {list(self.prob.data)}.")
         names = tuple(inputs)
         params = [p for p in self.factor_modules.parameters()]
-        outs = _SolveFunction.apply(self, names, *[inputs[k] for k in names], *params)
+        outs = _solve_op(id(self), ",".join(names),
+                         [inputs[k].float().contiguous() for k in names], params)
         return dict(zip(self.output_names, outs))
 
     # -- forward ---------------------------------------------------------------------------------
@@ -739,17 +800,17 @@ class SolveLayer(torch.nn.Module):
 
     # -- backward --------------------------------------------------------------------------------
 
-    def _backward(self, grads: Dict[str, Optional[torch.Tensor]], names: Tuple[str, ...]):
+    def _backward_core(self, cotangents: List[torch.Tensor]) -> List[torch.Tensor]:
+        """The C++ part of the backward pass: from dL/dx* (ambient, one per state batch) to the
+        residual cotangents r̄ (one per factor batch) and the constant states' tangent
+        gradients (one per state batch, zeros without constant states)."""
         prob = self.prob
         torch_stream = torch.cuda.current_stream()
         cot, cgrads = [], []
-        for nm, st in prob.states.items():
-            g = grads.get(nm)
+        for st, g in zip(prob.states.values(), cotangents):
             x = st.buffer
-            cot.append(None if g is None else st.kind.to_tangent(x, g.reshape(x.shape))
-                       .contiguous().float())
-            cgrads.append(torch.zeros(st.count, st.kind.tangent, device=prob.device)
-                          if st.const_ids is not None else None)
+            cot.append(st.kind.to_tangent(x, g.reshape(x.shape)).contiguous().float())
+            cgrads.append(torch.zeros(st.count, st.kind.tangent, device=prob.device))
         rbars = [torch.empty(f.table.shape[0], f.batch.residuals_size, device=prob.device)
                  for f in prob.factors]
         ev = torch.cuda.Event()
@@ -757,66 +818,79 @@ class SolveLayer(torch.nn.Module):
         cs = torch.cuda.ExternalStream(self.stream.get_stream())
         cs.wait_event(ev)
         self.last_backward = self.minimizer.backward(
-            self.stream, prob.problem, cot, cgrads, rbars, self.damping)
+            self.stream, prob.problem, cot,
+            [c if st.const_ids is not None else None
+             for c, st in zip(cgrads, prob.states.values())], rbars, self.damping)
         done = torch.cuda.Event()
         done.record(cs)
         torch_stream.wait_event(done)
+        return rbars + cgrads
 
+    def _backward_inputs(self, core: List[torch.Tensor], names: Sequence[str],
+                         params: List[torch.Tensor]):
+        """The PyTorch part: input and parameter gradients from the core's outputs, by
+        torch.func VJPs of the factors' PyTorch residuals (traceable by torch.compile)."""
+        prob = self.prob
+        rbars, cgrads = core[:len(prob.factors)], core[len(prob.factors):]
         g_in: Dict[str, Optional[torch.Tensor]] = {nm: None for nm in names}
         for (nm, st), cg in zip(prob.states.items(), cgrads):
-            if nm in g_in and cg is not None:
-                g_in[nm] = st.kind.to_ambient(st.buffer, cg)
-            elif nm in g_in:
-                g_in[nm] = torch.zeros_like(st.buffer)
-        # Factor data and PyTorch factor parameters, from the residual cotangents.
-        params = list(self.factor_modules.parameters())
+            if nm in g_in:
+                g_in[nm] = (st.kind.to_ambient(st.buffer, cg) if st.const_ids is not None
+                            else torch.zeros_like(st.buffer))
         g_params = [torch.zeros_like(p) for p in params]
+        index = {id(p): i for i, p in enumerate(params)}
         for f, rbar in zip(prob.factors, rbars):
+            rbar = rbar * f.weight      # r̄ of the weighted residual w r -> r̄ of r
+            states = [prob.states[s].buffer[f.table[:, k].long()]
+                      for k, s in enumerate(f.slot_states)]
             if f.kind == "builtin":
-                needed = [nm for nm in f.data_names if nm in g_in]
+                needed = [i for i, nm in enumerate(f.data_names) if nm in g_in]
                 if not needed:
                     continue
                 if f.data_gradient is None:
                     raise NotImplementedError(
-                        f"SolveLayer: the data {needed} of {type(f.batch).__name__} has no "
-                        "gradient (got an input of a built-in factor without a PyTorch "
-                        f"reference residual; built-ins with one: {sorted(_BUILTIN_RESIDUALS)}). "
-                        "Fix: pass it without requires_grad, model the parameter as a constant "
-                        "state, or write the factor as a pycunls.torch.Factor.")
-                with torch.enable_grad():
-                    states = [prob.states[s].buffer[f.table[:, k].long()]
-                              for k, s in enumerate(f.slot_states)]
-                    data = [d.detach().requires_grad_(nm in needed)
-                            for nm, d in zip(f.data_names, f.data)]
-                    r = f.data_gradient(*states, *data)
-                    wrt = [d for nm, d in zip(f.data_names, data) if nm in needed]
-                    gs = torch.autograd.grad(r, wrt, rbar.reshape(r.shape))
-                for nm, g in zip(needed, gs):
-                    g_in[nm] = g
+                        f"SolveLayer: the data {[f.data_names[i] for i in needed]} of "
+                        f"{type(f.batch).__name__} has no gradient (got an input of a built-in "
+                        "factor without a PyTorch reference residual; built-ins with one: "
+                        f"{sorted(_BUILTIN_RESIDUALS)}). Fix: pass it without requires_grad, "
+                        "model the parameter as a constant state, or write the factor as a "
+                        "pycunls.torch.Factor.")
+
+                def builtin_residual(*wrt, f=f, states=states, needed=needed):
+                    data = list(f.data)
+                    for i, d in zip(needed, wrt):
+                        data[i] = d
+                    return f.data_gradient(*states, *data)
+
+                r, vjp = torch.func.vjp(builtin_residual, *[f.data[i] for i in needed])
+                for i, g in zip(needed, vjp(rbar.reshape(r.shape))):
+                    g_in[f.data_names[i]] = g
                 continue
             fb = f.batch
-            # Only the PyTorch part (the correction, with a base) has data/parameter gradients.
-            corr = set(fb.corr_data)
-            needed = [nm for i, nm in enumerate(f.data_names) if nm in g_in and i in corr]
-            fparams = [p for p in f.factor.parameters() if p.requires_grad]
-            if not needed and not fparams:
+            needed = [i for i in fb.corr_data if f.data_names[i] in g_in]
+            named = {k: p for k, p in f.factor.named_parameters() if p.requires_grad}
+            if not needed and not named:
                 continue
-            with torch.enable_grad():
-                states = [prob.states[s].buffer[f.table[:, k].long()]
-                          for k, s in enumerate(f.slot_states)]
-                data = [d.detach().requires_grad_(nm in needed)
-                        for nm, d in zip(f.data_names, f.data)]
-                r = fb.residual_at(states, data)
-                wrt = [d for nm, d in zip(f.data_names, data) if nm in needed] + fparams
-                gs = torch.autograd.grad(r, wrt, rbar[:, fb.r0:fb.r1], allow_unused=True)
-            for nm, g in zip(needed, gs[:len(needed)]):
-                g_in[nm] = g if g is not None else torch.zeros_like(prob.data[nm])
-            for p, g in zip(fparams, gs[len(needed):]):
-                if g is not None:
-                    i = next(i for i, q in enumerate(params) if q is p)
-                    g_params[i] = g_params[i] + g
+            buffers = dict(f.factor.named_buffers())
+
+            def correction(pdict, *wrt, f=f, fb=fb, states=states, needed=needed,
+                           buffers=buffers):
+                data = list(f.data)
+                for i, d in zip(needed, wrt):
+                    data[i] = d
+                args = ([states[k] for k in fb.reads] + [data[i] for i in fb.corr_data])
+                return torch.func.functional_call(f.factor, {**pdict, **buffers}, tuple(args))
+
+            r, vjp = torch.func.vjp(correction, named, *[f.data[i] for i in needed])
+            gp, *gd = vjp(rbar[:, fb.r0:fb.r1].contiguous())
+            for i, g in zip(needed, gd):
+                g_in[f.data_names[i]] = g
+            for k, g in gp.items():
+                j = index.get(id(named[k]))
+                if j is not None:
+                    g_params[j] = g_params[j] + g
         for nm in names:
             if g_in[nm] is None:
                 src = prob.states[nm].buffer if nm in prob.states else prob.data[nm]
                 g_in[nm] = torch.zeros_like(src)
-        return g_in, g_params
+        return [g_in[nm] for nm in names], g_params
