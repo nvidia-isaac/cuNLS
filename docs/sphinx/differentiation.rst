@@ -92,6 +92,15 @@ through a solve, each with an example:
   through ``pt.Builtin`` (its weights differentiate, its data not). A hybrid factor adds a
   PyTorch correction to a built-in (its ``base``). Write per-item matrix products with
   ``pt.mm`` / ``pt.mv``, not ``@``. Create factors once (as submodules), not per call.
+* **Articulated robots.** ``pt.Articulation(topology)`` states (values ``joint_q``) with
+  ``pt.LinkPosition``, ``pt.LinkOrientation``, ``pt.LinkPose`` and ``pt.Posture``: their targets,
+  points / offsets and per-row weights are differentiable (``link`` is an int index). For
+  example, IK through a network-predicted target::
+
+      q = p.add_state(pt.Articulation(topology), 1, init=q0)
+      p.add_factor(pt.LinkPose(topology), q, link=hand, target=net(image))   # 7 floats
+      p.add_factor(pt.Posture(topology), q, target=q0, row_weight=0.1)
+
 * **Batches of different factor graphs** (other factors or state sets per instance): build one
   problem per instance or group and join them with ``pt.Problem.batch([...])``; read with
   ``sol[x]`` / ``sol.mask(x)``, ``sol.split(x)``, or ``sol.flat(x)`` with ``sol.counts(x)``.
