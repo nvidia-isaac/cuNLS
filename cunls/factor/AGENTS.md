@@ -18,8 +18,10 @@ poses, `BetweenFactorBatch<Manifold>`), `prior/` (`PriorFactorBatch<Manifold>`),
   factor `factor_ids[t]` (or t % active count) with its own pointer row
   `state_pointers[t * slots ..]`; outputs are item-major and bitwise equal to a plain evaluation
   (device helper `FactorMeasurementIndex` in each `.cu`; RANSAC relies on it).
-- Factors whose whole linearization is one per-item function (the Lie priors and betweens:
-  cuNLSDx's `*PriorLinearize` / `*BetweenLinearize`) launch it through `staged_item_kernel.cuh`:
+- Every cuNLSDx factor is one function of one factor's pointers (`<Name>Linearize`); the kernels
+  here gather each item's inputs from the `FactorItems` layout (`factor_items.h`,
+  `ItemResiduals` / `ItemJacobian`) and call it. The Lie priors and betweens launch it through
+  `staged_item_kernel.cuh`:
   each thread fills its residual and Jacobian in shared memory, the warp stores them coalesced.
   No scratch, one launch; writing per-item Jacobian rows straight to global memory is several
   times slower (`tests/factor_benchmark*_test.cpp`, bandwidth column).
@@ -43,7 +45,8 @@ poses, `BetweenFactorBatch<Manifold>`), `prior/` (`PriorFactorBatch<Manifold>`),
   with `LinkFrameFactorBatch` views they close revolute / prismatic loops.
 - `imu_factor_batch.h`: keyframe pair (T, v, bias each), raw samples in a ragged CSR device
   array; the Euler chain is marginalized every evaluation (covariance-form Riccati sweep, split
-  over 1-32 lanes); 15 rows (whitened defect 9 + bias walk 6). Guide: `docs/sphinx/imu.rst`.
+  over 1-32 lanes); 15 rows (whitened defect 9 + bias walk 6). Device code: `imu_device.cuh`
+  (a tuned batch kernel, not in cuNLSDx). Guide: `docs/sphinx/imu.rst`.
 - Constraints (solved by `AugmentedLagrangianMinimizer`): `constraint_factor_batch.h`
   (`ConstraintFactorBatchBase` holds multipliers and penalties; `ConstraintFactorBatch` wraps any
   batch's rows as `s r = 0` / `s r <= 0`), `bound_factor_batch.h`, `halfspace_factor_batch.h`. A

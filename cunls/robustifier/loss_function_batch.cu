@@ -38,13 +38,14 @@ namespace {
 
 namespace loss = kernels::loss;
 
-static_assert(sizeof(float3) == sizeof(loss::LossValue), "rho buffers are float3 in cuNLS");
+static_assert(sizeof(float3) == sizeof(::cunlsdx::loss::LossValue),
+              "rho buffers are float3 in cuNLS");
 
 /** rho(s) of num_losses squared norms on @p stream (cuNLSDx's kernel); nothing for none. */
 template <typename Rho>
 void LaunchLoss(const Rho &rho, const float *s, float3 *out, int num_losses, cudaStream_t stream) {
-  THROW_ON_KERNEL_ERROR(
-      loss::EvaluateLoss(rho, s, reinterpret_cast<loss::LossValue *>(out), num_losses, stream));
+  THROW_ON_KERNEL_ERROR(loss::EvaluateLoss(
+      rho, s, reinterpret_cast<::cunlsdx::loss::LossValue *>(out), num_losses, stream));
 }
 
 }  // namespace
@@ -110,10 +111,12 @@ ScaledLossFunctionBatch::ScaledLossFunctionBatch(const LossFunctionBatch &loss_f
 
 void ScaledLossFunctionBatch::Evaluate(float *s, float3 *out, int num_losses,
                                        cudaStream_t stream) const {
-  if (num_losses <= 0) return;
+  if (num_losses <= 0) {
+    return;
+  }
   loss_function_.Evaluate(s, out, num_losses, stream);
   THROW_ON_KERNEL_ERROR(
-      loss::ScaleLoss(a_, reinterpret_cast<loss::LossValue *>(out), num_losses, stream));
+      loss::ScaleLoss(a_, reinterpret_cast<::cunlsdx::loss::LossValue *>(out), num_losses, stream));
 }
 
 }  // namespace cunls

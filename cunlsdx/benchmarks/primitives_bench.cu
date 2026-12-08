@@ -108,7 +108,9 @@ ELEMENT_KERNEL(MultiplierKernel, {
   const float c = in[t];
   out[t] = al::NextMultiplier(in2[t], in2[kN + t / 64], c, t % 2 == 0);
   const float v = al::RowViolation(c, t % 2 == 0);
-  if (v > 1e30f) out[kN] = v;
+  if (v > 1e30f) {
+    out[kN] = v;
+  }
 })
 // LM step classification per subproblem: read cost, new cost, |δ|², δᵀDδ, δᵀHδ, λ; write ρ.
 ELEMENT_KERNEL(ClassifyKernel, {
@@ -142,10 +144,14 @@ int main() {
   std::uniform_real_distribution<float> u(-0.5f, 0.5f);
   // Inputs: small tangents and near-identity group elements (valid for every map below).
   std::vector<float> host(static_cast<size_t>(kN) * 16);
-  for (size_t i = 0; i < host.size(); ++i) host[i] = u(rng);
+  for (size_t i = 0; i < host.size(); ++i) {
+    host[i] = u(rng);
+  }
   for (size_t e = 0; e < static_cast<size_t>(kN); ++e) {
     float *m = host.data() + 16 * e;
-    for (int i = 0; i < 16; ++i) m[i] = (i % 5 == 0 ? 1.f : 0.f) + 0.01f * m[i];
+    for (int i = 0; i < 16; ++i) {
+      m[i] = (i % 5 == 0 ? 1.f : 0.f) + 0.01f * m[i];
+    }
   }
   Buffer<float> in(host), in2(host), out(static_cast<size_t>(kN) * 16 + 1);
   const Case cases[] = {

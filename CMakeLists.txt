@@ -70,9 +70,10 @@ include_directories(
   ${PROJECT_SOURCE_DIR})
 
 # cuNLSDx: the device functions cuNLS's kernels are built on (header-only, device code only; its
-# own CMake project, which also builds standalone). Every cuNLS target can include its headers:
-# the public articulation headers do. Installed next to cuNLS unless only the Python wheel is built.
-# The installed cunlsConfig.cmake finds cuNLSDx next to it, so the C++ install always includes it.
+# own CMake project, which also builds standalone). Every cuNLS target can include its headers
+# (the kernels do; no public cuNLS header does). Installed next to cuNLS unless only the Python
+# wheel is built. The installed cunlsConfig.cmake finds cuNLSDx next to it, so the C++ install
+# always includes it.
 if(BUILD_PYTHON_BINDINGS)
   set(CUNLSDX_INSTALL OFF)
 else()
@@ -279,6 +280,7 @@ if(BUILD_TESTING)
     tests/quadrotor_factor_batch_test.cpp
     tests/quadruped_factor_batch_test.cpp
     tests/imu_factor_batch_test.cpp
+    tests/imu_device_test.cu
     tests/clearance_factor_batch_test.cpp
     tests/articulation_test.cpp
     tests/pose_prior_factor_batch_test.cpp

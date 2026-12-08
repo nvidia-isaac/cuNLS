@@ -29,8 +29,8 @@ namespace cunls {
 namespace {
 
 /** The items of one Evaluate call (num_factor_ids == 0: one item per active factor). */
-cunlsdx::FactorItems Items(float *residuals, float *jacobians, float const *const *state_pointers,
-                           const int *factor_ids, size_t num_factor_ids, size_t num_factors) {
+cunls::FactorItems Items(float *residuals, float *jacobians, float const *const *state_pointers,
+                         const int *factor_ids, size_t num_factor_ids, size_t num_factors) {
   const size_t n = num_factor_ids == 0 ? num_factors : num_factor_ids;
   return {static_cast<int>(n), static_cast<int>(num_factors),
           factor_ids,          state_pointers,
@@ -51,7 +51,7 @@ SE3AxisAlignmentFactorBatch::SE3AxisAlignmentFactorBatch(const float *axes, size
 bool SE3AxisAlignmentFactorBatch::Evaluate(float *residuals, float *jacobians,
                                            float const *const *state_pointers, cudaStream_t stream,
                                            const int *factor_ids, size_t num_factor_ids) const {
-  const cunlsdx::FactorItems items =
+  const cunls::FactorItems items =
       Items(residuals, jacobians, state_pointers, factor_ids, num_factor_ids, NumActiveFactors());
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeSE3AxisAlignment(items, axes_, stream));
   return true;
@@ -69,7 +69,7 @@ SE3AxisOffsetFactorBatch::SE3AxisOffsetFactorBatch(const float *axes, size_t cap
 bool SE3AxisOffsetFactorBatch::Evaluate(float *residuals, float *jacobians,
                                         float const *const *state_pointers, cudaStream_t stream,
                                         const int *factor_ids, size_t num_factor_ids) const {
-  const cunlsdx::FactorItems items =
+  const cunls::FactorItems items =
       Items(residuals, jacobians, state_pointers, factor_ids, num_factor_ids, NumActiveFactors());
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeSE3AxisOffset(items, axes_, stream));
   return true;

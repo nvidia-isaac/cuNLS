@@ -39,7 +39,7 @@
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
+namespace dx = ::cunlsdx;
 namespace lie_batch {
 
 // ============================================================================================
@@ -77,7 +77,7 @@ __global__ void log_so3_kernel(const float *rotation_matrix, const size_t rotati
   float *twist_ptr = twist + tid * twist_stride;
   const float *rotation_matrix_ptr = rotation_matrix + tid * rotation_stride;
 
-  ::cunlsdx::lie::SO3Log(rotation_matrix_ptr, rotation_pitch, twist_ptr);
+  dx::lie::SO3Log(rotation_matrix_ptr, rotation_pitch, twist_ptr);
 }
 
 /**
@@ -105,7 +105,7 @@ __global__ void exp_se3_kernel(const float *twist, const size_t twist_stride, fl
   }
   float xi[6];  // copied first: twist and transform may alias
   memcpy(xi, twist + tid * twist_stride, 6 * sizeof(float));
-  ::cunlsdx::lie::SE3Exp(xi, transform + tid * transform_stride, transform_pitch);
+  dx::lie::SE3Exp(xi, transform + tid * transform_stride, transform_pitch);
 }
 
 /**
@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(256, 4)
   float *jacobian_inv_ptr = jacobian_inv + tid * jacobian_inv_stride;
   const float *twist_ptr = twist + tid * twist_stride;
   const float temp[3] = {-twist_ptr[0], -twist_ptr[1], -twist_ptr[2]};
-  ::cunlsdx::lie::SO3LeftJacobianInverse(temp, jacobian_inv_ptr, jacobian_inv_pitch);
+  dx::lie::SO3LeftJacobianInverse(temp, jacobian_inv_ptr, jacobian_inv_pitch);
 }
 
 /**
@@ -161,7 +161,7 @@ __global__ void log_se3_kernel(const float *transform, const size_t transform_pi
     return;
   }
   float xi[6];  // written last: twist and transform may alias
-  ::cunlsdx::lie::SE3Log(transform + tid * transform_stride, transform_pitch, xi);
+  dx::lie::SE3Log(transform + tid * transform_stride, transform_pitch, xi);
   memcpy(twist + tid * twist_stride, xi, 6 * sizeof(float));
 }
 
@@ -186,14 +186,16 @@ __global__ void jacobian_left_se3_kernel(const float *twist, const size_t twist_
   }
   float xi[6];
 #pragma unroll
-  for (int i = 0; i < 6; i++) xi[i] = twist[tid * twist_stride + i];
-  ::cunlsdx::lie::SE3LeftJacobian(xi, jacobian + tid * jacobian_stride, jacobian_pitch);
+  for (int i = 0; i < 6; i++) {
+    xi[i] = twist[tid * twist_stride + i];
+  }
+  dx::lie::SE3LeftJacobian(xi, jacobian + tid * jacobian_stride, jacobian_pitch);
 }
 
 /**
  * @brief CUDA kernel to compute the inverse right Jacobian of SE(3),
  * J_r^{-1}(xi) = J_l^{-1}(-xi), for a batch of 6D twist vectors
- * (::cunlsdx::lie::SE3LeftJacobianInverse):
+ * (dx::lie::SE3LeftJacobianInverse):
  *   [ J_l^{-1}(phi)                          |      0          ]
  *   [ -J_l^{-1}(phi) @ Q(xi) @ J_l^{-1}(phi)| J_l^{-1}(phi)  ]
  * evaluated at -xi.
@@ -212,8 +214,10 @@ __global__ void __launch_bounds__(128, 4)
   }
   float xi[6];
 #pragma unroll
-  for (int i = 0; i < 6; i++) xi[i] = -twist[tid * twist_stride + i];
-  ::cunlsdx::lie::SE3LeftJacobianInverse(xi, jacobian + tid * jacobian_stride, jacobian_pitch);
+  for (int i = 0; i < 6; i++) {
+    xi[i] = -twist[tid * twist_stride + i];
+  }
+  dx::lie::SE3LeftJacobianInverse(xi, jacobian + tid * jacobian_stride, jacobian_pitch);
 }
 
 //-------------------------------- FUNCTIONS --------------------------------
@@ -337,7 +341,7 @@ __global__ void log_se2_kernel(const float *transforms, size_t transform_stride,
     return;
   }
 
-  ::cunlsdx::lie::SE2Log(transforms + idx * transform_stride, tangent + idx * tangent_stride);
+  dx::lie::SE2Log(transforms + idx * transform_stride, tangent + idx * tangent_stride);
 }
 
 /**
@@ -352,7 +356,7 @@ __global__ void log_se2_kernel(const float *transforms, size_t transform_stride,
  *               [0,                      0,              1 ]] where cot =
  * sin(alpha)/(1 - cos(alpha)).
  *
- * Evaluated by ::cunlsdx::lie::SE2RightJacobianInverse (float32-safe series near alpha = 0).
+ * Evaluated by dx::lie::SE2RightJacobianInverse (float32-safe series near alpha = 0).
  */
 template <int kUnused = 0>
 __global__ void __launch_bounds__(256, 4)
@@ -366,7 +370,7 @@ __global__ void __launch_bounds__(256, 4)
   const float *xi = tangent + idx * tangent_stride;
   float *J = jacobians + idx * jacobian_stride;
 
-  ::cunlsdx::lie::SE2RightJacobianInverse(xi[0], xi[1], xi[2], J);
+  dx::lie::SE2RightJacobianInverse(xi[0], xi[1], xi[2], J);
 }
 
 inline Status ComputeLogSE2(cudaStream_t stream, const float *transforms, size_t transform_stride,
@@ -416,7 +420,7 @@ __global__ void log_sim2_kernel(const float *transforms, size_t transform_stride
     return;
   }
 
-  ::cunlsdx::lie::Sim2Log(transforms + idx * transform_stride, tangent + idx * tangent_stride);
+  dx::lie::Sim2Log(transforms + idx * transform_stride, tangent + idx * tangent_stride);
 }
 
 template <int kUnused = 0>
@@ -430,7 +434,7 @@ __global__ void __launch_bounds__(256, 4)
 
   const float *xi = tangent + idx * tangent_stride;
   float *J = jacobians + idx * jacobian_stride;
-  ::cunlsdx::lie::Sim2RightJacobianInverse(xi[0], xi[1], xi[2], xi[3], J);
+  dx::lie::Sim2RightJacobianInverse(xi[0], xi[1], xi[2], xi[3], J);
 }
 
 // ============================================================================
@@ -465,7 +469,7 @@ inline Status ComputeJacobianRightInverseSim2(cudaStream_t stream, const float *
 /**
  * @brief Sim(3) logarithm map: 4x4 matrix -> tangent [w, u, lambda].
  *
- * Extracts w = Log_SO3(R) with the shared ::cunlsdx::lie::SO3Log (accurate at
+ * Extracts w = Log_SO3(R) with the shared dx::lie::SO3Log (accurate at
  * every angle, half-turns included: there the axis comes from the symmetric
  * part of R), lambda = log(s) from the (3,3) entry, and u = V^{-1} * t where V
  * is the Sim(3) V-matrix built from (theta^2 = |w|^2, lambda).
@@ -481,11 +485,11 @@ __global__ void log_sim3_kernel(const float *transforms, size_t transform_stride
     return;
   }
 
-  ::cunlsdx::lie::Sim3Log(transforms + idx * transform_stride, tangent + idx * tangent_stride);
+  dx::lie::Sim3Log(transforms + idx * transform_stride, tangent + idx * tangent_stride);
 }
 
 /** @brief J_r^{-1}(xi) of Sim(3), one element per thread
- * (::cunlsdx::lie::Sim3RightJacobianInverse). */
+ * (dx::lie::Sim3RightJacobianInverse). */
 constexpr size_t kSim3JacBlockSize = 128;
 
 template <int kUnused = 0>
@@ -496,8 +500,8 @@ __global__ void __launch_bounds__(128, 5)
   if (idx >= size) {
     return;
   }
-  ::cunlsdx::lie::Sim3RightJacobianInverse(tangent + idx * tangent_stride,
-                                           jacobians + idx * jacobian_stride);
+  dx::lie::Sim3RightJacobianInverse(tangent + idx * tangent_stride,
+                                    jacobians + idx * jacobian_stride);
 }
 
 // ============================================================================
@@ -535,7 +539,6 @@ constexpr size_t kBlockSize = 256;
 
 // The per-element SL(4) math (hat, vee, matrix exp / log) is cuNLSDx's
 // (cunlsdx/lie/sl4.cuh).
-using namespace ::cunlsdx::lie;
 
 // ============================================================================
 // CUDA Kernels
@@ -553,7 +556,7 @@ __global__ void ExpSL4Kernel(const float *twist, size_t twist_stride, size_t tra
   float *out = transform + tid * transform_stride;
 
   float E[16];
-  SL4Exp(xi, E);
+  dx::lie::SL4Exp(xi, E);
 
 #pragma unroll
   for (int r = 0; r < 4; ++r) {
@@ -584,7 +587,7 @@ __global__ void LogSL4Kernel(const float *transform, size_t transform_pitch,
       Mrow[r * 4 + c] = M[r * transform_pitch + c];
     }
   }
-  SL4Log(Mrow, xi);
+  dx::lie::SL4Log(Mrow, xi);
 }
 
 // Fill 15×15 identity matrices.

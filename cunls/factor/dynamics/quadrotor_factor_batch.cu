@@ -33,7 +33,9 @@ namespace {
 cunlsdx::factor::QuadrotorParameters ToCunlsdx(const QuadrotorParameters &p) {
   cunlsdx::factor::QuadrotorParameters dx;
   dx.mass = p.mass;
-  for (int k = 0; k < 3; ++k) dx.inertia[k] = p.inertia[k];
+  for (int k = 0; k < 3; ++k) {
+    dx.inertia[k] = p.inertia[k];
+  }
   dx.arm_length = p.arm_length;
   dx.torque_coefficient = p.torque_coefficient;
   dx.linear_drag = p.linear_drag;
@@ -62,13 +64,15 @@ bool QuadrotorFactorBatch::Evaluate(float *residuals, float *jacobians,
                                     const int *factor_ids, size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeQuadrotor(items, time_steps_,
                                                                    ToCunlsdx(parameters_), stream));
   return true;

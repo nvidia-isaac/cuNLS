@@ -18,12 +18,12 @@
 /**
  * @file kinematics_kernels.cuh
  * @brief Linearize kinematic factors on articulated robots, and the two steps of
- * the link-frame wrapper (device part: cunlsdx/factor/kinematics.cuh). Each function
- * evaluates the items of `items` (cunlsdx/core/items.h) on `stream` without host
+ * the link-frame wrapper (device part: cunls/factor/kinematics/kinematics_device.cuh). Each
+ * function evaluates the items of `items` (cunls/factor/factor_items.h) on `stream` without host
  * synchronization and returns a Status.
  *
  * `v` is the kinematic tree (host copy of the struct, device arrays); each item's state 0 is an
- * articulation instance (cunlsdx/factor/articulation.h) whose cache of link poses and motion
+ * articulation instance (cunls/state/articulation_view.h) whose cache of link poses and motion
  * columns is current. Jacobians have v.num_dofs columns for it.
  */
 
@@ -35,15 +35,13 @@
 #include <type_traits>
 
 #include "cunls/common/kernel_status.h"
-#include "cunlsdx/core/items.h"
-#include "cunlsdx/factor/articulation.h"
-#include "cunlsdx/factor/kinematics.cuh"
+#include "cunls/factor/factor_items.h"
+#include "cunls/factor/kinematics/kinematics_device.cuh"
+#include "cunls/state/articulation_view.h"
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
 namespace factor {
-using namespace ::cunlsdx::factor;
 
 namespace detail {
 
@@ -52,8 +50,12 @@ template <LinkTargetRows kRows>
 Status LinkTarget(const ArticulationView &v, const FactorItems &items, const int *links,
                   const float *frames, const float *targets, const float *weights,
                   cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0) return Status::kSuccess;
-  if (links == nullptr || targets == nullptr) return Status::kInvalidValue;
+  if (items.num_items <= 0 || items.num_factors <= 0) {
+    return Status::kSuccess;
+  }
+  if (links == nullptr || targets == nullptr) {
+    return Status::kInvalidValue;
+  }
   const size_t num_items = static_cast<size_t>(items.num_items);
   float *jacobians = items.jacobians;
   auto launch = [&](auto group) {
@@ -130,8 +132,12 @@ inline Status LinearizeLinkPose(const ArticulationView &v, const FactorItems &it
  */
 inline Status LinearizePosture(const ArticulationView &v, const FactorItems &items,
                                const float *targets, const float *weights, cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0 || v.num_dofs == 0) return Status::kSuccess;
-  if (targets == nullptr) return Status::kInvalidValue;
+  if (items.num_items <= 0 || items.num_factors <= 0 || v.num_dofs == 0) {
+    return Status::kSuccess;
+  }
+  if (targets == nullptr) {
+    return Status::kInvalidValue;
+  }
   const size_t n = static_cast<size_t>(items.num_items);
   float *jacobians = items.jacobians;
   auto launch = [&](auto group) {
@@ -167,7 +173,9 @@ inline Status LinearizePosture(const ArticulationView &v, const FactorItems &ite
 inline Status LinearizeMimicJoint(const ArticulationView &v, const FactorItems &items,
                                   const int *mimic_dofs, const int *reference_dofs,
                                   const float *coefficients, cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0) return Status::kSuccess;
+  if (items.num_items <= 0 || items.num_factors <= 0) {
+    return Status::kSuccess;
+  }
   if (mimic_dofs == nullptr || reference_dofs == nullptr || coefficients == nullptr) {
     return Status::kInvalidValue;
   }
@@ -201,7 +209,9 @@ inline Status GatherLinkFrames(const ArticulationView &v, const LinkFrameSlotMap
                                const FactorItems &items, const int *topology_links,
                                const float *frame_offsets, float *frames, float **inner_pointers,
                                cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0) return Status::kSuccess;
+  if (items.num_items <= 0 || items.num_factors <= 0) {
+    return Status::kSuccess;
+  }
   if (topology_links == nullptr || frames == nullptr || inner_pointers == nullptr) {
     return Status::kInvalidValue;
   }
@@ -224,11 +234,17 @@ inline Status CarryLinkFrameJacobians(const ArticulationView &v, const LinkFrame
                                       const FactorItems &items, const int *topology_links,
                                       const float *frames, const float *inner_jacobians,
                                       cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0) return Status::kSuccess;
+  if (items.num_items <= 0 || items.num_factors <= 0) {
+    return Status::kSuccess;
+  }
   // No output columns (a zero-DOF topology whose inner slots are all frame slots): nothing to
   // carry, and a zero-size launch would fail.
-  if (items.jacobians == nullptr || map.outer_cols == 0) return Status::kSuccess;
-  if (topology_links == nullptr || frames == nullptr) return Status::kInvalidValue;
+  if (items.jacobians == nullptr || map.outer_cols == 0) {
+    return Status::kSuccess;
+  }
+  if (topology_links == nullptr || frames == nullptr) {
+    return Status::kInvalidValue;
+  }
   const size_t threads = static_cast<size_t>(items.num_items) * static_cast<size_t>(map.outer_cols);
   CarryLinkFrameJacobianKernel<>
       <<<cunls::kernels::detail::GridSize(threads, kKinematicsBlock), kKinematicsBlock, 0,

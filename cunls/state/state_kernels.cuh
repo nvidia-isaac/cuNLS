@@ -35,9 +35,8 @@
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
+namespace dx = ::cunlsdx;
 namespace state {
-using namespace ::cunlsdx::manifold;
 namespace detail {
 
 constexpr int kStateBlock = 256;
@@ -49,8 +48,8 @@ __global__ void VectorPlusKernel(const float *x, const float *delta, float *x_pl
   int tid = threadIdx.x + blockIdx.x * blockDim.x;
   if (tid < num_params) {
     const size_t offset = static_cast<size_t>(tid) * dim;  // num_params * dim can exceed INT_MAX
-    VectorPlus(x + offset, delta + offset, x_plus_delta + offset, tid, dim, lower, upper,
-               bound_values);
+    dx::manifold::VectorPlus(x + offset, delta + offset, x_plus_delta + offset, tid, dim, lower,
+                             upper, bound_values);
   }
 }
 
@@ -69,9 +68,12 @@ __global__ void PlusKernel(const float *__restrict__ x, const float *__restrict_
 template <void (*Plus)(const float *, const float *, float *), int kAmbient, int kTangent>
 Status Launch(const float *x, const float *delta, float *result, size_t num_states,
               cudaStream_t stream) {
-  if (num_states == 0) return Status::kSuccess;
-  if (num_states > static_cast<size_t>(INT_MAX))
+  if (num_states == 0) {
+    return Status::kSuccess;
+  }
+  if (num_states > static_cast<size_t>(INT_MAX)) {
     return Status::kInvalidValue;  // grid of int states
+  }
   const unsigned grid = cunls::kernels::detail::GridSize(num_states, kStateBlock);
   PlusKernel<Plus, kAmbient, kTangent>
       <<<grid, kStateBlock, 0, stream>>>(x, delta, result, static_cast<int>(num_states));
@@ -88,8 +90,12 @@ Status Launch(const float *x, const float *delta, float *result, size_t num_stat
 inline Status PlusVector(const float *x, const float *delta, float *result, size_t num_states,
                          int dim, cudaStream_t stream, const float *lower = nullptr,
                          const float *upper = nullptr, size_t bound_values = 0) {
-  if (num_states == 0) return Status::kSuccess;
-  if (num_states > static_cast<size_t>(INT_MAX)) return Status::kInvalidValue;  // int states
+  if (num_states == 0) {
+    return Status::kSuccess;
+  }
+  if (num_states > static_cast<size_t>(INT_MAX)) {
+    return Status::kInvalidValue;  // int states
+  }
   const unsigned grid = cunls::kernels::detail::GridSize(num_states, detail::kStateBlock);
   detail::VectorPlusKernel<><<<grid, detail::kStateBlock, 0, stream>>>(
       x, delta, result, static_cast<int>(num_states), dim, bound_values > 0 ? lower : nullptr,
@@ -100,37 +106,37 @@ inline Status PlusVector(const float *x, const float *delta, float *result, size
 /** @brief SO(2): 2 x 2 rotations, tangent θ. */
 inline Status PlusSO2(const float *x, const float *delta, float *result, size_t n,
                       cudaStream_t stream) {
-  return detail::Launch<SO2Plus, 4, 1>(x, delta, result, n, stream);
+  return detail::Launch<dx::manifold::SO2Plus, 4, 1>(x, delta, result, n, stream);
 }
 
 /** @brief SO(3): 3 x 3 rotations, tangent φ. */
 inline Status PlusSO3(const float *x, const float *delta, float *result, size_t n,
                       cudaStream_t stream) {
-  return detail::Launch<SO3Plus, 9, 3>(x, delta, result, n, stream);
+  return detail::Launch<dx::manifold::SO3Plus, 9, 3>(x, delta, result, n, stream);
 }
 
 /** @brief SE(2): 3 x 3 transforms, tangent [v_x, v_y, θ]. */
 inline Status PlusSE2(const float *x, const float *delta, float *result, size_t n,
                       cudaStream_t stream) {
-  return detail::Launch<SE2Plus, 9, 3>(x, delta, result, n, stream);
+  return detail::Launch<dx::manifold::SE2Plus, 9, 3>(x, delta, result, n, stream);
 }
 
 /** @brief SE(3): 4 x 4 transforms, tangent [φ, ρ]. */
 inline Status PlusSE3(const float *x, const float *delta, float *result, size_t n,
                       cudaStream_t stream) {
-  return detail::Launch<SE3Plus, 16, 6>(x, delta, result, n, stream);
+  return detail::Launch<dx::manifold::SE3Plus, 16, 6>(x, delta, result, n, stream);
 }
 
 /** @brief Sim(2): 3 x 3, tangent [u, θ, λ]. */
 inline Status PlusSim2(const float *x, const float *delta, float *result, size_t n,
                        cudaStream_t stream) {
-  return detail::Launch<Sim2Plus, 9, 4>(x, delta, result, n, stream);
+  return detail::Launch<dx::manifold::Sim2Plus, 9, 4>(x, delta, result, n, stream);
 }
 
 /** @brief Sim(3): 4 x 4, tangent [w, u, λ]. */
 inline Status PlusSim3(const float *x, const float *delta, float *result, size_t n,
                        cudaStream_t stream) {
-  return detail::Launch<Sim3Plus, 16, 7>(x, delta, result, n, stream);
+  return detail::Launch<dx::manifold::Sim3Plus, 16, 7>(x, delta, result, n, stream);
 }
 
 /**
@@ -139,12 +145,16 @@ inline Status PlusSim3(const float *x, const float *delta, float *result, size_t
  */
 inline Status PlusSL4(const float *x, const float *delta, float *result, size_t n, float *twists,
                       float *exp_delta, cudaStream_t stream) {
-  if (n == 0) return Status::kSuccess;
-  if (twists == nullptr || exp_delta == nullptr) return Status::kInvalidValue;
+  if (n == 0) {
+    return Status::kSuccess;
+  }
+  if (twists == nullptr || exp_delta == nullptr) {
+    return Status::kInvalidValue;
+  }
   CUNLS_KERNELS_CUDA(
       cudaMemcpyAsync(twists, delta, n * 15 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   CUNLS_KERNELS_RETURN_IF_ERROR(lie_batch::ComputeExpSL4(stream, twists, 15, 4, 16, n, exp_delta));
-  return detail::Launch<SL4Multiply, 16, 16>(x, exp_delta, result, n, stream);
+  return detail::Launch<dx::manifold::SL4Multiply, 16, 16>(x, exp_delta, result, n, stream);
 }
 
 }  // namespace state

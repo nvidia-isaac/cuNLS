@@ -46,7 +46,9 @@ int g_failures = 0;
 
 void Report(const char *name, bool ok) {
   std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
-  if (!ok) ++g_failures;
+  if (!ok) {
+    ++g_failures;
+  }
 }
 
 constexpr int kOut = 32;
@@ -79,13 +81,13 @@ __global__ void RulesKernel(float *out) {
   out[14] = RowViolation(-INFINITY, true);  // an unbounded side of a box bound: satisfied, 0
 }
 
-/** AugmentedLagrangianItem on the same rows as ResidualKernel; inequality rows c = (0.5, -2). */
+/** ApplyAugmentedLagrangian on the same rows as ResidualKernel; inequality rows c = (0.5, -2). */
 __global__ void ItemKernel(float *out) {
   float c[2] = {0.5f, 2.f}, J[4] = {1.f, 2.f, 3.f, 4.f};
   const float lambda[2] = {1.f, 0.f};
-  AugmentedLagrangianItem(c, J, 2, 2, lambda, 4.f, 1.f, false);
+  ApplyAugmentedLagrangian(c, J, 2, 2, lambda, 4.f, 1.f, false);
   float ci[2] = {0.5f, -2.f}, Ji[4] = {1.f, 2.f, 3.f, 4.f};
-  AugmentedLagrangianItem(ci, Ji, 2, 2, lambda, 4.f, 1.f, true);
+  ApplyAugmentedLagrangian(ci, Ji, 2, 2, lambda, 4.f, 1.f, true);
   out[0] = c[0];
   out[1] = c[1];
   out[2] = J[0];
@@ -95,15 +97,12 @@ __global__ void ItemKernel(float *out) {
   out[6] = Ji[2] + Ji[3];
 }
 
-/** One item, two rows (one equality, one inequality), Jacobian pitch 2. */
+/** One factor, two equality rows, Jacobian pitch 2: a thread per row (a subset of the rows). */
 __global__ void ResidualKernel(float *values, float *jacobians, const float *lambda,
                                const float *rho) {
-  cunlsdx::FactorItems items;
-  items.num_items = 1;
-  items.num_factors = 1;
-  items.residuals = values;
-  items.jacobians = jacobians;
-  AugmentedLagrangianRow(items, 2, 2, false, 1.f, lambda, rho, threadIdx.x);
+  const int row = threadIdx.x;
+  ApplyAugmentedLagrangian(values + row, jacobians + 2 * row, 1, 2, lambda + row, rho[0], 1.f,
+                           false);
 }
 
 /**
@@ -142,7 +141,9 @@ __global__ void OuterLoopKernel(float a, float b, bool inequality, float *out) {
     const float violation = UpdateRow(x - b, inequality, penalty, true, lambda);
     bool stalled = false;
     UpdateGroup(rule, violation, 1e-6f, false, prev, penalty, stalled);
-    if (violation <= 1e-6f || stalled) break;
+    if (violation <= 1e-6f || stalled) {
+      break;
+    }
   }
   out[0] = x;
   out[1] = lambda;

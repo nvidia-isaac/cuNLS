@@ -19,7 +19,7 @@
  * @file clearance_kernels.cuh
  * @brief Linearize the clearance factors of
  * cunlsdx/factor/clearance.cuh. Each function evaluates the items of `items`
- * (cunlsdx/core/items.h; one pose state per item, one residual) on `stream` without host
+ * (cunls/factor/factor_items.h; one pose state per item, one residual) on `stream` without host
  * synchronization and returns a Status. No scratch.
  */
 
@@ -28,14 +28,13 @@
 #include <cuda_runtime.h>
 
 #include "cunls/common/kernel_status.h"
-#include "cunlsdx/core/items.h"
+#include "cunls/factor/factor_items.h"
 #include "cunlsdx/factor/clearance.cuh"
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
+namespace dx = ::cunlsdx;
 namespace factor {
-using namespace ::cunlsdx::factor;
 
 namespace detail {
 namespace clearance {
@@ -62,7 +61,8 @@ __global__ void __launch_bounds__(kBlock)
     const int f = FactorItems{num_items, num_factors, factor_ids}.Factor(t);
     const float *o = obstacles + Model::kObstacleSize * static_cast<size_t>(f);
     const float *T = state_pointers[t];
-    model.template Item<kJacobian>(T, o, out + threadIdx.x * kStride);
+    float *row = out + threadIdx.x * kStride;  // residual, then the Jacobian row
+    model.Linearize(T, o, row, kJacobian ? row + 1 : nullptr);
   }
   __syncthreads();
 
@@ -82,8 +82,12 @@ __global__ void __launch_bounds__(kBlock)
 template <int kStride, typename Model>
 Status Launch(const Model &model, const FactorItems &items, const float *obstacles,
               cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0) return Status::kSuccess;
-  if (obstacles == nullptr) return Status::kInvalidValue;
+  if (items.num_items <= 0 || items.num_factors <= 0) {
+    return Status::kSuccess;
+  }
+  if (obstacles == nullptr) {
+    return Status::kInvalidValue;
+  }
   const unsigned blocks = cunls::kernels::detail::GridSize(items.num_items, kBlock);
   if (items.jacobians != nullptr) {
     ClearanceKernel<Model, kStride, true><<<blocks, kBlock, 0, stream>>>(
@@ -107,7 +111,8 @@ Status Launch(const Model &model, const FactorItems &items, const float *obstacl
  */
 inline Status LinearizeSE2DiskClearance(const FactorItems &items, const float *obstacles,
                                         float margin, cudaStream_t stream) {
-  return detail::clearance::Launch<5>(SE2DiskClearance{margin}, items, obstacles, stream);
+  return detail::clearance::Launch<5>(dx::factor::SE2DiskClearance{margin}, items, obstacles,
+                                      stream);
 }
 
 /**
@@ -116,7 +121,8 @@ inline Status LinearizeSE2DiskClearance(const FactorItems &items, const float *o
  */
 inline Status LinearizeSE3SphereClearance(const FactorItems &items, const float *obstacles,
                                           float margin, cudaStream_t stream) {
-  return detail::clearance::Launch<7>(SE3SphereClearance{margin}, items, obstacles, stream);
+  return detail::clearance::Launch<7>(dx::factor::SE3SphereClearance{margin}, items, obstacles,
+                                      stream);
 }
 
 }  // namespace factor

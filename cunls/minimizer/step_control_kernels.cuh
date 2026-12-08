@@ -34,9 +34,8 @@
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
+namespace dx = ::cunlsdx;
 namespace step {
-using namespace ::cunlsdx::step;
 namespace detail {
 
 constexpr int kThreads = 256;
@@ -45,20 +44,21 @@ inline unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 
 
 template <int kUnused = 0>
 __global__ void DampingKernel(size_t num_rows, size_t num_problems, const int *row_problem,
-                              DampingRule o, bool first, const int *outcome, const int *rejected,
-                              const float *quality, const float *lambda_in, float *lambda_out,
-                              const float *diagonal, float *damping) {
+                              dx::step::DampingRule o, bool first, const int *outcome,
+                              const int *rejected, const float *quality, const float *lambda_in,
+                              float *lambda_out, const float *diagonal, float *damping) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i < num_problems) {
-    lambda_out[i] = first ? o.initial_damping_factor
-                          : NextDampingFactor(o, lambda_in[i], outcome[i], rejected[i], quality[i]);
+    lambda_out[i] =
+        first ? o.initial_damping_factor
+              : dx::step::NextDampingFactor(o, lambda_in[i], outcome[i], rejected[i], quality[i]);
   }
   if (i < num_rows) {
     const int p = row_problem != nullptr ? row_problem[i] : 0;
     const float lambda =
         first ? o.initial_damping_factor
-              : NextDampingFactor(o, lambda_in[p], outcome[p], rejected[p], quality[p]);
-    damping[i] = DiagonalDampingTerm(diagonal[i], lambda, o.min_diagonal);
+              : dx::step::NextDampingFactor(o, lambda_in[p], outcome[p], rejected[p], quality[p]);
+    damping[i] = dx::step::DiagonalDampingTerm(diagonal[i], lambda, o.min_diagonal);
   }
 }
 
@@ -70,13 +70,15 @@ __global__ void LmClassifyKernel(size_t num_problems, const float *cost, const f
                                  float relative_reduction_tolerance, float step_accept_threshold,
                                  float *quality, int *reject, int *converged) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems || !active[p]) return;
-  StepMeasurements step{};
+  if (p >= num_problems || !active[p]) {
+    return;
+  }
+  dx::step::StepMeasurements step{};
   step.new_cost = new_cost[p];
   step.step_norm_squared = step_squared[p];
   step.step_curvature = matrix_weight[p];
   step.step_diagonal_curvature = diag_weight[p];
-  const StepDecision d = ClassifyLmStepByCost(
+  const dx::step::StepDecision d = dx::step::ClassifyLmStepByCost(
       cost[p], step, lambda[p],
       {state_tolerance, cost_tolerance, relative_reduction_tolerance, step_accept_threshold});
   quality[p] = d.gain_ratio;
@@ -90,12 +92,14 @@ __global__ void GnClassifyKernel(size_t num_problems, const float *cost, const f
                                  float state_tolerance, float cost_tolerance, int *reject,
                                  int *converged) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems || !active[p]) return;
-  StepMeasurements step{};
+  if (p >= num_problems || !active[p]) {
+    return;
+  }
+  dx::step::StepMeasurements step{};
   step.new_cost = new_cost[p];
   step.step_norm_squared = step_squared[p];
-  const StepDecision d =
-      ClassifyGnStepByCost(cost[p], step, {state_tolerance, cost_tolerance, 0.f, 0.f});
+  const dx::step::StepDecision d =
+      dx::step::ClassifyGnStepByCost(cost[p], step, {state_tolerance, cost_tolerance, 0.f, 0.f});
   reject[p] = d.rejected;
   converged[p] = d.convergence;
 }
@@ -109,12 +113,14 @@ __global__ void GnClassifyKernel(size_t num_problems, const float *cost, const f
  * is read.
  */
 inline Status LmDamping(size_t num_rows, size_t num_problems, const int *row_problem,
-                        const DampingRule &rule, bool first, const int *outcome,
+                        const dx::step::DampingRule &rule, bool first, const int *outcome,
                         const int *rejected, const float *quality, const float *lambda_in,
                         float *lambda_out, const float *diagonal, float *damping,
                         cudaStream_t stream) {
   const size_t n = num_rows > num_problems ? num_rows : num_problems;
-  if (n == 0) return Status::kSuccess;
+  if (n == 0) {
+    return Status::kSuccess;
+  }
   detail::DampingKernel<><<<detail::Blocks(n), detail::kThreads, 0, stream>>>(
       num_rows, num_problems, row_problem, rule, first, outcome, rejected, quality, lambda_in,
       lambda_out, diagonal, damping);
@@ -132,7 +138,9 @@ inline Status LmClassify(size_t num_problems, const float *cost, const float *ne
                          float state_tolerance, float cost_tolerance,
                          float relative_reduction_tolerance, float step_accept_threshold,
                          float *quality, int *reject, int *converged, cudaStream_t stream) {
-  if (num_problems == 0) return Status::kSuccess;
+  if (num_problems == 0) {
+    return Status::kSuccess;
+  }
   detail::LmClassifyKernel<><<<detail::Blocks(num_problems), detail::kThreads, 0, stream>>>(
       num_problems, cost, new_cost, step_squared, diag_weight, matrix_weight, lambda, active,
       state_tolerance, cost_tolerance, relative_reduction_tolerance, step_accept_threshold, quality,
@@ -144,7 +152,9 @@ inline Status LmClassify(size_t num_problems, const float *cost, const float *ne
 inline Status GnClassify(size_t num_problems, const float *cost, const float *new_cost,
                          const float *step_squared, const int *active, float state_tolerance,
                          float cost_tolerance, int *reject, int *converged, cudaStream_t stream) {
-  if (num_problems == 0) return Status::kSuccess;
+  if (num_problems == 0) {
+    return Status::kSuccess;
+  }
   detail::GnClassifyKernel<><<<detail::Blocks(num_problems), detail::kThreads, 0, stream>>>(
       num_problems, cost, new_cost, step_squared, active, state_tolerance, cost_tolerance, reject,
       converged);

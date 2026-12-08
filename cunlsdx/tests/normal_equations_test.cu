@@ -47,7 +47,9 @@ int g_failures = 0;
 
 void Report(const char *name, bool ok) {
   std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
-  if (!ok) ++g_failures;
+  if (!ok) {
+    ++g_failures;
+  }
 }
 
 template <typename T>
@@ -65,21 +67,32 @@ std::vector<T> ToHost(const T *ptr, size_t count) {
   return host;
 }
 
-// Items with two states of tangent sizes 3 and 2 (J = 5), m = 4 residuals.
+// Factors with two states of tangent sizes 3 and 2 (J = 5), m = 4 residuals.
 constexpr int kM = 4, kB = 2, kCols = 5;
 
-__global__ void AccumulateKernel(cunlsdx::FactorItems items, const int *columns, float *H, int ld,
-                                 float *g) {
+/** The linearized factors of a test: kM residuals and a row-major kM x J Jacobian each. */
+struct Factors {
+  int count;               ///< Factors.
+  const float *residuals;  ///< kM floats per factor.
+  const float *jacobians;  ///< kM J floats per factor.
+};
+
+__global__ void AccumulateKernel(Factors factors, const int *columns, float *H, int ld, float *g) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= items.num_items) return;
+  if (t >= factors.count) {
+    return;
+  }
   const int dims[kB] = {3, 2};
   const cunlsdx::normal::DenseStorage storage{columns + kB * t, H, ld, g};
-  cunlsdx::normal::AccumulateItem<true>(items, t, kM, kB, dims, storage);
+  cunlsdx::normal::AddToNormalEquations<true>(factors.jacobians + t * kM * kCols,
+                                              factors.residuals + t * kM, kM, kB, dims, storage);
 }
 
 __global__ void CurvatureKernel(const float *H, int n, const float *delta, float *out) {
   const int i = threadIdx.x;
-  if (i >= n) return;
+  if (i >= n) {
+    return;
+  }
   const cunlsdx::normal::StepCurvature c =
       cunlsdx::normal::StepCurvatureRow(H + i * n, n, delta, i);
   atomicAdd(out, c.curvature);
@@ -134,7 +147,7 @@ __global__ void DecisionKernel(float *out) {
 }
 
 void TestDenseAccumulation() {
-  // 200 items over 30 states; state 0 is fixed (no columns).
+  // 200 factors over 30 states; state 0 is fixed (no columns).
   const int num_states = 30, num_items = 200;
   const int dims[kB] = {3, 2};
   std::mt19937 rng(7);
@@ -152,8 +165,12 @@ void TestDenseAccumulation() {
       columns[kB * t + b] = column(item_states[kB * t + b]);
     }
   }
-  for (float &v : jac) v = u(rng);
-  for (float &v : res) v = u(rng);
+  for (float &v : jac) {
+    v = u(rng);
+  }
+  for (float &v : res) {
+    v = u(rng);
+  }
 
   // Host reference.
   std::vector<double> H(n * n, 0.0), g(n, 0.0);
@@ -167,10 +184,16 @@ void TestDenseAccumulation() {
     const float *J = jac.data() + t * kM * kCols;
     const float *r = res.data() + t * kM;
     for (int i = 0; i < kCols; ++i) {
-      if (global[i] < 0) continue;
-      for (int k = 0; k < kM; ++k) g[global[i]] += double(J[k * kCols + i]) * r[k];
+      if (global[i] < 0) {
+        continue;
+      }
+      for (int k = 0; k < kM; ++k) {
+        g[global[i]] += double(J[k * kCols + i]) * r[k];
+      }
       for (int j = 0; j < kCols; ++j) {
-        if (global[j] < 0) continue;
+        if (global[j] < 0) {
+          continue;
+        }
         for (int k = 0; k < kM; ++k) {
           H[global[i] * n + global[j]] += double(J[k * kCols + i]) * J[k * kCols + j];
         }
@@ -182,33 +205,39 @@ void TestDenseAccumulation() {
   int *d_columns = ToDevice(columns);
   float *d_H = ToDevice(std::vector<float>(n * n, 0.f)),
         *d_g = ToDevice(std::vector<float>(n, 0.f));
-  cunlsdx::FactorItems items;
-  items.num_items = num_items;
-  items.num_factors = num_items;
-  items.residuals = d_res;
-  items.jacobians = d_jac;
-  AccumulateKernel<<<(num_items + 63) / 64, 64>>>(items, d_columns, d_H, n, d_g);
+  const Factors factors{num_items, d_res, d_jac};
+  AccumulateKernel<<<(num_items + 63) / 64, 64>>>(factors, d_columns, d_H, n, d_g);
   CHECK_CUDA(cudaDeviceSynchronize());
   const std::vector<float> h_H = ToHost(d_H, n * n), h_g = ToHost(d_g, n);
 
   // Entry by entry: a NaN entry fails its comparison.
   bool matches = true;
-  for (int i = 0; i < n * n; ++i) matches &= std::fabs(h_H[i] - H[i]) < 1e-4;
-  for (int i = 0; i < n; ++i) matches &= std::fabs(h_g[i] - g[i]) < 1e-4;
+  for (int i = 0; i < n * n; ++i) {
+    matches &= std::fabs(h_H[i] - H[i]) < 1e-4;
+  }
+  for (int i = 0; i < n; ++i) {
+    matches &= std::fabs(h_g[i] - g[i]) < 1e-4;
+  }
   // Both triangles hold the same sums, added in a different order by the atomics.
   bool symmetric = true;
   for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < i; ++j) symmetric &= std::fabs(h_H[i * n + j] - h_H[j * n + i]) < 1e-5f;
+    for (int j = 0; j < i; ++j) {
+      symmetric &= std::fabs(h_H[i * n + j] - h_H[j * n + i]) < 1e-5f;
+    }
   }
   Report("dense_accumulation_matches_host", matches);
   Report("dense_accumulation_is_symmetric", symmetric);
 
   // Curvature terms δᵀHδ and δᵀ diag(H) δ.
   std::vector<float> delta(n);
-  for (float &v : delta) v = u(rng);
+  for (float &v : delta) {
+    v = u(rng);
+  }
   double dHd = 0.0, dDd = 0.0;
   for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < n; ++j) dHd += delta[i] * double(h_H[i * n + j]) * delta[j];
+    for (int j = 0; j < n; ++j) {
+      dHd += delta[i] * double(h_H[i * n + j]) * delta[j];
+    }
     dDd += double(delta[i]) * delta[i] * h_H[i * n + i];
   }
   float *d_delta = ToDevice(delta), *d_out = ToDevice(std::vector<float>(2, 0.f));
@@ -248,10 +277,10 @@ using cunlsdx::normal::View;
 struct StorageProblem {
   std::vector<int> dim, column;  // per state; column -1: fixed
   int n = 0;                     // free unknowns
-  // Two item batches (one Jacobian width each): slot dims {6, 3} and {3, 3}.
+  // Two factor batches (one Jacobian width each): slot dims {6, 3} and {3, 3}.
   struct Batch {
     int dims[2];
-    std::vector<int> states;  // 2 per item
+    std::vector<int> states;  // 2 per factor
     std::vector<float> jac, res;
   } batches[2];
 };
@@ -265,10 +294,14 @@ StorageProblem MakeStorageProblem() {
     p.dim.push_back(s % 3 == 0 ? 6 : 3);
     const bool fixed = s == 0 || s == 1;
     p.column.push_back(fixed ? -1 : p.n);
-    if (!fixed) p.n += p.dim[s];
+    if (!fixed) {
+      p.n += p.dim[s];
+    }
   }
   std::vector<int> six, three;
-  for (int s = 0; s < num_states; ++s) (p.dim[s] == 6 ? six : three).push_back(s);
+  for (int s = 0; s < num_states; ++s) {
+    (p.dim[s] == 6 ? six : three).push_back(s);
+  }
   const int m = kM;
   for (int k = 0; k < 2; ++k) {
     StorageProblem::Batch &b = p.batches[k];
@@ -279,7 +312,7 @@ StorageProblem MakeStorageProblem() {
     std::uniform_int_distribution<int> pick_three(0, static_cast<int>(three.size()) - 1);
     for (int t = 0; t < 60; ++t) {
       const int a = first[pick_first(rng)];
-      // Every 7th item of the 3 + 3 batch puts one state in both slots.
+      // Every 7th factor of the 3 + 3 batch puts one state in both slots.
       const int c = (k == 1 && t % 7 == 0) ? a : three[pick_three(rng)];
       b.states.push_back(a);
       b.states.push_back(c);
@@ -287,8 +320,12 @@ StorageProblem MakeStorageProblem() {
     const int cols = b.dims[0] + b.dims[1];
     b.jac.resize(b.states.size() / 2 * m * cols);
     b.res.resize(b.states.size() / 2 * m);
-    for (float &v : b.jac) v = u(rng);
-    for (float &v : b.res) v = u(rng);
+    for (float &v : b.jac) {
+      v = u(rng);
+    }
+    for (float &v : b.res) {
+      v = u(rng);
+    }
   }
   return p;
 }
@@ -303,15 +340,23 @@ void Reference(const StorageProblem &p, std::vector<double> &H, std::vector<doub
       std::vector<int> global(cols);
       for (int slot = 0, c = 0; slot < 2; ++slot) {
         const int col = p.column[b.states[2 * t + slot]];
-        for (int k = 0; k < b.dims[slot]; ++k, ++c) global[c] = col < 0 ? -1 : col + k;
+        for (int k = 0; k < b.dims[slot]; ++k, ++c) {
+          global[c] = col < 0 ? -1 : col + k;
+        }
       }
       const float *J = b.jac.data() + t * kM * cols;
       const float *r = b.res.data() + t * kM;
       for (int i = 0; i < cols; ++i) {
-        if (global[i] < 0) continue;
-        for (int k = 0; k < kM; ++k) g[global[i]] += double(J[k * cols + i]) * r[k];
+        if (global[i] < 0) {
+          continue;
+        }
+        for (int k = 0; k < kM; ++k) {
+          g[global[i]] += double(J[k * cols + i]) * r[k];
+        }
         for (int j = 0; j < cols; ++j) {
-          if (global[j] < 0) continue;
+          if (global[j] < 0) {
+            continue;
+          }
           for (int k = 0; k < kM; ++k) {
             H[global[i] * p.n + global[j]] += double(J[k * cols + i]) * J[k * cols + j];
           }
@@ -330,16 +375,22 @@ Pattern MakePattern(const StorageProblem &p, int s, View view) {
   const int tiles = p.n / s;
   std::vector<std::set<int>> rows(tiles);
   auto connect = [&](int a, int b) {
-    if (p.column[a] < 0 || p.column[b] < 0) return;
+    if (p.column[a] < 0 || p.column[b] < 0) {
+      return;
+    }
     for (int i = 0; i < p.dim[a] / s; ++i) {
       for (int j = 0; j < p.dim[b] / s; ++j) {
         const int r = p.column[a] / s + i, c = p.column[b] / s + j;
-        if ((view == View::kLower && r < c) || (view == View::kUpper && r > c)) continue;
+        if ((view == View::kLower && r < c) || (view == View::kUpper && r > c)) {
+          continue;
+        }
         rows[r].insert(c);
       }
     }
   };
-  for (size_t a = 0; a < p.dim.size(); ++a) connect(a, a);
+  for (size_t a = 0; a < p.dim.size(); ++a) {
+    connect(a, a);
+  }
   for (const StorageProblem::Batch &b : p.batches) {
     for (size_t t = 0; t < b.states.size() / 2; ++t) {
       connect(b.states[2 * t], b.states[2 * t + 1]);
@@ -356,25 +407,30 @@ Pattern MakePattern(const StorageProblem &p, int s, View view) {
 }
 
 /**
- * Adds every item to a storage: one thread per item (kWarp false) or one warp per item. The
- * sparse storages (s > 0) first find the item's write offsets in the pattern.
+ * Adds every factor to a storage: one thread per factor (kWarp false) or one warp per factor. The
+ * sparse storages (s > 0) first find the factor's write offsets in the pattern.
  */
 template <bool kWarp>
-__global__ void StorageKernel(cunlsdx::FactorItems items, const int *item_columns, int d0, int d1,
-                              int s, const int *row_offsets, const int *col_indices, float *values,
-                              int n, float *g, View view) {
+__global__ void StorageKernel(Factors factors, const int *item_columns, int d0, int d1, int s,
+                              const int *row_offsets, const int *col_indices, float *values, int n,
+                              float *g, View view) {
   __shared__ float stage[4][cunlsdx::normal::WarpStageFloats(kM, 9)];
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int t = kWarp ? blockIdx.x * 4 + warp : blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= items.num_items) return;
+  if (t >= factors.count) {
+    return;
+  }
   const int dims[2] = {d0, d1};
   const int *columns = item_columns + 2 * t;
+  const float *jacobian = factors.jacobians + t * kM * (d0 + d1);
+  const float *residual = factors.residuals + t * kM;
   int write_offsets[4];
   auto run = [&](const auto &storage) {
     if constexpr (kWarp) {
-      cunlsdx::normal::AccumulateItemWarp(items, t, kM, 2, dims, stage[warp], lane, storage);
+      cunlsdx::normal::AddToNormalEquationsWarp(jacobian, residual, kM, 2, dims, stage[warp], lane,
+                                                storage);
     } else {
-      cunlsdx::normal::AccumulateItem<true>(items, t, kM, 2, dims, storage);
+      cunlsdx::normal::AddToNormalEquations<true>(jacobian, residual, kM, 2, dims, storage);
     }
   };
   if (s == 0) {
@@ -408,19 +464,17 @@ void Assemble(const StorageProblem &p, int s, View view, bool warp, std::vector<
   std::vector<void *> buffers;
   for (const StorageProblem::Batch &b : p.batches) {
     std::vector<int> item_columns;
-    for (int state : b.states) item_columns.push_back(p.column[state]);
+    for (int state : b.states) {
+      item_columns.push_back(p.column[state]);
+    }
     float *d_jac = ToDevice(b.jac), *d_res = ToDevice(b.res);
     int *d_item_columns = ToDevice(item_columns);
-    cunlsdx::FactorItems items;
-    items.num_items = static_cast<int>(b.states.size() / 2);
-    items.num_factors = items.num_items;
-    items.residuals = d_res;
-    items.jacobians = d_jac;
+    const Factors factors{static_cast<int>(b.states.size() / 2), d_res, d_jac};
     if (warp) {
-      StorageKernel<true><<<(items.num_items + 3) / 4, 128>>>(
-          items, d_item_columns, b.dims[0], b.dims[1], s, d_rows, d_cols, d_values, n, d_g, view);
+      StorageKernel<true><<<(factors.count + 3) / 4, 128>>>(
+          factors, d_item_columns, b.dims[0], b.dims[1], s, d_rows, d_cols, d_values, n, d_g, view);
     } else {
-      StorageKernel<false><<<1, 64>>>(items, d_item_columns, b.dims[0], b.dims[1], s, d_rows,
+      StorageKernel<false><<<1, 64>>>(factors, d_item_columns, b.dims[0], b.dims[1], s, d_rows,
                                       d_cols, d_values, n, d_g, view);
     }
     buffers.insert(buffers.end(), {(void *)d_jac, (void *)d_res, (void *)d_item_columns});
@@ -444,7 +498,9 @@ void Assemble(const StorageProblem &p, int s, View view, bool warp, std::vector<
     }
   }
   buffers.insert(buffers.end(), {(void *)d_values, (void *)d_g, (void *)d_rows, (void *)d_cols});
-  for (void *ptr : buffers) CHECK_CUDA(cudaFree(ptr));
+  for (void *ptr : buffers) {
+    CHECK_CUDA(cudaFree(ptr));
+  }
 }
 
 void TestStorages() {
@@ -486,7 +542,9 @@ void TestStorages() {
         const std::string name =
             std::string(c.name) + "_" + view_name + (warp ? "_warp" : "_thread") + "_matches_host";
         Report(name.c_str(), matches);
-        if (!matches) std::printf("    max error %.3g\n", err);
+        if (!matches) {
+          std::printf("    max error %.3g\n", err);
+        }
       }
     }
   }

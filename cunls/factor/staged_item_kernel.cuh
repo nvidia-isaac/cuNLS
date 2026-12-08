@@ -41,7 +41,7 @@
 #include <type_traits>
 
 #include "cunls/common/kernel_status.h"
-#include "cunlsdx/core/items.h"
+#include "cunls/factor/factor_items.h"
 
 namespace cunls {
 namespace kernels {
@@ -60,7 +60,7 @@ struct StagedLayout {
 
 template <class Op, bool kWithJacobian>
 __global__ void __launch_bounds__(32 * StagedLayout<Op, kWithJacobian>::kWarps)
-    StagedItemKernel(::cunlsdx::FactorItems items, const float *__restrict__ measurements) {
+    StagedItemKernel(::cunls::FactorItems items, const float *__restrict__ measurements) {
   using Layout = StagedLayout<Op, kWithJacobian>;
   constexpr int m = Op::kResiduals;
   constexpr int mj = Op::kResiduals * Op::kColumns;
@@ -69,7 +69,9 @@ __global__ void __launch_bounds__(32 * StagedLayout<Op, kWithJacobian>::kWarps)
   // The warp's first item, compared in 64 bits: the last, rounded-up warp of a launch near
   // INT_MAX items starts past INT_MAX. Whole warps return, so the shuffles stay warp-uniform.
   const size_t first_wide = (static_cast<size_t>(blockIdx.x) * Layout::kWarps + warp) * 32;
-  if (first_wide >= static_cast<size_t>(items.num_items)) return;
+  if (first_wide >= static_cast<size_t>(items.num_items)) {
+    return;
+  }
   const int first = static_cast<int>(first_wide);
   const int t = first + lane;
   const int count = items.num_items - first < 32 ? items.num_items - first : 32;
@@ -82,7 +84,9 @@ __global__ void __launch_bounds__(32 * StagedLayout<Op, kWithJacobian>::kWarps)
   __syncwarp();
   const float *src = stage[warp];
   float *res = items.residuals + static_cast<size_t>(first) * m;
-  for (int k = lane; k < count * m; k += 32) res[k] = src[(k / m) * Layout::kStride + k % m];
+  for (int k = lane; k < count * m; k += 32) {
+    res[k] = src[(k / m) * Layout::kStride + k % m];
+  }
   if constexpr (kWithJacobian) {
     float *jac = items.jacobians + static_cast<size_t>(first) * mj;
     for (int k = lane; k < count * mj; k += 32) {
@@ -96,10 +100,14 @@ __global__ void __launch_bounds__(32 * StagedLayout<Op, kWithJacobian>::kWarps)
  * items.jacobians is set and Op::kJacobian.
  */
 template <class Op>
-Status LaunchStagedItems(const ::cunlsdx::FactorItems &items, const float *measurements,
+Status LaunchStagedItems(const ::cunls::FactorItems &items, const float *measurements,
                          cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0) return Status::kSuccess;
-  if (measurements == nullptr || items.residuals == nullptr) return Status::kInvalidValue;
+  if (items.num_items <= 0 || items.num_factors <= 0) {
+    return Status::kSuccess;
+  }
+  if (measurements == nullptr || items.residuals == nullptr) {
+    return Status::kInvalidValue;
+  }
   auto launch = [&](auto with_jacobian) {
     constexpr bool kJ = decltype(with_jacobian)::value;
     constexpr int warps = StagedLayout<Op, kJ>::kWarps;
@@ -114,7 +122,9 @@ Status LaunchStagedItems(const ::cunlsdx::FactorItems &items, const float *measu
       done = true;
     }
   }
-  if (!done) launch(std::integral_constant<bool, false>());
+  if (!done) {
+    launch(std::integral_constant<bool, false>());
+  }
   return cunls::kernels::detail::Check(cudaPeekAtLastError());
 }
 

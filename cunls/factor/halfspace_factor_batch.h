@@ -67,7 +67,9 @@ class DynamicHalfspaceFactorBatch : public FactorBatch {
                 size_t num_factor_ids = 0) const final {
     const size_t num_factors = NumActiveFactors();
     const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-    if (num_items == 0 || num_factors == 0) return true;
+    if (num_items == 0 || num_factors == 0) {
+      return true;
+    }
     LaunchHalfspaceKernel(normals_, offsets_, state_pointers, residuals, jacobians,
                           static_cast<int>(dim_), num_items, factor_ids, num_factors, stream);
     return true;

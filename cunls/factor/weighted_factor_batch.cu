@@ -34,7 +34,9 @@ bool EvaluateWeighted(const FactorBatch &inner, float uniform_weight,
                       const int *factor_ids, size_t num_factor_ids) {
   const size_t num_factors = inner.NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
   if (!inner.Evaluate(residuals, jacobians, state_pointers, stream, factor_ids, num_items)) {
     return false;
   }
@@ -43,12 +45,12 @@ bool EvaluateWeighted(const FactorBatch &inner, float uniform_weight,
     const auto sizes = inner.StateSizes();
     pitch = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
   }
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::WeightFactorItems(
       items, inner.ResidualsSize(), pitch, uniform_weight, per_factor_weights, stream));
   return true;

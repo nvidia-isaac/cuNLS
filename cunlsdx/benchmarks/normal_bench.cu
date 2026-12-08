@@ -15,15 +15,15 @@
  * limitations under the License.
  */
 
-// Benchmark of the normal equations (cunlsdx/normal/): H += JᵀJ, g += Jᵀr from linearized items.
+// Benchmark of the normal equations (cunlsdx/normal/): H += JᵀJ, g += Jᵀr from linearized factors.
 //
-//   - sparse: a pose graph (6-DOF states, between items of m = 6, J = 12) into CSR and BSR
-//     (tiles 3 and 6), full and lower views; one thread per item (AccumulateItem) and one warp per
-//     item (AccumulateItemWarp);
+//   - sparse: a pose graph (6-DOF states, between factors of m = 6, J = 12) into CSR and BSR
+//     (tiles 3 and 6), full and lower views; one thread per factor (AddToNormalEquations) and one
+//     warp per factor (AddToNormalEquationsWarp);
 //   - dense: many small systems in shared memory, one block per system (the Warp tile case);
 //   - the pattern lookup (FindWriteOffsets), once per pattern.
 //
-// Bandwidth counts the bytes an item must read (its Jacobian and residuals) and the H / g
+// Bandwidth counts the bytes a factor must read (its Jacobian and residuals) and the H / g
 // entries it adds (read + write of each accumulated float), against the copy bandwidth.
 
 #include <algorithm>
@@ -34,25 +34,34 @@
 #include <vector>
 
 #include "bench_util.h"
-#include "cunlsdx/core/items.h"
 #include "cunlsdx/normal/assembly.cuh"
 
 namespace {
 
 using bench::Buffer;
-using cunlsdx::FactorItems;
 using cunlsdx::normal::View;
 
 constexpr int kDim = 6;       // state tangent size
-constexpr int kM = 6;         // residuals per item
-constexpr int kJ = 2 * kDim;  // Jacobian columns per item
+constexpr int kM = 6;         // residuals per factor
+constexpr int kJ = 2 * kDim;  // Jacobian columns per factor
 constexpr int kWarpsPerBlock = 8;
+
+/** The linearized factors: kM residuals and a row-major kM x kJ Jacobian each. */
+struct Factors {
+  int count;               ///< Factors.
+  const float *jacobians;  ///< kM kJ floats per factor.
+  const float *residuals;  ///< kM floats per factor.
+  __device__ const float *Jacobian(int t) const {
+    return jacobians + static_cast<size_t>(t) * kM * kJ;
+  }
+  __device__ const float *Residual(int t) const { return residuals + static_cast<size_t>(t) * kM; }
+};
 
 // ---------------------------------------------------------------- sparse
 
 struct Graph {
   int num_states = 0;
-  std::vector<int> item_states;  // 2 per item
+  std::vector<int> item_states;  // 2 per factor
 };
 
 /** A pose graph: odometry chain plus random loop closures to nearby states. */
@@ -77,7 +86,9 @@ struct HostPattern {
 /** Tile pattern (tile size s) of the graph in a view: every state's tiles x its neighbours'. */
 HostPattern MakePattern(const Graph &g, int s, View view) {
   std::vector<std::set<int>> neighbours(g.num_states);
-  for (int a = 0; a < g.num_states; ++a) neighbours[a].insert(a);
+  for (int a = 0; a < g.num_states; ++a) {
+    neighbours[a].insert(a);
+  }
   for (size_t t = 0; t < g.item_states.size() / 2; ++t) {
     neighbours[g.item_states[2 * t]].insert(g.item_states[2 * t + 1]);
     neighbours[g.item_states[2 * t + 1]].insert(g.item_states[2 * t]);
@@ -91,7 +102,9 @@ HostPattern MakePattern(const Graph &g, int s, View view) {
       for (int b : neighbours[a]) {
         for (int j = 0; j < tiles_per_state; ++j) {
           const int col = b * tiles_per_state + j;
-          if ((view == View::kLower && row < col) || (view == View::kUpper && row > col)) continue;
+          if ((view == View::kLower && row < col) || (view == View::kUpper && row > col)) {
+            continue;
+          }
           p.col_indices.push_back(col);
         }
       }
@@ -104,42 +117,50 @@ HostPattern MakePattern(const Graph &g, int s, View view) {
 __global__ void WriteOffsetsKernel(int num_items, const int *columns, int s, const int *rows,
                                    const int *cols, int *write_offsets) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= num_items) return;
+  if (t >= num_items) {
+    return;
+  }
   cunlsdx::normal::FindWriteOffsets(2, columns + 2 * t, s, rows, cols, write_offsets + 4 * t);
 }
 
-__global__ void BsrThreadKernel(FactorItems items, const int *columns, int s, const int *rows,
+__global__ void BsrThreadKernel(Factors items, const int *columns, int s, const int *rows,
                                 const int *write_offsets, float *values, float *g, View view) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= items.num_items) return;
+  if (t >= items.count) {
+    return;
+  }
   const int dims[2] = {kDim, kDim};
-  cunlsdx::normal::AccumulateItem<true>(
-      items, t, kM, 2, dims,
+  cunlsdx::normal::AddToNormalEquations<true>(
+      items.Jacobian(t), items.Residual(t), kM, 2, dims,
       cunlsdx::normal::BsrStorage<int>{columns + 2 * t, 2, s, rows, write_offsets + 4 * t, values,
                                        g, view});
 }
 
-__global__ void BsrWarpKernel(FactorItems items, const int *columns, int s, const int *rows,
+__global__ void BsrWarpKernel(Factors items, const int *columns, int s, const int *rows,
                               const int *write_offsets, float *values, float *g, View view) {
   __shared__ float stage[kWarpsPerBlock][cunlsdx::normal::WarpStageFloats(kM, kJ)];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int t = blockIdx.x * kWarpsPerBlock + warp;
-  if (t >= items.num_items) return;
+  if (t >= items.count) {
+    return;
+  }
   const int dims[2] = {kDim, kDim};
-  cunlsdx::normal::AccumulateItemWarp(
-      items, t, kM, 2, dims, stage[warp], lane,
+  cunlsdx::normal::AddToNormalEquationsWarp(
+      items.Jacobian(t), items.Residual(t), kM, 2, dims, stage[warp], lane,
       cunlsdx::normal::BsrStorage<int>{columns + 2 * t, 2, s, rows, write_offsets + 4 * t, values,
                                        g, view});
 }
 
-/** Reads every item's Jacobian and residuals once (the memory floor of any assembly). */
+/** Reads every factor's Jacobian and residuals once (the memory floor of any assembly). */
 __global__ void ReadFloorKernel(const float *data, size_t n, float *sink) {
   float acc = 0.f;
   for (size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; k < n;
        k += static_cast<size_t>(gridDim.x) * blockDim.x) {
     acc += data[k];
   }
-  if (acc == 12345.f) *sink = acc;
+  if (acc == 12345.f) {
+    *sink = acc;
+  }
 }
 
 void BenchSparse(double copy_bw) {
@@ -148,17 +169,19 @@ void BenchSparse(double copy_bw) {
   std::mt19937 rng(5);
   std::uniform_real_distribution<float> u(-1.f, 1.f);
   std::vector<float> jac(static_cast<size_t>(num_items) * kM * kJ), res(num_items * kM);
-  for (float &v : jac) v = u(rng);
-  for (float &v : res) v = u(rng);
+  for (float &v : jac) {
+    v = u(rng);
+  }
+  for (float &v : res) {
+    v = u(rng);
+  }
   Buffer<float> d_jac(jac), d_res(res);
   std::vector<int> columns;
-  for (int s : graph.item_states) columns.push_back(s * kDim);
+  for (int s : graph.item_states) {
+    columns.push_back(s * kDim);
+  }
   Buffer<int> d_columns(columns);
-  FactorItems items;
-  items.num_items = num_items;
-  items.num_factors = num_items;
-  items.jacobians = d_jac.ptr;
-  items.residuals = d_res.ptr;
+  const Factors items{num_items, d_jac.ptr, d_res.ptr};
   const int n = num_states * kDim;
   Buffer<float> d_g(n);
   const double item_bytes = 4.0 * (kM * kJ + kM);
@@ -188,7 +211,7 @@ void BenchSparse(double copy_bw) {
     });
     bench::Report((std::string("pattern_lookup_") + c.name).c_str(), lookup_us, num_items,
                   4.0 * num_items * (2 + 4), copy_bw);
-    // Each item adds J² Hessian entries (both triangles; about half in a triangle view) and J
+    // Each factor adds J² Hessian entries (both triangles; about half in a triangle view) and J
     // gradient entries: an atomic read-modify-write of 8 bytes each.
     const double adds = c.view == View::kFull ? kJ * kJ + kJ : kJ * (kJ + 1) / 2 + kJ;
     const double bytes = num_items * (item_bytes + 8.0 * adds);
@@ -219,8 +242,9 @@ void BenchSparse(double copy_bw) {
       diff = std::max(diff, double(std::fabs(by_warp[k] - by_thread[k])));
       norm = std::max(norm, double(std::fabs(by_thread[k])));
     }
-    if (diff > 1e-4 * norm)
+    if (diff > 1e-4 * norm) {
       std::printf("  MISMATCH warp vs thread: %.3g (scale %.3g)\n", diff, norm);
+    }
   }
 }
 
@@ -230,36 +254,50 @@ constexpr int kStates = 8;                // per system (state 0 fixed)
 constexpr int kN = kDim * (kStates - 1);  // unknowns per system
 constexpr int kItemsPerSystem = 24;
 
-__global__ void DenseThreadKernel(FactorItems items, const int *columns, float *out) {
+__global__ void DenseThreadKernel(Factors items, const int *columns, float *out) {
   __shared__ float H[kN * kN], g[kN];
-  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) H[k] = 0.f;
-  for (int k = threadIdx.x; k < kN; k += blockDim.x) g[k] = 0.f;
+  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) {
+    H[k] = 0.f;
+  }
+  for (int k = threadIdx.x; k < kN; k += blockDim.x) {
+    g[k] = 0.f;
+  }
   __syncthreads();
   const int dims[2] = {kDim, kDim};
   for (int k = threadIdx.x; k < kItemsPerSystem; k += blockDim.x) {
     const int t = blockIdx.x * kItemsPerSystem + k;
-    cunlsdx::normal::AccumulateItem<true>(items, t, kM, 2, dims,
-                                          cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
+    cunlsdx::normal::AddToNormalEquations<true>(
+        items.Jacobian(t), items.Residual(t), kM, 2, dims,
+        cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
   }
   __syncthreads();
-  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) out[blockIdx.x * kN * kN + k] = H[k];
+  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) {
+    out[blockIdx.x * kN * kN + k] = H[k];
+  }
 }
 
-__global__ void DenseWarpKernel(FactorItems items, const int *columns, float *out) {
+__global__ void DenseWarpKernel(Factors items, const int *columns, float *out) {
   __shared__ float H[kN * kN], g[kN];
   __shared__ float stage[kWarpsPerBlock][cunlsdx::normal::WarpStageFloats(kM, kJ)];
-  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) H[k] = 0.f;
-  for (int k = threadIdx.x; k < kN; k += blockDim.x) g[k] = 0.f;
+  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) {
+    H[k] = 0.f;
+  }
+  for (int k = threadIdx.x; k < kN; k += blockDim.x) {
+    g[k] = 0.f;
+  }
   __syncthreads();
   const int dims[2] = {kDim, kDim};
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   for (int k = warp; k < kItemsPerSystem; k += kWarpsPerBlock) {
     const int t = blockIdx.x * kItemsPerSystem + k;
-    cunlsdx::normal::AccumulateItemWarp(items, t, kM, 2, dims, stage[warp], lane,
-                                        cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
+    cunlsdx::normal::AddToNormalEquationsWarp(
+        items.Jacobian(t), items.Residual(t), kM, 2, dims, stage[warp], lane,
+        cunlsdx::normal::DenseStorage{columns + 2 * t, H, kN, g});
   }
   __syncthreads();
-  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) out[blockIdx.x * kN * kN + k] = H[k];
+  for (int k = threadIdx.x; k < kN * kN; k += blockDim.x) {
+    out[blockIdx.x * kN * kN + k] = H[k];
+  }
 }
 
 void BenchDense(double copy_bw) {
@@ -268,8 +306,12 @@ void BenchDense(double copy_bw) {
   std::uniform_real_distribution<float> u(-1.f, 1.f);
   std::uniform_int_distribution<int> state(0, kStates - 1);
   std::vector<float> jac(static_cast<size_t>(num_items) * kM * kJ), res(num_items * kM);
-  for (float &v : jac) v = u(rng);
-  for (float &v : res) v = u(rng);
+  for (float &v : jac) {
+    v = u(rng);
+  }
+  for (float &v : res) {
+    v = u(rng);
+  }
   std::vector<int> columns;
   for (int t = 0; t < num_items; ++t) {
     const int a = state(rng), b = (a + 1 + state(rng) % (kStates - 1)) % kStates;
@@ -278,11 +320,7 @@ void BenchDense(double copy_bw) {
   }
   Buffer<float> d_jac(jac), d_res(res), out(static_cast<size_t>(num_systems) * kN * kN);
   Buffer<int> d_columns(columns);
-  FactorItems items;
-  items.num_items = num_items;
-  items.num_factors = num_items;
-  items.jacobians = d_jac.ptr;
-  items.residuals = d_res.ptr;
+  const Factors items{num_items, d_jac.ptr, d_res.ptr};
   const double bytes = num_items * 4.0 * (kM * kJ + kM) + 4.0 * out.count;
   const double thread_us = bench::MedianMicroseconds([&] {
     DenseThreadKernel<<<num_systems, 32 * kWarpsPerBlock>>>(items, d_columns.ptr, out.ptr);
@@ -298,7 +336,9 @@ void BenchDense(double copy_bw) {
   for (size_t k = 0; k < by_warp.size(); ++k) {
     diff = std::max(diff, double(std::fabs(by_warp[k] - by_thread[k])));
   }
-  if (diff > 1e-3) std::printf("  MISMATCH warp vs thread: %.3g\n", diff);
+  if (diff > 1e-3) {
+    std::printf("  MISMATCH warp vs thread: %.3g\n", diff);
+  }
 }
 
 }  // namespace

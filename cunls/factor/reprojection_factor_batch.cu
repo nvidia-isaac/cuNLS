@@ -54,12 +54,12 @@ bool ReprojectionFactorBatch::Evaluate(float *residuals, float *jacobians,
   if (num_items == 0 || NumActiveFactors() == 0) {
     return true;
   }
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(NumActiveFactors()),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(NumActiveFactors()),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeReprojection(
       items, Floats(observations_), Floats(poses_camera_from_rig_), z_threshold_, stream));
   return true;
@@ -88,12 +88,12 @@ bool PnPFactorBatch::Evaluate(float *residuals, float *jacobians,
   if (num_items == 0 || NumActiveFactors() == 0) {
     return true;
   }
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(NumActiveFactors()),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(NumActiveFactors()),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(
       cunls::kernels::factor::LinearizePnP(items, Floats(observations_), Floats(points_world_),
                                            Floats(poses_camera_from_rig_), z_threshold_, stream));

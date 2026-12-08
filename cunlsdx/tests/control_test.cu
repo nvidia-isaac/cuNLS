@@ -46,7 +46,9 @@ int g_failures = 0;
 
 void Report(const char *name, bool ok) {
   std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
-  if (!ok) ++g_failures;
+  if (!ok) {
+    ++g_failures;
+  }
 }
 
 constexpr int kOut = 64;
@@ -69,13 +71,17 @@ __global__ void AdvanceKernel(float *out) {
   State s = Begin(2.f, 0.f, false);
   const StepDecision reject{0.f, true, kNotConverged};
   bool taken = false;
-  for (int k = 0; k < 3; ++k) taken |= Advance(reject, 3.f, 1.f, false, policy, s);
+  for (int k = 0; k < 3; ++k) {
+    taken |= Advance(reject, 3.f, 1.f, false, policy, s);
+  }
   Put(out, 16, s);
   out[20] = taken;
   // A non-finite step counts as rejected and ends with kNonFiniteStep.
   s = Begin(2.f, 0.f, false);
   const StepDecision accept{1.f, false, kNotConverged};
-  for (int k = 0; k < 3; ++k) Advance(accept, NAN, 1.f, false, policy, s);
+  for (int k = 0; k < 3; ++k) {
+    Advance(accept, NAN, 1.f, false, policy, s);
+  }
   Put(out, 21, s);
   // A taken step resets the rejection count and sets the cost.
   s = Begin(2.f, 0.f, false);

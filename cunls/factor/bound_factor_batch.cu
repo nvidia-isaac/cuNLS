@@ -31,12 +31,12 @@ void LaunchBoundConstraintKernel(const float *lower, const float *upper,
                                  float const *const *state_pointers, float *values,
                                  float *jacobians, int dim, size_t num_items, const int *factor_ids,
                                  size_t num_factors, cudaStream_t stream) {
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   values,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 values,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeBound(items, lower, upper, dim, stream));
 }
 
@@ -44,12 +44,12 @@ void LaunchHalfspaceKernel(const float *normals, const float *offsets,
                            float const *const *state_pointers, float *residuals, float *jacobians,
                            int dim, size_t num_items, const int *factor_ids, size_t num_factors,
                            cudaStream_t stream) {
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(
       cunls::kernels::factor::LinearizeHalfspace(items, normals, offsets, dim, stream));
 }

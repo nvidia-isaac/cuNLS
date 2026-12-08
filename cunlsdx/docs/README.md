@@ -32,7 +32,7 @@ decisions that are easy to get wrong:
 
 | Module | Page | Use it for |
 |---|---|---|
-| `core` | [core.md](reference/core.md) | The `FactorItems` batch layout; fast loads and stores |
+| `core` | [core.md](reference/core.md) | Fast loads and coalesced stores |
 | `lie` | [lie.md](reference/lie.md) | Exp, Log, Jacobians, inverses of SO(3), SE(2), SE(3), Sim(2/3), SL(4) |
 | `manifold` | [manifold.md](reference/manifold.md) | x ⊞ δ for vectors and groups; box bounds |
 | `factor` | [factor.md](reference/factor.md) | Built-in residuals with analytic Jacobians (priors, betweens, motion, IMU, kinematics, ...) |
@@ -49,7 +49,7 @@ short section per function with its exact signature.
 | # | Tutorial | You will learn |
 |---|---|---|
 | 1 | [Residuals and robust losses](tutorials/01_residuals_and_losses.md) | Evaluate a factor, apply a loss, compute the cost |
-| 2 | [Normal equations](tutorials/02_normal_equations.md) | Accumulate H and g for many small problems, a warp per item |
+| 2 | [Normal equations](tutorials/02_normal_equations.md) | Accumulate H and g for many small problems, a warp per factor |
 | 3 | [A complete LM solve](tutorials/03_lm_solve.md) | The whole batched solve: damping, your solver, x ⊞ δ, `step::Decide` |
 | 4 | [Your own residuals and bounds](tutorials/04_custom_residuals_and_bounds.md) | Hand-written residuals; keep parameters inside a box |
 | 5 | [Large sparse systems](tutorials/05_sparse_systems.md) | CSR for cuDSS, BSR for Warp / cuSPARSE |
@@ -57,7 +57,7 @@ short section per function with its exact signature.
 
 The tutorials build on each other. Their code is checked by compiling it against the headers.
 The complete runnable program is
-[`examples/batched_pose_graph_lm.cu`](../examples/batched_pose_graph_lm.cu).
+[`examples/batched_pose_graph_lm/`](../examples/batched_pose_graph_lm/README.md).
 
 ## Conventions shared by every module
 
@@ -66,8 +66,9 @@ The complete runnable program is
 - **Storage**: row-major. Lie group elements are stored as their ambient matrices (SE(3): 4 x 4);
   Jacobians are row-major with columns state by state.
 - **Right perturbation**: x ⊞ δ = x Exp(δ). Every factor's Jacobian is taken this way.
-- **One thread, one item**: unless a function says *warp* (its name ends in `Warp`, and all 32
-  lanes call it with the same item) or it is a `__global__` kernel template.
+- **One thread, one factor**: unless a function says *warp* (its name ends in `Warp`, and all 32
+  lanes call it with the same factor). There are no batch forms: your kernel picks the factor and
+  gathers its pointers.
 - **Outputs may be `nullptr`** only where the reference says so.
 - **float32**: the step tests and the losses are written to stay correct at float32 precision.
 

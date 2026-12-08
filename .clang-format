@@ -1,2 +1,4 @@
 BasedOnStyle: Google
 ColumnLimit: 100
+# Braces on every if / for / while body, even one statement (AGENTS.md).
+InsertBraces: true

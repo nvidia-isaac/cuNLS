@@ -49,22 +49,25 @@ extern "C" __global__ void per_item(const float *xi, float *T, float *s, float *
   const loss::LossValue v = loss::Huber{1.0f}(s[threadIdx.x]);
   w[threadIdx.x] = v.derivative + loss::Cauchy{1.0f, 1.0f}(s[threadIdx.x]).derivative;
 }
-extern "C" __global__ void normal_equations(FactorItems items, const float *deltas, float *H,
-                                            float *g, float *delta, float *out) {
-  factor::VectorBetweenItem(items, threadIdx.x, deltas, 3);
+extern "C" __global__ void normal_equations(float *jacobians, float *residuals,
+                                            const float *deltas, float *H, float *g, float *delta,
+                                            float *out) {
   const int dims[2] = {3, 3}, columns[2] = {0, 3};
   __shared__ float stage[normal::WarpStageFloats(3, 6)];
-  normal::AccumulateItem<true>(items, threadIdx.x, 3, 2, dims,
-                            normal::DenseStorage{columns, H, 6, g, normal::View::kLower});
+  normal::AddToNormalEquations<true>(jacobians, residuals, 3, 2, dims,
+                                     normal::DenseStorage{columns, H, 6, g, normal::View::kLower});
   int offsets[4];
   normal::FindWriteOffsets(2, columns, 3, (const long long *)deltas, (const int *)deltas, offsets);
-  normal::AccumulateItemWarp(items, 0, 3, 2, dims, stage, threadIdx.x % 32,
-                          normal::BsrStorage<long long>{columns, 2, 3, (const long long *)deltas,
-                                                        offsets, H, g, normal::View::kLower});
-  normal::AccumulateItemWarp(items, 0, 3, 2, dims, stage, threadIdx.x % 32,
-                          normal::CsrStorage(columns, 2, (const int *)deltas, offsets, H, g));
-  normal::AccumulateItemWarp(items.jacobians, items.residuals, 3, 2, dims, stage, threadIdx.x % 32,
-                          normal::DenseStorage{columns, H, 6, g});
+  normal::AddToNormalEquationsWarp(jacobians, residuals, 3, 2, dims, stage, threadIdx.x % 32,
+                                   normal::BsrStorage<long long>{columns, 2, 3,
+                                                                 (const long long *)deltas,
+                                                                 offsets, H, g,
+                                                                 normal::View::kLower});
+  normal::AddToNormalEquationsWarp(jacobians, residuals, 3, 2, dims, stage, threadIdx.x % 32,
+                                   normal::CsrStorage(columns, 2, (const int *)deltas, offsets, H,
+                                                      g));
+  normal::AddToNormalEquationsWarp(jacobians, residuals, 3, 2, dims, stage, threadIdx.x % 32,
+                                   normal::DenseStorage{columns, H, 6, g});
   factor::VectorPriorLinearize(deltas, deltas + 3, 3, out, H);
   factor::VectorBetweenLinearize(deltas, deltas + 3, deltas + 6, 3, out, H);
   factor::SO2PriorLinearize(deltas, deltas + 4, out, H);
@@ -80,11 +83,10 @@ extern "C" __global__ void normal_equations(FactorItems items, const float *delt
                      step::ClassifyGnStep(2.f, m, tol).gain_ratio +
                      step::ClassifyGnStepByCost(2.f, m, tol).gain_ratio;
 }
-extern "C" __global__ void augmented_lagrangian(FactorItems items, float *c, float *lambda,
-                                                float *rho, int *status, float *x) {
+extern "C" __global__ void augmented_lagrangian(float *c, float *lambda, float *rho, int *status,
+                                                float *x) {
   const int i = threadIdx.x;
-  al::AugmentedLagrangianRow(items, 2, 6, true, 1.f, lambda, rho, i);
-  al::AugmentedLagrangianItem(c, x, 2, 1, lambda, rho[0], 1.f, false);
+  al::ApplyAugmentedLagrangian(c, x, 2, 1, lambda, rho[0], 1.f, false);
   const float v = al::RowViolation(c[i], i % 2 == 0);
   lambda[i] = al::NextMultiplier(lambda[i], rho[0], c[i], i % 2 == 0);
   bool stalled = false;
@@ -92,6 +94,37 @@ extern "C" __global__ void augmented_lagrangian(FactorItems items, float *c, flo
   rho[i] = al::NextPenalty(rule, v, c[0], rho[i], 1e-6f, false, stalled);
   status[i] = stalled ? 1 : 0;
   x[i] = v;
+}
+// Every factor, one factor per call (the templates are instantiated here).
+extern "C" __global__ void factors(float const *const *states, const float *in, float *r,
+                                   float *J) {
+  factor::SE2BetweenLinearize(in, in + 9, in + 18, r, J);
+  factor::SL4BetweenLinearize(in, in + 16, in + 32, r, J);
+  factor::SE3PriorLinearize(in, in + 16, r, J);
+  factor::BoxBoundLinearize(in, in + 3, in + 6, 3, r, J);
+  factor::HalfspaceLinearize(in, in + 3, 1.f, 3, r, J);
+  factor::PointToPointLinearize(in, in + 16, in + 19, r, J);
+  factor::PointToPlaneLinearize(in, in + 16, in + 19, in + 22, r, J);
+  factor::SymmetricPointToPlaneLinearize(in, in + 16, in + 19, in + 22, in + 25, r, J);
+  factor::ProjectionLinearize<true>(in, in + 16, nullptr, in + 19, 1e-3f, r, J);
+  factor::ProjectionLinearize<false>(in, in + 16, in + 32, in + 19, 1e-3f, r, J);
+  factor::SE3AxisAlignmentLinearize(in, in + 16, in + 32, r, J);
+  factor::SE3AxisOffsetLinearize(in, in + 16, in + 32, r, J);
+  factor::SE2DiskClearance{0.1f}.Linearize(in, in + 9, r, J);
+  factor::SE3SphereClearance{0.1f}.Linearize(in, in + 16, r, J);
+  factor::SE2Kinematics{}.Linearize(states, 0.1f, r, J);
+  factor::SE2DifferentialDrive{0.1f, 0.5f}.Linearize(states, 0.1f, r, J);
+  factor::SE2KinematicBicycle{1.f}.Linearize(states, 0.1f, r, J);
+  factor::SE3Kinematics{}.Linearize(states, 0.1f, r, J);
+  factor::SE3DifferentialDrive{0.1f, 0.5f}.Linearize(states, 0.1f, r, J);
+  factor::SE3KinematicBicycle{1.f}.Linearize(states, 0.1f, r, J);
+  factor::SO3Kinematics{}.Linearize(states, 0.1f, r, J);
+  factor::Quadrotor{}.Linearize(states, 0.1f, r, J);
+  factor::Quadruped{}.Linearize(states, 0.1f, in, in + 4, r, J);
+  factor::MotionPriorLinearize<factor::MotionSE3, 3>(states, 0.1f, r, J);
+  factor::MotionPriorLinearize<factor::MotionSO2, 2>(states, 0.1f, r, nullptr);
+  factor::ConstantVelocitySqrtInformation<6>(0.1f, in, J);
+  factor::ConstantAccelerationSqrtInformation<3>(0.1f, in, J);
 }
 )";
 
@@ -109,7 +142,9 @@ bool Compiles(const std::string &source, const std::string &name) {
     options.push_back(std::string("-I") + dir);
   }
   std::vector<const char *> argv;
-  for (const std::string &o : options) argv.push_back(o.c_str());
+  for (const std::string &o : options) {
+    argv.push_back(o.c_str());
+  }
   const nvrtcResult result =
       nvrtcCompileProgram(program, static_cast<int>(argv.size()), argv.data());
   size_t log_size = 0;

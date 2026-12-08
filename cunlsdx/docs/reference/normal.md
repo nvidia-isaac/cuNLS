@@ -3,19 +3,19 @@
 **Namespace** `cunlsdx::normal` · **Header** `cunlsdx/normal/assembly.cuh`
 
 Builds the Gauss-Newton normal equations H δ = −g, with H = Σ JᵀJ and g = Σ Jᵀr, one residual
-block (item) at a time. Entries go directly into the storage your linear solver takes: dense,
+block (factor) at a time. Entries go directly into the storage your linear solver takes: dense,
 CSR or BSR. This is where cuNLSDx stops and the linear solver starts. The module also gives the
 step curvatures (δᵀHδ and δᵀ diag(H) δ) that LM step control needs.
 
 ## Conventions
 
-- **Item**: one residual block, with `num_residuals` residuals and a row-major Jacobian. The
+- **Factor**: one residual block, with `num_residuals` residuals and a row-major Jacobian. The
   columns go state by state: `state_tangent_sizes[b]` columns for state slot b, so
   J = Σ `state_tangent_sizes` columns in all. Apply any robust loss first (`loss::ApplyLoss`).
 - **State offsets**: state slot b starts at row and column `state_offsets[b]` of H. A negative
   offset marks a fixed state, which has no rows or columns.
 - **Zero first**: accumulation adds, so zero H and g before each linearization.
-- **Both triangles**: off-diagonal item entries go to both triangles, unless a `View` keeps only
+- **Both triangles**: off-diagonal entries of a factor go to both triangles, unless a `View` keeps only
   one.
 
 ## At a glance
@@ -27,11 +27,10 @@ step curvatures (δᵀHδ and δᵀ diag(H) δ) that LM step control needs.
 | [`BsrStorage`](#bsrstorage) | Block sparse rows with square tiles |
 | [`CsrStorage`](#csrstorage) | Scalar CSR (BSR with 1 x 1 tiles), as cuDSS takes it |
 | [Storage interface](#storage-interface) | `HessianEntry`, `GradientEntry`: write your own storage |
-| [`AccumulateItemWarp`](#accumulateitemwarp) | Adds an item with a warp (the default) |
-| [`AccumulateItem`](#accumulateitem) | Adds an item on one thread |
+| [`AddToNormalEquationsWarp`](#addtonormalequationswarp) | Adds one factor with a warp (the default) |
+| [`AddToNormalEquations`](#addtonormalequations) | Adds one factor on one thread |
 | [`WarpStageFloats`](#warpstagefloats), `kMaxWarpStageFloats` | Shared memory per warp |
-| [`FindWriteOffsets`](#findwriteoffsets) | Sparse write offsets of an item, once per pattern |
-| [`FindTileInRow`](#findtileinrow) | One tile's position in a pattern row |
+| [`FindWriteOffsets`](#findwriteoffsets) | Sparse write offsets of a factor, once per pattern |
 | [`StepCurvatureRow`](#stepcurvaturerow) | One row's share of δᵀHδ and δᵀ diag(H) δ |
 
 | Storage | Layout | Typical solvers |
@@ -58,12 +57,12 @@ BSR selects whole tiles, and keeps diagonal tiles entire.
 
 ### `DenseStorage`
 
-Row-major n x n H and its gradient g, for one system. Build one per item, in the accumulating
+Row-major n x n H and its gradient g, for one system. Build one per factor, in the accumulating
 kernel.
 
 | Field | Meaning |
 |---|---|
-| `const int *state_offsets` | One per state slot of the item: its first row and column in H (negative: fixed) |
+| `const int *state_offsets` | One per state slot of the factor: its first row and column in H (negative: fixed) |
 | `float *hessian` | H, n x n, row-major |
 | `int leading_dimension` | Floats between consecutive rows of H (n for a packed matrix) |
 | `float *gradient` | g, n floats |
@@ -82,11 +81,11 @@ Block sparse rows with square `tile_size` x `tile_size` tiles, row-major within 
 
 | Field | Meaning |
 |---|---|
-| `const int *state_offsets` | One per state slot of the item: its first scalar row and column (negative: fixed) |
-| `int num_states` | State slots per item |
+| `const int *state_offsets` | One per state slot of the factor: its first scalar row and column (negative: fixed) |
+| `int num_states` | State slots per factor |
 | `int tile_size` | Tile side s (1: scalar CSR) |
 | `const Offset *row_offsets` | Tile rows + 1 offsets of the pattern (`int`, or `long long` for 64-bit offsets) |
-| `const int *write_offsets` | The item's `num_states x num_states` table from `FindWriteOffsets` |
+| `const int *write_offsets` | The factor's `num_states x num_states` table from `FindWriteOffsets` |
 | `float *tile_values` | s x s tiles in pattern order |
 | `float *gradient` | g, one entry per scalar row |
 | `View view` | Which triangle to keep (default `kFull`) |
@@ -117,10 +116,10 @@ with 1 x 1 tiles.
 | Parameter | | Meaning |
 |---|---|---|
 | `Offset` | template | Type of `row_offsets`: `int` or `long long` |
-| `state_offsets` | in | One per state slot of the item: its first row and column (negative: fixed) |
-| `num_states` | in | State slots per item |
+| `state_offsets` | in | One per state slot of the factor: its first row and column (negative: fixed) |
+| `num_states` | in | State slots per factor |
 | `row_offsets` | in | Rows + 1 offsets of the CSR pattern |
-| `write_offsets` | in | The item's table from `FindWriteOffsets` (with `tile_size = 1`) |
+| `write_offsets` | in | The factor's table from `FindWriteOffsets` (with `tile_size = 1`) |
 | `values` | out | The CSR values, in pattern order (zeroed beforehand) |
 | `gradient` | out | g, one entry per row (zeroed beforehand) |
 | `view` | in | Which triangle the pattern holds |
@@ -129,7 +128,7 @@ with 1 x 1 tiles.
 
 ### Storage interface
 
-Any type with these two members works with `AccumulateItem` and `AccumulateItemWarp`.
+Any type with these two members works with `AddToNormalEquations` and `AddToNormalEquationsWarp`.
 `DenseStorage` and `BsrStorage` implement them:
 
 ```cpp
@@ -139,7 +138,7 @@ __device__ float *GradientEntry(int a, int i) const;
 
 | Parameter | | Meaning |
 |---|---|---|
-| `a` | in | State slot of the row, in [0, the item's number of states) |
+| `a` | in | State slot of the row, in [0, the factor's number of states) |
 | `i` | in | Row within state a's tangent |
 | `b` | in | State slot of the column |
 | `j` | in | Column within state b's tangent |
@@ -149,27 +148,23 @@ or the triangle the view leaves out).
 
 ## Accumulation
 
-### `AccumulateItemWarp`
+### `AddToNormalEquationsWarp`
 
 ```cpp
 template <typename Storage>
-__device__ void AccumulateItemWarp(const float *jacobian, const float *residuals,
-                                   int num_residuals, int num_states,
-                                   const int *state_tangent_sizes, float *stage, int lane,
-                                   const Storage &storage);
-template <typename Storage>
-__device__ void AccumulateItemWarp(const FactorItems &items, int item, int num_residuals,
-                                   int num_states, const int *state_tangent_sizes,
-                                   float *stage, int lane, const Storage &storage);
+__device__ void AddToNormalEquationsWarp(const float *jacobian, const float *residuals,
+                                         int num_residuals, int num_states,
+                                         const int *state_tangent_sizes, float *stage, int lane,
+                                         const Storage &storage);
 ```
 
-Adds one item's JᵀJ to H and Jᵀr to g with the 32 lanes of a warp. This is the default way to
-build the normal equations: 4x to 28x faster than a thread per item for 12-column items.
+Adds one factor's JᵀJ to H and Jᵀr to g with the 32 lanes of a warp. This is the default way to
+build the normal equations: 4x to 28x faster than a thread per factor for 12-column factors.
 
 How it works:
 
-- All 32 lanes call it with the same item, so exit per warp, not per lane.
-- The lanes load the item into `stage` with coalesced loads.
+- All 32 lanes call it with the same factor, so exit per warp, not per lane.
+- The lanes load the factor's Jacobian and residuals into `stage` with coalesced loads.
 - They split the J(J + 1)/2 Hessian and J gradient entries among them, each written with an
   `atomicAdd`.
 
@@ -178,35 +173,30 @@ How it works:
 | `Storage` | template | `DenseStorage`, `BsrStorage`, or your own (see [Storage interface](#storage-interface)) |
 | `jacobian` | in | `num_residuals x J` floats, row-major, columns state by state |
 | `residuals` | in | `num_residuals` floats |
-| `items`, `item` | in | Second form: the batch ([`FactorItems`](core.md#factoritems), with Jacobians) and the item, the same for all lanes |
-| `num_residuals` | in | Residuals of the item |
-| `num_states` | in | State slots of the item |
+| `num_residuals` | in | Residuals of the factor |
+| `num_states` | in | State slots of the factor |
 | `state_tangent_sizes` | in | `num_states` entries: the tangent size of each state slot |
-| `stage` | in, out | This warp's own shared memory, at least `WarpStageFloats(num_residuals, J)` floats; free for the warp's next item once the call returns |
+| `stage` | in, out | This warp's own shared memory, at least `WarpStageFloats(num_residuals, J)` floats; free for the warp's next factor once the call returns |
 | `lane` | in | The calling lane, 0–31 |
 | `storage` | in | Where the entries go; its arrays are updated (zero them first) |
 
-### `AccumulateItem`
+### `AddToNormalEquations`
 
 ```cpp
 template <bool kAtomic, typename Storage>
-__device__ void AccumulateItem(const float *jacobian, const float *residuals, int num_residuals,
-                               int num_states, const int *state_tangent_sizes,
-                               const Storage &storage);
-template <bool kAtomic, typename Storage>
-__device__ void AccumulateItem(const FactorItems &items, int item, int num_residuals,
-                               int num_states, const int *state_tangent_sizes,
-                               const Storage &storage);
+__device__ void AddToNormalEquations(const float *jacobian, const float *residuals,
+                                     int num_residuals, int num_states,
+                                     const int *state_tangent_sizes, const Storage &storage);
 ```
 
 The same sum on the calling thread, with O(num_residuals · J²) work. Use it for tiny Jacobians,
-or when the caller already runs one item per thread.
+or when the caller already runs one factor per thread.
 
 | Parameter | | Meaning |
 |---|---|---|
 | `kAtomic` | template | `true`: `atomicAdd`, for threads adding to one system at once. `false`: plain adds, one thread per system |
 | `Storage` | template | As above |
-| `jacobian`, `residuals`, `items`, `item`, `num_residuals`, `num_states`, `state_tangent_sizes`, `storage` | in | As for `AccumulateItemWarp` |
+| `jacobian`, `residuals`, `num_residuals`, `num_states`, `state_tangent_sizes`, `storage` | in | As for `AddToNormalEquationsWarp` |
 
 ### `WarpStageFloats`
 
@@ -217,10 +207,10 @@ constexpr int kMaxWarpStageFloats = WarpStageFloats(15, 30);  // 465
 
 | Parameter | | Meaning |
 |---|---|---|
-| `num_residuals` | in | Residuals of the item |
-| `num_columns` | in | Jacobian columns J of the item |
+| `num_residuals` | in | Residuals of the factor |
+| `num_columns` | in | Jacobian columns J of the factor |
 
-**Returns** num_residuals · (J + 1): the shared-memory floats `AccumulateItemWarp` needs per warp.
+**Returns** num_residuals · (J + 1): the shared-memory floats `AddToNormalEquationsWarp` needs per warp.
 `kMaxWarpStageFloats` fits every built-in factor; the largest is the SL(4) between factor.
 
 ## Sparse write offsets
@@ -234,14 +224,14 @@ __device__ void FindWriteOffsets(int num_states, const int *state_offsets, int t
                                  int *write_offsets);
 ```
 
-Fills one item's `write_offsets` table, which `BsrStorage` and `CsrStorage` read. Run it once per
-pattern (a thread per item), not per iteration. It requires a pattern at state granularity: every
+Fills one factor's `write_offsets` table, which `BsrStorage` and `CsrStorage` read. Run it once per
+pattern (a thread per factor), not per iteration. It requires a pattern at state granularity: every
 tile row of a state holds the same tile columns.
 
 | Parameter | | Meaning |
 |---|---|---|
 | `Offset` | template | Type of `row_offsets` (`int` or `long long`) |
-| `num_states` | in | State slots of the item |
+| `num_states` | in | State slots of the factor |
 | `state_offsets` | in | `num_states` entries: each slot's first scalar row and column (negative: fixed) |
 | `tile_size` | in | Tile side s of the pattern (1 for CSR) |
 | `row_offsets` | in | Tile rows + 1 offsets of the pattern |
@@ -251,25 +241,6 @@ tile row of a state holds the same tile columns.
 Entry a · num_states + b of `write_offsets` is where state b's first tile sits in state a's
 first tile row, counted from the row's start. It is −1 for a fixed state, or for a block the
 pattern does not hold.
-
-### `FindTileInRow`
-
-```cpp
-template <typename Offset>
-__device__ int FindTileInRow(const Offset *row_offsets, const int *column_indices,
-                             int tile_row, int tile_column);
-```
-
-A binary search for one tile column in one tile row of a sorted pattern.
-
-| Parameter | | Meaning |
-|---|---|---|
-| `row_offsets` | in | Tile rows + 1 offsets of the pattern |
-| `column_indices` | in | Tile column of each stored tile, sorted within each row |
-| `tile_row` | in | The row to search |
-| `tile_column` | in | The column to find |
-
-**Returns** its position counted from the row's start, or −1 if the row does not hold it.
 
 ## Step curvature
 

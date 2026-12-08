@@ -15,8 +15,7 @@
  * limitations under the License.
  */
 
-// The IMU factor: the linearization kernels are in cunls/factor/imu_kernels.cuh, on cuNLSDx's
-// device functions.
+// The IMU factor: the linearization kernels are in cunls/factor/imu_kernels.cuh.
 
 #include <algorithm>
 #include <cstddef>
@@ -30,16 +29,21 @@ namespace cunls {
 
 namespace {
 
-/** The parameters as cuNLSDx's struct, copied field by field (a value, not a reinterpretation). */
-cunlsdx::factor::ImuParameters ToCunlsdx(const ImuParameters &p) {
-  cunlsdx::factor::ImuParameters dx;
-  for (int k = 0; k < 3; ++k) dx.gravity[k] = p.gravity[k];
+/** The parameters as the kernel's struct, copied field by field (a value, not a reinterpretation).
+ */
+kernels::factor::ImuParameters ToDevice(const ImuParameters &p) {
+  kernels::factor::ImuParameters dx;
+  for (int k = 0; k < 3; ++k) {
+    dx.gravity[k] = p.gravity[k];
+  }
   dx.gyro_noise_density = p.gyro_noise_density;
   dx.accel_noise_density = p.accel_noise_density;
   dx.integration_noise_density = p.integration_noise_density;
   dx.gyro_bias_random_walk = p.gyro_bias_random_walk;
   dx.accel_bias_random_walk = p.accel_bias_random_walk;
-  for (int k = 0; k < 16; ++k) dx.body_from_imu[k] = p.body_from_imu[k];
+  for (int k = 0; k < 16; ++k) {
+    dx.body_from_imu[k] = p.body_from_imu[k];
+  }
   return dx;
 }
 
@@ -68,18 +72,20 @@ bool ImuFactorBatch::Evaluate(float *residuals, float *jacobians,
                               const int *factor_ids, size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
   int group_size = 1;
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::ImuGroupSize(
       num_factors, num_samples_ / std::max<size_t>(1, Capacity()), &group_size));
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeImu(
-      items, imu_samples_, sample_offsets_, ToCunlsdx(parameters_), group_size, stream));
+      items, imu_samples_, sample_offsets_, ToDevice(parameters_), group_size, stream));
   return true;
 }
 

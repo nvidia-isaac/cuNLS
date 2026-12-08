@@ -18,7 +18,7 @@
 /**
  * @file prior_kernels.cuh
  * @brief Linearize prior factors, r = Log(Z⁻¹ X), J = J_r⁻¹(r) (vectors:
- * r = x - z, J = I). Each function evaluates the items of `items` (cunlsdx/core/items.h)
+ * r = x - z, J = I). Each function evaluates the items of `items` (cunls/factor/factor_items.h)
  * on `stream` without host synchronization and returns a Status.
  *
  * `measurements` holds the N measured elements, row-major, one after another (ambient floats
@@ -31,15 +31,14 @@
 #include <cuda_runtime.h>
 
 #include "cunls/common/kernel_status.h"
+#include "cunls/factor/factor_items.h"
 #include "cunls/factor/staged_item_kernel.cuh"
-#include "cunlsdx/core/items.h"
 #include "cunlsdx/factor/prior.cuh"
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
+namespace dx = ::cunlsdx;
 namespace factor {
-using namespace ::cunlsdx::factor;
 
 namespace detail {
 
@@ -66,7 +65,11 @@ __global__ void VectorPriorKernel(FactorItems items, const float *observations, 
 template <int kUnused = 0>
 __global__ void SO2PriorKernel(FactorItems items, const float *observations) {
   const int t = threadIdx.x + blockIdx.x * blockDim.x;
-  if (t < items.num_items) SO2PriorItem(items, t, observations);
+  if (t < items.num_items) {
+    dx::factor::SO2PriorLinearize(items.state_pointers[t],
+                                  observations + static_cast<size_t>(items.Factor(t)) * 4,
+                                  items.ItemResiduals(t, 1), items.ItemJacobian(t, 1));
+  }
 }
 
 inline bool Empty(const FactorItems &items) {
@@ -81,7 +84,9 @@ inline unsigned Grid(const FactorItems &items) {
 template <int kUnused = 0>
 __global__ void IdentityJacobianKernel(size_t total, float *jacobians) {
   const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (k < total) jacobians[k] = (k % 225) % 16 == 0 ? 1.f : 0.f;
+  if (k < total) {
+    jacobians[k] = (k % 225) % 16 == 0 ? 1.f : 0.f;
+  }
 }
 
 /**
@@ -106,7 +111,9 @@ struct PriorOp {
 /** @brief Vector prior of dimension @p dim: r = x - z, J = I. */
 inline Status LinearizeVectorPrior(const FactorItems &items, const float *measurements, int dim,
                                    cudaStream_t stream) {
-  if (detail::Empty(items)) return Status::kSuccess;
+  if (detail::Empty(items)) {
+    return Status::kSuccess;
+  }
   const size_t outputs =
       static_cast<size_t>(items.num_items) * dim * (items.jacobians != nullptr ? dim : 1);
   detail::VectorPriorKernel<><<<cunls::kernels::detail::GridSize(outputs, detail::kPriorBlock),
@@ -117,7 +124,9 @@ inline Status LinearizeVectorPrior(const FactorItems &items, const float *measur
 /** @brief SO(2) prior: r = Log(Zᵀ X) (1 float), J = 1. No scratch. */
 inline Status LinearizeSO2Prior(const FactorItems &items, const float *measurements,
                                 cudaStream_t stream) {
-  if (detail::Empty(items)) return Status::kSuccess;
+  if (detail::Empty(items)) {
+    return Status::kSuccess;
+  }
   detail::SO2PriorKernel<>
       <<<detail::Grid(items), detail::kPriorBlock, 0, stream>>>(items, measurements);
   return cunls::kernels::detail::Check(cudaPeekAtLastError());
@@ -129,36 +138,36 @@ inline Status LinearizeSO2Prior(const FactorItems &items, const float *measureme
 /** @brief SO(3) prior: r in R^3, J 3 x 3. */
 inline Status LinearizeSO3Prior(const FactorItems &items, const float *measurements,
                                 cudaStream_t stream) {
-  return detail::LaunchStagedItems<detail::PriorOp<SO3PriorLinearize, 9, 3>>(items, measurements,
-                                                                             stream);
+  return detail::LaunchStagedItems<detail::PriorOp<dx::factor::SO3PriorLinearize, 9, 3>>(
+      items, measurements, stream);
 }
 
 /** @brief SE(2) prior: r = [v_x, v_y, θ], J 3 x 3. */
 inline Status LinearizeSE2Prior(const FactorItems &items, const float *measurements,
                                 cudaStream_t stream) {
-  return detail::LaunchStagedItems<detail::PriorOp<SE2PriorLinearize, 9, 3>>(items, measurements,
-                                                                             stream);
+  return detail::LaunchStagedItems<detail::PriorOp<dx::factor::SE2PriorLinearize, 9, 3>>(
+      items, measurements, stream);
 }
 
 /** @brief SE(3) prior: r = [φ, ρ], J 6 x 6. */
 inline Status LinearizeSE3Prior(const FactorItems &items, const float *measurements,
                                 cudaStream_t stream) {
-  return detail::LaunchStagedItems<detail::PriorOp<SE3PriorLinearize, 16, 6>>(items, measurements,
-                                                                              stream);
+  return detail::LaunchStagedItems<detail::PriorOp<dx::factor::SE3PriorLinearize, 16, 6>>(
+      items, measurements, stream);
 }
 
 /** @brief Sim(2) prior: r = [u, θ, λ] (4 floats), J 4 x 4. */
 inline Status LinearizeSim2Prior(const FactorItems &items, const float *measurements,
                                  cudaStream_t stream) {
-  return detail::LaunchStagedItems<detail::PriorOp<Sim2PriorLinearize, 9, 4>>(items, measurements,
-                                                                              stream);
+  return detail::LaunchStagedItems<detail::PriorOp<dx::factor::Sim2PriorLinearize, 9, 4>>(
+      items, measurements, stream);
 }
 
 /** @brief Sim(3) prior: r = [w, u, λ] (7 floats), J 7 x 7. */
 inline Status LinearizeSim3Prior(const FactorItems &items, const float *measurements,
                                  cudaStream_t stream) {
-  return detail::LaunchStagedItems<detail::PriorOp<Sim3PriorLinearize, 16, 7>>(items, measurements,
-                                                                               stream);
+  return detail::LaunchStagedItems<detail::PriorOp<dx::factor::Sim3PriorLinearize, 16, 7>>(
+      items, measurements, stream);
 }
 
 /**
@@ -168,9 +177,11 @@ inline Status LinearizeSim3Prior(const FactorItems &items, const float *measurem
 inline Status LinearizeSL4Prior(const FactorItems &items, const float *measurements,
                                 cudaStream_t stream) {
   CUNLS_KERNELS_RETURN_IF_ERROR(
-      (detail::LaunchStagedItems<detail::PriorOp<SL4PriorLinearize, 16, 15, false>>(
+      (detail::LaunchStagedItems<detail::PriorOp<dx::factor::SL4PriorLinearize, 16, 15, false>>(
           items, measurements, stream)));
-  if (detail::Empty(items) || items.jacobians == nullptr) return Status::kSuccess;
+  if (detail::Empty(items) || items.jacobians == nullptr) {
+    return Status::kSuccess;
+  }
   const size_t total = static_cast<size_t>(items.num_items) * 225;
   detail::IdentityJacobianKernel<><<<cunls::kernels::detail::GridSize(total, detail::kPriorBlock),
                                      detail::kPriorBlock, 0, stream>>>(total, items.jacobians);

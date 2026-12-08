@@ -34,12 +34,12 @@ bool SO3PriorFactorBatch::Evaluate(float *residuals, float *jacobians,
   if (num_items == 0 || NumActiveFactors() == 0) {
     return true;
   }
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(NumActiveFactors()),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(NumActiveFactors()),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeSO3Prior(
       items, reinterpret_cast<const float *>(observations_ptr_), stream));
   return true;

@@ -33,7 +33,9 @@ namespace {
 cunlsdx::factor::QuadrupedParameters ToCunlsdx(const QuadrupedParameters &p) {
   cunlsdx::factor::QuadrupedParameters dx;
   dx.mass = p.mass;
-  for (int k = 0; k < 3; ++k) dx.inertia[k] = p.inertia[k];
+  for (int k = 0; k < 3; ++k) {
+    dx.inertia[k] = p.inertia[k];
+  }
   dx.gravity = p.gravity;
   return dx;
 }
@@ -63,13 +65,15 @@ bool QuadrupedFactorBatch::Evaluate(float *residuals, float *jacobians,
                                     const int *factor_ids, size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeQuadruped(
       items, time_steps_, contacts_, foot_positions_, ToCunlsdx(parameters_), stream));
   return true;

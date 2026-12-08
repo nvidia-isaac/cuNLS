@@ -47,7 +47,9 @@ struct Buffer {
   size_t count = 0;
   Buffer() = default;
   explicit Buffer(size_t n) : count(n) {
-    if (n > 0) CHECK_CUDA(cudaMalloc(&ptr, n * sizeof(T)));
+    if (n > 0) {
+      CHECK_CUDA(cudaMalloc(&ptr, n * sizeof(T)));
+    }
   }
   explicit Buffer(const std::vector<T> &host) : Buffer(host.size()) {
     if (count > 0) {
@@ -62,7 +64,9 @@ struct Buffer {
   }
   Buffer(const Buffer &) = delete;
   ~Buffer() {
-    if (ptr != nullptr) cudaFree(ptr);
+    if (ptr != nullptr) {
+      cudaFree(ptr);
+    }
   }
   std::vector<T> ToHost() const {
     std::vector<T> host(count);
@@ -93,7 +97,9 @@ double MedianMicroseconds(Launch launch, Before before, int reps = 21, int warmu
     CHECK_CUDA(cudaGetLastError());
     float ms = 0.f;
     CHECK_CUDA(cudaEventElapsedTime(&ms, start, stop));
-    if (r >= warmup) times.push_back(ms * 1e3f);
+    if (r >= warmup) {
+      times.push_back(ms * 1e3f);
+    }
   }
   CHECK_CUDA(cudaEventDestroy(start));
   CHECK_CUDA(cudaEventDestroy(stop));
@@ -138,10 +144,10 @@ inline double PrintDevice() {
 }
 
 /** One result line: time, throughput, bandwidth from `bytes` moved, and % of the copy bandwidth. */
-inline void Report(const char *name, double us, double items, double bytes, double copy_bw) {
+inline void Report(const char *name, double us, double factors, double bytes, double copy_bw) {
   const double gbs = bytes / (us * 1e3);
-  std::printf("BENCH %-44s %10.1f us %9.1f Mitems/s %8.1f GB/s %5.0f%% of copy\n", name, us,
-              items / us, gbs, 100.0 * gbs / copy_bw);
+  std::printf("BENCH %-44s %10.1f us %9.1f Mfactors/s %8.1f GB/s %5.0f%% of copy\n", name, us,
+              factors / us, gbs, 100.0 * gbs / copy_bw);
 }
 
 }  // namespace bench

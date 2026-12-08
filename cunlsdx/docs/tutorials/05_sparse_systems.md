@@ -31,7 +31,9 @@ __global__ void WriteOffsetsKernel(int num_edges, const int *edge_state_offsets,
                                    const int *row_offsets, const int *column_indices,
                                    int *write_offsets) {  // 2 x 2 per edge
   const int edge = blockIdx.x * blockDim.x + threadIdx.x;
-  if (edge >= num_edges) return;
+  if (edge >= num_edges) {
+    return;
+  }
   normal::FindWriteOffsets(/*num_states=*/2, edge_state_offsets + 2 * edge, /*tile_size=*/1,
                            row_offsets, column_indices, write_offsets + 4 * edge);
 }
@@ -52,12 +54,14 @@ __global__ void AssembleCsrKernel(int num_edges, const int *edge_state_offsets,
   __shared__ float stage[4][normal::WarpStageFloats(6, 12)];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int edge = blockIdx.x * 4 + warp;
-  if (edge >= num_edges) return;
+  if (edge >= num_edges) {
+    return;
+  }
   const int state_tangent_sizes[2] = {6, 6};
   const auto storage =
       normal::CsrStorage(edge_state_offsets + 2 * edge, 2, row_offsets, write_offsets + 4 * edge,
                          values, gradient, normal::View::kLower);
-  normal::AccumulateItemWarp(jacobians + 72 * edge, residuals + 6 * edge, 6, 2,
+  normal::AddToNormalEquationsWarp(jacobians + 72 * edge, residuals + 6 * edge, 6, 2,
                              state_tangent_sizes, stage[warp], lane, storage);
 }
 ```
@@ -91,6 +95,6 @@ product, δᵀDδ from the diagonal. Everything else follows [tutorial 3](03_lm_
 ## Check
 
 On a small graph, convert the CSR matrix to dense and compare it with `DenseStorage` results
-for the same items: the lower triangles must match exactly.
+for the same factors: the lower triangles must match exactly.
 
 **Next:** [6. Constraints with the augmented Lagrangian](06_constraints.md).

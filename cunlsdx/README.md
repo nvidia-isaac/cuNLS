@@ -15,18 +15,18 @@ problem.
 
 | Module | Provides |
 |---|---|
-| `factor` | Residuals with analytic Jacobians: priors and betweens of vectors and every group, motion priors, IMU preintegration, reprojection, registration, kinematics, dynamics, clearance, bounds |
+| `factor` | Residuals with analytic Jacobians, one function per factor (`<Name>Linearize`): priors and betweens of vectors and every group, motion priors, reprojection, registration, joint axes, dynamics, clearance, bounds |
 | `lie` | SO(3), SE(2), SE(3), Sim(2), Sim(3), SL(4): Exp, Log, Jacobians, inverses, adjoints |
 | `manifold` | x ⊞ δ for vectors and every group; box bounds (projection and active set) |
 | `loss` | Huber, Cauchy, Soft L1, Arctan, Tukey, Tolerant; weighting with the Triggs correction |
-| `normal` | H = Σ JᵀJ, g = Σ Jᵀr into dense, CSR (cuDSS) or BSR (Warp, cuSPARSE) storage, a warp per item |
+| `normal` | H = Σ JᵀJ, g = Σ Jᵀr into dense, CSR (cuDSS) or BSR (Warp, cuSPARSE) storage, a warp per factor |
 | `step` | Levenberg-Marquardt and Gauss-Newton step control: float32-robust step tests, damping, convergence, stopping with a reason |
 | `al` | Augmented Lagrangian: constraint rows as residuals, multiplier and penalty updates |
-| `core` | The `FactorItems` batch layout; vectorized and coalesced memory helpers |
+| `core` | Vectorized and coalesced memory helpers |
 
 ## How to use it
 
-A solve is a pipeline of kernels you launch. cuNLSDx does the per-item and per-problem work in
+A solve is a pipeline of kernels you launch. cuNLSDx does the per-factor and per-problem work in
 each:
 
 ```cpp
@@ -36,8 +36,8 @@ using namespace cunlsdx;
 // linearize: a thread (or warp) per residual block
 factor::SE2BetweenLinearize(left, right, measured, r, J);          // or your own residual
 loss::ApplyLoss(loss::Huber{0.1f}, r, J, 3, 6);
-normal::AccumulateItemWarp(J, r, 3, 2, tangent_sizes, stage, lane,
-                           normal::DenseStorage{offsets, H, n, g});
+normal::AddToNormalEquationsWarp(J, r, 3, 2, tangent_sizes, stage, lane,
+                                 normal::DenseStorage{offsets, H, n, g});
 
 // solve: damp, then your linear solver (cuSolverDx posv, Warp tile_cholesky, cuDSS, ...)
 H[i * n + i] += step::DiagonalDampingTerm(H[i * n + i], damping_factor, rule.min_diagonal);
@@ -50,8 +50,9 @@ bool take = step::Decide(step::kLevenbergMarquardt, rule, tolerances, policy, me
 
 Start with the documentation: **[docs/README.md](docs/README.md)** has a reference page per
 module and six tutorials, from one residual to a constrained solve.
-[`examples/batched_pose_graph_lm.cu`](examples/batched_pose_graph_lm.cu) is a complete program
-that solves 4096 pose graphs at once, with cuSolverDx or a built-in Cholesky.
+[`examples/batched_pose_graph_lm/`](examples/batched_pose_graph_lm/README.md) is a complete
+program that solves 4096 pose graphs at once, with cuSolverDx or a built-in Cholesky, split into one
+commented file per stage of the solve.
 
 ## Get it
 
@@ -83,7 +84,7 @@ What the tests cover:
 | `tests/normal_equations_test.cu` | Every storage, view and mapping against a host reference |
 | `tests/control_test.cu` | Step control |
 | `tests/al_test.cu` | The augmented Lagrangian, including a converging outer loop |
-| `tests/api_test.cu` | The one-call factors and losses |
+| `tests/api_test.cu` | The factors and losses |
 
 The example checks its own result. cuNLS's test suite runs every factor, state, loss and solver
 path through these functions.
@@ -95,8 +96,8 @@ rules, measured in `benchmarks/` as a percentage of the GPU's copy bandwidth:
 
 - **Store group elements from registers**: `Store16` (16-float elements) or `WriteWarpRows`
   (other sizes). Direct per-float stores reach 38–66%; staged stores reach 93–100%.
-- **Normal equations, a warp per item** (`AccumulateItemWarp`): 4–28x faster than a thread per
-  item.
+- **Normal equations, a warp per factor** (`AddToNormalEquationsWarp`): 4–28x faster than a thread per
+  factor.
 - **BSR over CSR** when the solver takes it: about 2x the bandwidth.
 
 | Primitive | RTX A6000 | RTX PRO 5000 Blackwell |

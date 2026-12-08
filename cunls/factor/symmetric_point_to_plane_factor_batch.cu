@@ -33,12 +33,12 @@ bool SymmetricPointToPlaneFactorBatch::Evaluate(float *residuals, float *jacobia
     return true;
   }
   static_assert(sizeof(Vector3) == 3 * sizeof(float), "points are 3 packed floats");
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(NumActiveFactors()),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(NumActiveFactors()),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeSymmetricPointToPlane(
       items, reinterpret_cast<const float *>(p_observations_ptr_),
       reinterpret_cast<const float *>(q_observations_ptr_),

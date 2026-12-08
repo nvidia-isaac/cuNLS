@@ -48,13 +48,15 @@ bool SE3DifferentialDriveFactorBatch::Evaluate(float *residuals, float *jacobian
                                                size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeSE3DifferentialDrive(
       items, time_steps_, wheel_radius_, track_width_, stream));
   return true;

@@ -32,8 +32,7 @@ stopping, warm starts ([tutorial 6](../tutorials/06_constraints.md)).
 
 | Name | Header | What it does |
 |---|---|---|
-| [`AugmentedLagrangianItem`](#augmentedlagrangianitem) | `residual.cuh` | An item's constraint rows to AL residuals, in place |
-| [`AugmentedLagrangianRow`](#augmentedlagrangianrow) | `residual.cuh` | The same for one row of a `FactorItems` batch |
+| [`ApplyAugmentedLagrangian`](#applyaugmentedlagrangian) | `residual.cuh` | A factor's constraint rows to AL residuals, in place |
 | [`UpdateRow`](#updaterow) | `outer.cuh` | Outer step, per row: violation and next multiplier |
 | [`UpdateGroup`](#updategroup) | `outer.cuh` | Outer step, per group: next penalty |
 | [`PenaltyRule`](#penaltyrule) | `outer.cuh` | How penalties grow |
@@ -43,15 +42,16 @@ stopping, warm starts ([tutorial 6](../tutorials/06_constraints.md)).
 
 ## Inner solve (`residual.cuh`)
 
-### `AugmentedLagrangianItem`
+### `ApplyAugmentedLagrangian`
 
 ```cpp
-__device__ void AugmentedLagrangianItem(float *values, float *jacobian, int num_rows,
-                                        int num_columns, const float *multipliers, float penalty,
-                                        float constraint_scale, bool is_inequality);
+__device__ void ApplyAugmentedLagrangian(float *values, float *jacobian, int num_rows,
+                                         int num_columns, const float *multipliers, float penalty,
+                                         float constraint_scale, bool is_inequality);
 ```
 
-Turns one item's constraint rows into AL residuals, in place, on the calling thread:
+Turns one factor's constraint rows into AL residuals, in place, on the calling thread (the
+counterpart of `loss::ApplyLoss` for constraints):
 
 - `values[i]` (c_i) becomes √ρ (scale · c_i + λ_i/ρ);
 - Jacobian row i is multiplied by scale · √ρ;
@@ -59,43 +59,20 @@ Turns one item's constraint rows into AL residuals, in place, on the calling thr
   become zero.
 
 Call it in the inner solve's linearization, after computing the constraint values and their
-Jacobian. Then treat the item like any residual block (cost, `normal::AccumulateItem*`).
+Jacobian. Then treat the factor like any residual block (cost, `normal::AddToNormalEquations*`).
+Any subset of a factor's rows can be passed with its multipliers: a thread per row calls it with
+`num_rows = 1`.
 
 | Parameter | | Meaning |
 |---|---|---|
 | `values` | in, out | `num_rows` floats: in, the constraint values c; out, the AL residuals |
 | `jacobian` | in, out | `num_rows x num_columns` floats, row-major: in, ∂c/∂x; out, the residuals' Jacobian. `nullptr` when only residuals are needed |
-| `num_rows` | in | Constraint rows of the item |
-| `num_columns` | in | Jacobian columns (the item's tangent size); unused without a Jacobian |
+| `num_rows` | in | Constraint rows |
+| `num_columns` | in | Jacobian columns (the factor's tangent size); unused without a Jacobian |
 | `multipliers` | in | `num_rows` floats: the rows' multipliers λ |
-| `penalty` | in | The item's penalty ρ (> 0) |
+| `penalty` | in | The factor's penalty ρ (> 0) |
 | `constraint_scale` | in | Multiplies c first: 1, or −1 to flip c ≥ 0 into −c ≤ 0 |
 | `is_inequality` | in | The rows are c ≤ 0 (else c = 0) |
-
-### `AugmentedLagrangianRow`
-
-```cpp
-__device__ void AugmentedLagrangianRow(const FactorItems &items, int rows_per_item,
-                                       int jacobian_columns, bool is_inequality,
-                                       float constraint_scale, const float *multipliers,
-                                       const float *penalties, size_t row_index);
-```
-
-`AugmentedLagrangianItem` for one row of a [`FactorItems`](core.md#factoritems) batch, with a
-thread per row, in place. Row `row_index` is row `row_index % rows_per_item` of item
-`row_index / rows_per_item`. The multipliers and the penalty belong to the item's factor
-(`items.Factor(item)`).
-
-| Parameter | | Meaning |
-|---|---|---|
-| `items` | in, out | The batch. `items.residuals` holds the constraint values (`rows_per_item` per item) and becomes the AL residuals. `items.jacobians` (or `nullptr`) holds their rows, `jacobian_columns` floats each, scaled in place |
-| `rows_per_item` | in | Constraint rows per item |
-| `jacobian_columns` | in | Floats per Jacobian row |
-| `is_inequality` | in | The rows are c ≤ 0 (else c = 0) |
-| `constraint_scale` | in | Multiplies c first (1, or −1) |
-| `multipliers` | in | `rows_per_item` floats per factor: the multipliers λ |
-| `penalties` | in | One float per factor: the penalty ρ (> 0) |
-| `row_index` | in | The row this thread handles, in [0, `items.num_items` · `rows_per_item`) |
 
 ## Outer step (`outer.cuh`)
 

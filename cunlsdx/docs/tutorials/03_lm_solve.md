@@ -4,15 +4,16 @@
 is yours, and step control (take or reject, stop, damping) is cuNLSDx's.
 **Modules:** [`step`](../reference/step.md), [`manifold`](../reference/manifold.md),
 [`normal`](../reference/normal.md).
-**Full code:** [`examples/batched_pose_graph_lm.cu`](../../examples/batched_pose_graph_lm.cu)
-(4096 pose graphs, which converge in about 10 steps; built and checked by `ctest`).
+**Full code:** [`examples/batched_pose_graph_lm/`](../../examples/batched_pose_graph_lm/README.md)
+(4096 pose graphs, which converge in about 6 steps; built and checked by `ctest`). Start with its
+`main.cu`; the other files follow the sections of this page.
 
 ## Who does what
 
 | Step, a kernel over all problems | Who |
 |---|---|
 | residuals, Jacobians, loss | you (or `factor::`), `loss::ApplyLoss` |
-| H, g | `normal::AccumulateItemWarp` |
+| H, g | `normal::AddToNormalEquationsWarp` |
 | damping | `step::DiagonalDampingTerm` |
 | solve (H + damping D) δ = −g | your linear solver |
 | trial states x ⊞ δ | `manifold::SE2Plus` (or another group) |
@@ -38,8 +39,8 @@ linearization becomes the current one, so there is no second evaluation.
 
 ## Step control state
 
-Each problem has a `step::State` and a damping factor λ. Store them as you like; the example uses
-one array per field:
+Each problem has a `step::State` and a damping factor λ. Store them as you like; the example keeps
+them in one struct per problem, with the step's `step::StepMeasurements`:
 
 ```cpp
 const step::DampingRule rule{1e-4f, 1e-10f, 1e10f, 2.f, 1.f / 3.f, 0.25f, 1e-6f};
@@ -54,7 +55,8 @@ float damping_factor = rule.initial_damping_factor;  // λ
 ## Solve: damping and the step's curvature
 
 A block per problem. Damp a copy of H, keep the undamped H for the measurements, and solve with
-any dense solver. The example has cuSolverDx's `posv` and a small Cholesky written out:
+any dense solver. The example has cuSolverDx's `posv` and a small Cholesky (`SolveSpd` in its
+`utils/linear_solver.cuh`):
 
 ```cpp
 for (int idx = threadIdx.x; idx < kN * kN; idx += blockDim.x) {
@@ -77,7 +79,7 @@ grows.
 ## Trial states and their linearization
 
 ```cpp
-manifold::SE2Plus(x + 9 * pose, delta + StateOffset(pose), trial + 9 * pose);  // pose 0: copy
+manifold::SE2Plus(x + 9 * pose, delta + Column(pose), trial + 9 * pose);  // pose 0: copy
 ```
 
 Then linearize at `trial` as in tutorials 1 and 2. While doing so, sum the **actual reduction**
@@ -85,8 +87,10 @@ residual by residual, using the residuals at x:
 
 ```cpp
 float reduction = 0.f;
-for (int i = 0; i < 3; ++i) reduction += (r_at_x[i] - r[i]) * (r_at_x[i] + r[i]);
-atomicAdd(actual_reduction + graph, 0.5f * reduction);
+for (int i = 0; i < 3; ++i) reduction += (r_at_x[i] - r[i]) {
+  * (r_at_x[i] + r[i]);
+}
+atomicAdd(&optimizer[problem].last_step.actual_reduction, 0.5f * reduction);
 ```
 
 This is exact where residuals don't change. `cost - new_cost` would lose small reductions to
@@ -143,6 +147,6 @@ bool ok = step::IsConverged(state.termination);
 ## Check
 
 Run the example: `ctest --test-dir build -R batched_pose_graph`. It prints the mean cost before
-and after, and the number of converged graphs (4096 of 4096).
+and after, and the number of converged problems (4096 of 4096).
 
 **Next:** [4. Your own residuals and box bounds](04_custom_residuals_and_bounds.md).

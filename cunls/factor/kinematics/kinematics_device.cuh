@@ -16,23 +16,21 @@
  */
 
 /**
- * @file kinematics.cuh
- * @brief Kinematic factors on articulated robots (link targets, posture, mimic joints) and the
- * two steps of the link-frame wrapper, which feeds link frames to any factor. Device code only:
- * compiles with NVRTC.
+ * @file kinematics_device.cuh
+ * @brief The kinematic factors' device code (moved from cuNLSDx: tuned batch kernels, not
+ * one-factor functions): link targets, posture, mimic joints and the two steps of the link-frame
+ * wrapper, which feeds link frames to any factor. Launched by kinematics_kernels.cuh.
  *
  * Every kernel reads instances of an articulation (the state layout and ArticulationView are in
- * cunlsdx/factor/articulation.h) and only their cache of link poses and motion columns: no
+ * cunls/state/articulation_view.h) and only their cache of link poses and motion columns: no
  * forward kinematics. State 0 of every item is an instance, with tangent T = view.num_dofs; the
  * Jacobian has T columns for it. Inputs and outputs follow the FactorItems layout
- * (cunlsdx/core/items.h): each kernel takes the fields of FactorItems as its last parameters
+ * (cunls/factor/factor_items.h): each kernel takes the fields of FactorItems as its last parameters
  * (`state_pointers`, `residuals`, `jacobians`, `num_items`, `factor_ids`, `num_factors`),
  * restrict-qualified; per-factor inputs are indexed by the factor f = f(t) of item t.
  *
- * Unlike the per-item device functions of other families, these are kernel templates: inlined
- * into a wrapper kernel, their bodies compile to different code (measured up to 5% slower for
- * posture and link orientation), so the kernels themselves are the device API. Launch them
- * directly, or compile and launch them from a JIT system.
+ * These are kernel templates: inlined into a wrapper kernel, their bodies compile to different
+ * code (measured up to 5% slower for posture and link orientation).
  *
  * A link or DOF outside the topology gives a NaN residual (KinematicNaN) and a zero Jacobian, so
  * a diagnostic pass can find it without the kernels reading past an instance's cache.
@@ -40,13 +38,75 @@
 
 #pragma once
 
-#include "cunlsdx/core/items.h"
+#include "cunls/factor/factor_items.h"
+#include "cunls/state/articulation_view.h"
 #include "cunlsdx/core/memory.cuh"
-#include "cunlsdx/factor/articulation.h"
 #include "cunlsdx/lie/lie.cuh"
 
-namespace cunlsdx {
+namespace cunls {
+namespace kernels {
 namespace factor {
+namespace dx = ::cunlsdx;
+
+/**
+ * @brief How the link-frame wrapper hands a link frame to its inner factor's state slot: the
+ * state type the inner factor sees in that slot.
+ *
+ * GatherLinkFramesKernel writes the frame in the layout below; CarryLinkFrameJacobianKernel
+ * expects the inner factor's Jacobian columns of that slot in the tangent below.
+ */
+enum class FrameView : int {
+  /**
+   * Row-major 4 x 4 world_from_frame (16 floats), an SE(3) state; tangent 6, [φ, ρ] (rotation
+   * first) of the right perturbation F Exp([φ, ρ]): both in the frame.
+   */
+  kPose = 0,
+  /** The frame origin in the world (3 floats); tangent 3, additive. */
+  kPosition = 1,
+  /**
+   * Row-major 3 x 3 world_from_frame rotation (9 floats), an SO(3) state; tangent 3, φ of the
+   * right perturbation R Exp(φ): in the frame.
+   */
+  kOrientation = 2,
+};
+
+/** @brief Maximum state slots of a link-frame wrapper's inner factor (and of the wrapper). */
+constexpr int kLinkFrameMaxSlots = 8;
+
+/**
+ * @brief Scratch floats per item and frame slot of a link-frame wrapper: room for the largest
+ * view (FrameView::kPose, 16 floats); a view's floats start at the beginning of its scratch.
+ */
+constexpr int kLinkFrameFloats = 16;
+
+/**
+ * @brief How a link-frame wrapper's state slots and Jacobian columns map to its inner factor's
+ * (plain data, passed by value to the kernels).
+ *
+ * The wrapper's ("outer") state 0 is an articulation instance (tangent T); its other states are
+ * the inner factor's slots that are not frame slots, in order. Frame slot s is inner slot
+ * frame_inner[s] with view frame_view[s]; inner slot k is outer slot outer_of_inner[k] (-1: a
+ * frame slot), and outer slot o >= 1 is inner slot inner_of_outer[o]. Inner slot k's Jacobian
+ * columns start at inner_col[k], outer slot o's (o >= 1) at outer_col[o]. Arrays are used up to
+ * num_frame_slots, num_inner or num_outer entries; the rest is ignored.
+ */
+struct LinkFrameSlotMap {
+  int num_inner = 0;        ///< State slots of the inner factor (<= kLinkFrameMaxSlots).
+  int num_outer = 0;        ///< State slots of the wrapper: 1 + the passed-through slots.
+  int num_frame_slots = 0;  ///< Inner slots that receive a link frame.
+  int inner_cols = 0;       ///< Jacobian columns of the inner factor (sum of its slot tangents).
+  int outer_cols = 0;       ///< Jacobian columns of the wrapper: T + the passed-through tangents.
+  int frame_inner[kLinkFrameMaxSlots] = {};       ///< Inner slot of each frame slot.
+  FrameView frame_view[kLinkFrameMaxSlots] = {};  ///< View of each frame slot.
+  /** Outer slot of each inner slot, or -1 for a frame slot. */
+  int outer_of_inner[kLinkFrameMaxSlots] = {};
+  /** First Jacobian column of each inner slot. */
+  int inner_col[kLinkFrameMaxSlots] = {};
+  /** Inner slot of each outer slot >= 1 (entry 0, the instance, is unused). */
+  int inner_of_outer[kLinkFrameMaxSlots] = {};
+  /** First Jacobian column of each outer slot >= 1 (the instance's columns are [0, T)). */
+  int outer_col[kLinkFrameMaxSlots] = {};
+};
 
 /**
  * @brief Which rows a link-target factor (LinkTargetKernel) has: the template argument that picks
@@ -145,20 +205,26 @@ __global__ void __launch_bounds__(kKinematicsBlock)
   const int t = static_cast<int>(
       (blockIdx.x * static_cast<size_t>(kKinematicsBlock) + threadIdx.x) / kLanesPerItem);
   const int lane = threadIdx.x % kLanesPerItem;
-  if (t >= items.num_items) return;
+  if (t >= items.num_items) {
+    return;
+  }
   const int f = items.Factor(t);
   const float *x = items.state_pointers[t];
-  const int link = LoadReadOnly(links + f);
+  const int link = dx::LoadReadOnly(links + f);
   if (link < 0 || link >= view.num_joints) {
     // Not a link of the topology: NaN residual (diagnose reports it), zero Jacobian, and no read
     // past the instance's cache.
     if (lane == 0) {
 #pragma unroll
-      for (int i = 0; i < m; ++i) items.residuals[static_cast<size_t>(t) * m + i] = KinematicNaN();
+      for (int i = 0; i < m; ++i) {
+        items.residuals[static_cast<size_t>(t) * m + i] = KinematicNaN();
+      }
     }
     if constexpr (kJacobian) {
       float *J = items.jacobians + static_cast<size_t>(t) * m * view.num_dofs;
-      for (int j = lane; j < m * view.num_dofs; j += kLanesPerItem) J[j] = 0.f;
+      for (int j = lane; j < m * view.num_dofs; j += kLanesPerItem) {
+        J[j] = 0.f;
+      }
     }
     return;
   }
@@ -167,7 +233,9 @@ __global__ void __launch_bounds__(kKinematicsBlock)
 
   float w[m];
 #pragma unroll
-  for (int r = 0; r < m; ++r) w[r] = weights != nullptr ? LoadReadOnly(weights + m * f + r) : 1.f;
+  for (int r = 0; r < m; ++r) {
+    w[r] = weights != nullptr ? dx::LoadReadOnly(weights + m * f + r) : 1.f;
+  }
 
   float r[m];
   float xw[3] = {0.f, 0.f, 0.f};  // world point (position rows)
@@ -177,13 +245,15 @@ __global__ void __launch_bounds__(kKinematicsBlock)
     if (frames != nullptr) {
       const int stride = kRows == LinkTargetRows::kPose ? 7 : 3;
 #pragma unroll
-      for (int i = 0; i < 3; ++i) c[i] = LoadReadOnly(frames + stride * f + i);
+      for (int i = 0; i < 3; ++i) {
+        c[i] = dx::LoadReadOnly(frames + stride * f + i);
+      }
     }
     const int tstride = kRows == LinkTargetRows::kPose ? 7 : 3;
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
       xw[i] = RL[3 * i] * c[0] + RL[3 * i + 1] * c[1] + RL[3 * i + 2] * c[2] + P[4 * i + 3];
-      r[kPos + i] = xw[i] - LoadReadOnly(targets + tstride * f + i);
+      r[kPos + i] = xw[i] - dx::LoadReadOnly(targets + tstride * f + i);
     }
   }
   if constexpr (kOri >= 0) {
@@ -193,19 +263,25 @@ __global__ void __launch_bounds__(kKinematicsBlock)
       const int at = kRows == LinkTargetRows::kPose ? 3 : 0;
       float q[4], Roff[9];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) q[i] = LoadReadOnly(frames + stride * f + at + i);
-      lie::QuaternionToRotation<true>(q, Roff);
-      lie::Mat3Mul(RL, Roff, Rcur);
+      for (int i = 0; i < 4; ++i) {
+        q[i] = dx::LoadReadOnly(frames + stride * f + at + i);
+      }
+      dx::lie::QuaternionToRotation<true>(q, Roff);
+      dx::lie::detail::Mat3Mul(RL, Roff, Rcur);
     } else {
 #pragma unroll
-      for (int i = 0; i < 9; ++i) Rcur[i] = RL[i];
+      for (int i = 0; i < 9; ++i) {
+        Rcur[i] = RL[i];
+      }
     }
     const int tstride = kRows == LinkTargetRows::kPose ? 7 : 4;
     const int tat = kRows == LinkTargetRows::kPose ? 3 : 0;
     float q[4], Rt[9];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) q[i] = LoadReadOnly(targets + tstride * f + tat + i);
-    lie::QuaternionToRotation<true>(q, Rt);
+    for (int i = 0; i < 4; ++i) {
+      q[i] = dx::LoadReadOnly(targets + tstride * f + tat + i);
+    }
+    dx::lie::QuaternionToRotation<true>(q, Rt);
     float M[9];  // Rcur Rtᵀ
 #pragma unroll
     for (int a = 0; a < 3; ++a) {
@@ -216,15 +292,21 @@ __global__ void __launch_bounds__(kKinematicsBlock)
       }
     }
     float phi[3];
-    lie::SO3Log(M, 3, phi);
-    if constexpr (kJacobian) lie::SO3LeftJacobianInverse(phi, Jinv, 3);
+    dx::lie::SO3Log(M, 3, phi);
+    if constexpr (kJacobian) {
+      dx::lie::SO3LeftJacobianInverse(phi, Jinv, 3);
+    }
 #pragma unroll
-    for (int i = 0; i < 3; ++i) r[kOri + i] = phi[i];
+    for (int i = 0; i < 3; ++i) {
+      r[kOri + i] = phi[i];
+    }
   }
 
   if (lane == 0) {
 #pragma unroll
-    for (int i = 0; i < m; ++i) items.residuals[static_cast<size_t>(t) * m + i] = w[i] * r[i];
+    for (int i = 0; i < m; ++i) {
+      items.residuals[static_cast<size_t>(t) * m + i] = w[i] * r[i];
+    }
   }
   if constexpr (kJacobian) {
     const int T = view.num_dofs;
@@ -233,7 +315,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
     float *J = items.jacobians + static_cast<size_t>(t) * m * T;
     for (int j = lane; j < T; j += kLanesPerItem) {
       float col[m];
-      if ((LoadReadOnly(anc + (j >> 5)) >> (j & 31)) & 1u) {
+      if ((dx::LoadReadOnly(anc + (j >> 5)) >> (j & 31)) & 1u) {
         const float *c = columns + 6 * j;
         const float om[3] = {c[0], c[1], c[2]};
         if constexpr (kPos >= 0) {
@@ -249,10 +331,14 @@ __global__ void __launch_bounds__(kKinematicsBlock)
         }
       } else {
 #pragma unroll
-        for (int i = 0; i < m; ++i) col[i] = 0.f;
+        for (int i = 0; i < m; ++i) {
+          col[i] = 0.f;
+        }
       }
 #pragma unroll
-      for (int i = 0; i < m; ++i) J[static_cast<size_t>(i) * T + j] = w[i] * col[i];
+      for (int i = 0; i < m; ++i) {
+        J[static_cast<size_t>(i) * T + j] = w[i] * col[i];
+      }
     }
   }
 }
@@ -271,8 +357,8 @@ __global__ void __launch_bounds__(kKinematicsBlock)
 __device__ __forceinline__ void PostureQuatError(const float *quaternion,
                                                  const float *target_quaternion, float *error) {
   float R[9], Rt[9], M[9];
-  lie::QuaternionToRotation<true>(quaternion, R);
-  lie::QuaternionToRotation<true>(target_quaternion, Rt);
+  dx::lie::QuaternionToRotation<true>(quaternion, R);
+  dx::lie::QuaternionToRotation<true>(target_quaternion, Rt);
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
 #pragma unroll
@@ -281,7 +367,7 @@ __device__ __forceinline__ void PostureQuatError(const float *quaternion,
           R[3 * a] * Rt[3 * b] + R[3 * a + 1] * Rt[3 * b + 1] + R[3 * a + 2] * Rt[3 * b + 2];
     }
   }
-  lie::SO3Log(M, 3, error);
+  dx::lie::SO3Log(M, 3, error);
 }
 
 /**
@@ -324,7 +410,9 @@ __global__ void __launch_bounds__(kKinematicsBlock)
   const int t = static_cast<int>(
       (blockIdx.x * static_cast<size_t>(kKinematicsBlock) + threadIdx.x) / kLanesPerItem);
   const int lane = threadIdx.x % kLanesPerItem;
-  if (t >= items.num_items) return;
+  if (t >= items.num_items) {
+    return;
+  }
   const int f = items.Factor(t);
   const int T = view.num_dofs, C = view.num_coords;
   const float *x = items.state_pointers[t];
@@ -340,13 +428,18 @@ __global__ void __launch_bounds__(kKinematicsBlock)
       if (type == kArticulationBall) {
         PostureQuatError(x + q0, qt + q0, r);
       } else if (type == kArticulationFree) {
-        for (int i = 0; i < 3; ++i) r[i] = x[q0 + i] - LoadReadOnly(qt + q0 + i);
+        for (int i = 0; i < 3; ++i) {
+          r[i] = x[q0 + i] - dx::LoadReadOnly(qt + q0 + i);
+        }
         PostureQuatError(x + q0 + 3, qt + q0 + 3, r + 3);
       } else {
-        for (int i = 0; i < n; ++i) r[i] = x[q0 + i] - LoadReadOnly(qt + q0 + i);
+        for (int i = 0; i < n; ++i) {
+          r[i] = x[q0 + i] - dx::LoadReadOnly(qt + q0 + i);
+        }
       }
-      for (int i = 0; i < n; ++i)
-        res[d0 + i] = (w != nullptr ? LoadReadOnly(w + d0 + i) : 1.f) * r[i];
+      for (int i = 0; i < n; ++i) {
+        res[d0 + i] = (w != nullptr ? dx::LoadReadOnly(w + d0 + i) : 1.f) * r[i];
+      }
     }
   }
   if constexpr (kJacobian) {
@@ -363,7 +456,7 @@ __global__ void __launch_bounds__(kKinematicsBlock)
         float phi[3];
         PostureQuatError(x + (type == kArticulationBall ? q0 : q0 + 3),
                          qt + (type == kArticulationBall ? q0 : q0 + 3), phi);
-        lie::SO3LeftJacobianInverse(phi, Jinv, 3);
+        dx::lie::SO3LeftJacobianInverse(phi, Jinv, 3);
       }
       for (int r = 0; r < T; ++r) {
         float value = 0.f;
@@ -373,7 +466,9 @@ __global__ void __launch_bounds__(kKinematicsBlock)
           } else if (r == c) {
             value = 1.f;
           }
-          if (w != nullptr) value *= LoadReadOnly(w + r);
+          if (w != nullptr) {
+            value *= dx::LoadReadOnly(w + r);
+          }
         }
         Jt[static_cast<size_t>(r) * T + c] = value;
       }
@@ -418,10 +513,13 @@ __global__ void __launch_bounds__(kKinematicsBlock)
   const int t = static_cast<int>(
       (blockIdx.x * static_cast<size_t>(kKinematicsBlock) + threadIdx.x) / kMimicJointGroup);
   const int lane = threadIdx.x % kMimicJointGroup;
-  if (t >= items.num_items) return;
+  if (t >= items.num_items) {
+    return;
+  }
   const int f = items.Factor(t);
-  const int dm = LoadReadOnly(mimic_dofs + f), dr = LoadReadOnly(reference_dofs + f);
-  const float a = LoadReadOnly(coefficients + 2 * f), b = LoadReadOnly(coefficients + 2 * f + 1);
+  const int dm = dx::LoadReadOnly(mimic_dofs + f), dr = dx::LoadReadOnly(reference_dofs + f);
+  const float a = dx::LoadReadOnly(coefficients + 2 * f),
+              b = dx::LoadReadOnly(coefficients + 2 * f + 1);
   // A DOF outside the topology, or of a BALL / FREE joint, has no scalar coordinate: NaN residual.
   const bool in_range = dm >= 0 && dm < view.num_dofs && dr >= 0 && dr < view.num_dofs;
   const int cm = in_range ? view.scalar_coord[dm] : -1, cr = in_range ? view.scalar_coord[dr] : -1;
@@ -494,16 +592,20 @@ __global__ void GatherLinkFramesKernel(ArticulationView view, LinkFrameSlotMap m
                                        const int *__restrict__ factor_ids, int num_factors) {
   const FactorItems items{num_items, num_factors, factor_ids, state_pointers, nullptr, nullptr};
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= items.num_items) return;
+  if (t >= items.num_items) {
+    return;
+  }
   const int f = items.Factor(t);
   const float *x = items.state_pointers[static_cast<size_t>(t) * map.num_outer];
   const int nF = map.num_frame_slots;
   for (int s = 0; s < nF; ++s) {
-    const int link = LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
+    const int link = dx::LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
     float *F = frames + (static_cast<size_t>(t) * nF + s) * kLinkFrameFloats;
     float R[9], p[3];
     if (link < -1 || link >= view.num_joints) {
-      for (int i = 0; i < 9; ++i) R[i] = KinematicNaN();
+      for (int i = 0; i < 9; ++i) {
+        R[i] = KinematicNaN();
+      }
       p[0] = p[1] = p[2] = KinematicNaN();
     } else {
       // Link -1 is the world: its pose is the identity, so the frame is X_off itself.
@@ -512,11 +614,11 @@ __global__ void GatherLinkFramesKernel(ArticulationView view, LinkFrameSlotMap m
       float Ro[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, po[3] = {0, 0, 0};
       if (frame_offsets != nullptr) {
         const float *o = frame_offsets + (static_cast<size_t>(f) * nF + s) * 7;
-        po[0] = LoadReadOnly(o);
-        po[1] = LoadReadOnly(o + 1);
-        po[2] = LoadReadOnly(o + 2);
-        float qx = LoadReadOnly(o + 3), qy = LoadReadOnly(o + 4), qz = LoadReadOnly(o + 5),
-              qw = LoadReadOnly(o + 6);
+        po[0] = dx::LoadReadOnly(o);
+        po[1] = dx::LoadReadOnly(o + 1);
+        po[2] = dx::LoadReadOnly(o + 2);
+        float qx = dx::LoadReadOnly(o + 3), qy = dx::LoadReadOnly(o + 4),
+              qz = dx::LoadReadOnly(o + 5), qw = dx::LoadReadOnly(o + 6);
         const float n = rsqrtf(qx * qx + qy * qy + qz * qz + qw * qw);
         qx *= n, qy *= n, qz *= n, qw *= n;
         Ro[0] = 1.f - 2.f * (qy * qy + qz * qz);
@@ -552,11 +654,15 @@ __global__ void GatherLinkFramesKernel(ArticulationView view, LinkFrameSlotMap m
         break;
       case FrameView::kPosition:
 #pragma unroll
-        for (int i = 0; i < 3; ++i) F[i] = p[i];
+        for (int i = 0; i < 3; ++i) {
+          F[i] = p[i];
+        }
         break;
       case FrameView::kOrientation:  // row-major 3x3
 #pragma unroll
-        for (int i = 0; i < 9; ++i) F[i] = R[i];
+        for (int i = 0; i < 9; ++i) {
+          F[i] = R[i];
+        }
         break;
     }
     inner_state_pointers[static_cast<size_t>(t) * map.num_inner + map.frame_inner[s]] = F;
@@ -617,26 +723,33 @@ __global__ void CarryLinkFrameJacobianKernel(ArticulationView view, LinkFrameSlo
   const size_t gid = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   const int Jo = map.outer_cols, Ji = map.inner_cols, T = view.num_dofs;
   const int t = static_cast<int>(gid / Jo), c = static_cast<int>(gid % Jo);
-  if (t >= items.num_items) return;
+  if (t >= items.num_items) {
+    return;
+  }
   const float *Jin = inner_jacobians + static_cast<size_t>(t) * num_inner_residuals * Ji;
   float *Jout = items.jacobians + static_cast<size_t>(t) * num_inner_residuals * Jo;
   const int f = items.Factor(t);
   const int nF = map.num_frame_slots;
   for (int s = 0; s < nF; ++s) {
-    const int link = LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
+    const int link = dx::LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
     if (link < -1 || link >= view.num_joints) {
       // A link outside the topology: the residual is NaN, so the whole Jacobian row block is
       // zero, the inner factor's columns for the other slots included.
-      for (int r = 0; r < num_inner_residuals; ++r) Jout[static_cast<size_t>(r) * Jo + c] = 0.f;
+      for (int r = 0; r < num_inner_residuals; ++r) {
+        Jout[static_cast<size_t>(r) * Jo + c] = 0.f;
+      }
       return;
     }
   }
   if (c >= T) {  // a passed-through slot
     int o = 1;
-    while (o + 1 < map.num_outer && c >= map.outer_col[o + 1]) ++o;
+    while (o + 1 < map.num_outer && c >= map.outer_col[o + 1]) {
+      ++o;
+    }
     const int ci = map.inner_col[map.inner_of_outer[o]] + (c - map.outer_col[o]);
-    for (int r = 0; r < num_inner_residuals; ++r)
+    for (int r = 0; r < num_inner_residuals; ++r) {
       Jout[static_cast<size_t>(r) * Jo + c] = Jin[static_cast<size_t>(r) * Ji + ci];
+    }
     return;
   }
   const float *x = items.state_pointers[static_cast<size_t>(t) * map.num_outer];
@@ -645,13 +758,15 @@ __global__ void CarryLinkFrameJacobianKernel(ArticulationView view, LinkFrameSlo
   float b[kLinkFrameMaxSlots][6];
   bool moves[kLinkFrameMaxSlots];
   for (int s = 0; s < nF; ++s) {
-    const int link = LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
+    const int link = dx::LoadReadOnly(topology_links + static_cast<size_t>(f) * nF + s);
     moves[s] = link >= 0 && link < view.num_joints &&
-               ((LoadReadOnly(view.ancestors + static_cast<size_t>(link) * view.ancestor_words +
-                              (c >> 5)) >>
+               ((dx::LoadReadOnly(view.ancestors + static_cast<size_t>(link) * view.ancestor_words +
+                                  (c >> 5)) >>
                  (c & 31)) &
                 1u);
-    if (!moves[s]) continue;
+    if (!moves[s]) {
+      continue;
+    }
     const float *F = frames + (static_cast<size_t>(t) * nF + s) * kLinkFrameFloats;
     const FrameView slot_view = map.frame_view[s];
     // Row stride of R within the view (4x4 pose: 4; 3x3 orientation: 3).
@@ -665,7 +780,9 @@ __global__ void CarryLinkFrameJacobianKernel(ArticulationView view, LinkFrameSlo
                           om[0] * p[1] - om[1] * p[0] + vl[2]};
       if (slot_view == FrameView::kPosition) {
 #pragma unroll
-        for (int i = 0; i < 3; ++i) b[s][i] = u[i];
+        for (int i = 0; i < 3; ++i) {
+          b[s][i] = u[i];
+        }
         continue;
       }
 #pragma unroll
@@ -674,20 +791,27 @@ __global__ void CarryLinkFrameJacobianKernel(ArticulationView view, LinkFrameSlo
       }
     }
 #pragma unroll
-    for (int i = 0; i < 3; ++i) b[s][i] = F[i] * om[0] + F[rs + i] * om[1] + F[2 * rs + i] * om[2];
+    for (int i = 0; i < 3; ++i) {
+      b[s][i] = F[i] * om[0] + F[rs + i] * om[1] + F[2 * rs + i] * om[2];
+    }
   }
   for (int r = 0; r < num_inner_residuals; ++r) {
     const float *row = Jin + static_cast<size_t>(r) * Ji;
     float acc = 0.f;
     for (int s = 0; s < nF; ++s) {
-      if (!moves[s]) continue;
+      if (!moves[s]) {
+        continue;
+      }
       const float *g = row + map.inner_col[map.frame_inner[s]];
       const int k_end = LinkFrameViewTangent(map.frame_view[s]);
-      for (int k = 0; k < k_end; ++k) acc += g[k] * b[s][k];
+      for (int k = 0; k < k_end; ++k) {
+        acc += g[k] * b[s][k];
+      }
     }
     Jout[static_cast<size_t>(r) * Jo + c] = acc;
   }
 }
 
 }  // namespace factor
-}  // namespace cunlsdx
+}  // namespace kernels
+}  // namespace cunls

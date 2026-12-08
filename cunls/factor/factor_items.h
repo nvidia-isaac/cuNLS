@@ -16,9 +16,9 @@
  */
 
 /**
- * @file items.h
- * @brief The linearization layout: what every factor primitive reads and writes. Plain data,
- * usable from host code, device code and NVRTC.
+ * @file factor_items.h
+ * @brief The evaluation layout of cuNLS's factor kernels: where an evaluation's states, residuals
+ * and Jacobians live. Plain data, usable from host and device code.
  *
  * A factor batch has N factors (measurements), each reading B states and producing m residuals
  * whose Jacobian has J = sum of the states' tangent sizes columns. One call evaluates n
@@ -30,19 +30,20 @@
  *   - Jacobian: row-major m x J block at jacobians[t * m * J], element (r, c) at
  *     jacobians[(t * m + r) * J + c], columns state by state; null when not requested.
  *
- * Measurements are indexed by f(t), everything else by t. cuNLS's FactorBatch::Evaluate has the
- * same contract, so cuNLS batches, cuNLSDx primitives and user kernels all interoperate.
+ * Measurements are indexed by f(t), everything else by t. FactorBatch::Evaluate has the same
+ * contract. The kernels gather an item's inputs from this layout and call cuNLSDx's one-factor
+ * functions (cunlsdx/factor/).
  */
 
 #pragma once
 
 #if defined(__CUDACC__)
-#define CUNLSDX_HD __host__ __device__
+#define CUNLS_HD __host__ __device__
 #else
-#define CUNLSDX_HD
+#define CUNLS_HD
 #endif
 
-namespace cunlsdx {
+namespace cunls {
 
 /** @brief The items of one factor evaluation (see the file comment). */
 struct FactorItems {
@@ -58,10 +59,30 @@ struct FactorItems {
    * @param item [in] The item, in [0, num_items).
    * @return factor_ids[item], or item % num_factors without factor_ids.
    */
-  CUNLSDX_HD int Factor(int item) const {
-    if (factor_ids != nullptr) return factor_ids[item];
+  CUNLS_HD int Factor(int item) const {
+    if (factor_ids != nullptr) {
+      return factor_ids[item];
+    }
     return item < num_factors ? item : item % num_factors;
+  }
+
+  /**
+   * @brief The residual rows of an item, or nullptr when the evaluation skips residuals.
+   * @param item [in] The item, in [0, num_items).
+   * @param rows [in] m, residuals per item.
+   */
+  CUNLS_HD float *ItemResiduals(int item, int rows) const {
+    return residuals != nullptr ? residuals + static_cast<long long>(item) * rows : nullptr;
+  }
+
+  /**
+   * @brief The Jacobian block of an item, or nullptr when the evaluation skips Jacobians.
+   * @param item [in] The item, in [0, num_items).
+   * @param entries [in] m J, Jacobian entries per item.
+   */
+  CUNLS_HD float *ItemJacobian(int item, int entries) const {
+    return jacobians != nullptr ? jacobians + static_cast<long long>(item) * entries : nullptr;
   }
 };
 
-}  // namespace cunlsdx
+}  // namespace cunls

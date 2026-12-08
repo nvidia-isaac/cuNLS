@@ -16,7 +16,7 @@
  */
 
 // The link-target factors: the linearization kernels are in
-// cunls/factor/kinematics/kinematics_kernels.cuh, on cuNLSDx's device functions.
+// cunls/factor/kinematics/kinematics_kernels.cuh.
 
 #include <stdexcept>
 #include <string>
@@ -41,8 +41,8 @@ size_t NumItems(size_t num_factors, size_t num_factor_ids) {
   return num_factor_ids == 0 ? num_factors : num_factor_ids;
 }
 
-cunlsdx::FactorItems Items(size_t num_items, size_t num_factors, const int *factor_ids,
-                           float const *const *state_pointers, float *residuals, float *jacobians) {
+cunls::FactorItems Items(size_t num_items, size_t num_factors, const int *factor_ids,
+                         float const *const *state_pointers, float *residuals, float *jacobians) {
   return {static_cast<int>(num_items),
           static_cast<int>(num_factors),
           factor_ids,
@@ -71,7 +71,9 @@ bool LinkPositionFactorBatch::Evaluate(float *residuals, float *jacobians,
                                        float const *const *state_pointers, cudaStream_t stream,
                                        const int *factor_ids, size_t num_factor_ids) const {
   const size_t n = NumItems(NumActiveFactors(), num_factor_ids);
-  if (n == 0 || NumActiveFactors() == 0) return true;
+  if (n == 0 || NumActiveFactors() == 0) {
+    return true;
+  }
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeLinkPosition(
       DxView(), Items(n, NumActiveFactors(), factor_ids, state_pointers, residuals, jacobians),
       links_, points_, targets_, weights_, stream));
@@ -95,7 +97,9 @@ bool LinkOrientationFactorBatch::Evaluate(float *residuals, float *jacobians,
                                           float const *const *state_pointers, cudaStream_t stream,
                                           const int *factor_ids, size_t num_factor_ids) const {
   const size_t n = NumItems(NumActiveFactors(), num_factor_ids);
-  if (n == 0 || NumActiveFactors() == 0) return true;
+  if (n == 0 || NumActiveFactors() == 0) {
+    return true;
+  }
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeLinkOrientation(
       DxView(), Items(n, NumActiveFactors(), factor_ids, state_pointers, residuals, jacobians),
       links_, offsets_, targets_, weights_, stream));
@@ -118,7 +122,9 @@ bool LinkPoseFactorBatch::Evaluate(float *residuals, float *jacobians,
                                    float const *const *state_pointers, cudaStream_t stream,
                                    const int *factor_ids, size_t num_factor_ids) const {
   const size_t n = NumItems(NumActiveFactors(), num_factor_ids);
-  if (n == 0 || NumActiveFactors() == 0) return true;
+  if (n == 0 || NumActiveFactors() == 0) {
+    return true;
+  }
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeLinkPose(
       DxView(), Items(n, NumActiveFactors(), factor_ids, state_pointers, residuals, jacobians),
       links_, offsets_, targets_, weights_, stream));

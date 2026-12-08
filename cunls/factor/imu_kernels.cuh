@@ -18,8 +18,8 @@
 /**
  * @file imu_kernels.cuh
  * @brief Linearize IMU factors between keyframes (device part:
- * cunlsdx/factor/imu.cuh). LinearizeImu evaluates the items of `items`
- * (cunlsdx/core/items.h) on `stream` without host synchronization and returns a Status.
+ * cunls/factor/imu_device.cuh). LinearizeImu evaluates the items of `items`
+ * (cunls/factor/factor_items.h) on `stream` without host synchronization and returns a Status.
  *
  * Each factor reads six states, T_a (row-major 4 x 4 world_from_body SE(3) pose), v_a (3, the
  * world velocity of the IMU), b_a = [b_g; b_a] (6), then T_b, v_b, b_b at the next keyframe;
@@ -36,14 +36,12 @@
 #include <cstddef>
 
 #include "cunls/common/kernel_status.h"
-#include "cunlsdx/core/items.h"
-#include "cunlsdx/factor/imu.cuh"
+#include "cunls/factor/factor_items.h"
+#include "cunls/factor/imu_device.cuh"
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
 namespace factor {
-using namespace ::cunlsdx::factor;
 
 /**
  * @brief Lanes per factor for LinearizeImu: enough to fill the current device when the batch
@@ -56,7 +54,9 @@ using namespace ::cunlsdx::factor;
  * @param group_size Output: a power of 2 in [1, imu::kMaxGroupSize].
  */
 inline Status ImuGroupSize(size_t num_factors, size_t samples_per_factor, int *group_size) {
-  if (group_size == nullptr) return Status::kInvalidValue;
+  if (group_size == nullptr) {
+    return Status::kInvalidValue;
+  }
   int device = 0, sms = 1;
   CUNLS_KERNELS_CUDA(cudaGetDevice(&device));
   CUNLS_KERNELS_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
@@ -79,9 +79,10 @@ inline Status ImuGroupSize(size_t num_factors, size_t samples_per_factor, int *g
  * @param group_size Lanes per factor, a power of 2 up to imu::kMaxGroupSize (ImuGroupSize).
  */
 inline Status LinearizeImu(const FactorItems &items, const float *samples, const int *offsets,
-                           const ::cunlsdx::factor::ImuParameters &parameters, int group_size,
-                           cudaStream_t stream) {
-  if (items.num_items <= 0 || items.num_factors <= 0) return Status::kSuccess;
+                           const ImuParameters &parameters, int group_size, cudaStream_t stream) {
+  if (items.num_items <= 0 || items.num_factors <= 0) {
+    return Status::kSuccess;
+  }
   if (samples == nullptr || offsets == nullptr || group_size < 1 ||
       group_size > imu::kMaxGroupSize || (group_size & (group_size - 1)) != 0) {
     return Status::kInvalidValue;

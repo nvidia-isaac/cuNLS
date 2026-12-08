@@ -20,7 +20,7 @@
  * @brief Linearize between factors of two states L, R and a measured relative
  * element Δ: r = Log(Δ L⁻¹ R) (vectors: r = left - right - δ; zero at L = R Δ), with the
  * Jacobian [∂r/∂L | ∂r/∂R] under right perturbation. Each function evaluates the items of
- * `items` (cunlsdx/core/items.h; B = 2 states per item) on `stream` without host
+ * `items` (cunls/factor/factor_items.h; B = 2 states per item) on `stream` without host
  * synchronization and returns a Status.
  *
  * `measurements` holds the N measured elements Δ, row-major, one after another (ambient floats
@@ -34,15 +34,14 @@
 #include <cuda_runtime.h>
 
 #include "cunls/common/kernel_status.h"
+#include "cunls/factor/factor_items.h"
 #include "cunls/factor/staged_item_kernel.cuh"
-#include "cunlsdx/core/items.h"
 #include "cunlsdx/factor/between.cuh"
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
+namespace dx = ::cunlsdx;
 namespace factor {
-using namespace ::cunlsdx::factor;
 
 namespace between_detail {
 
@@ -73,8 +72,8 @@ constexpr int kSL4JacobianWarps = 8;
 
 /**
  * SL(4) between Jacobians [-Ad(Δ) | I] (15 x 30): a half-warp per item, lane j < 15 computes
- * column j of Ad(Δ) (cunlsdx SL4BetweenJacobianColumn) into the warp's stage; the warp then
- * stores its two items' 900 contiguous floats coalesced.
+ * column j of Ad(Δ) (cuNLSDx's detail::SL4BetweenJacobianColumn, its building block) into the
+ * warp's stage; the warp then stores its two items' 900 contiguous floats coalesced.
  */
 template <int kUnused = 0>
 __global__ void __launch_bounds__(32 * kSL4JacobianWarps)
@@ -86,7 +85,9 @@ __global__ void __launch_bounds__(32 * kSL4JacobianWarps)
   __shared__ int invertible[kSL4JacobianWarps][2];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int first = (blockIdx.x * kSL4JacobianWarps + warp) * 2;
-  if (first >= items.num_items) return;
+  if (first >= items.num_items) {
+    return;
+  }
   const int count = items.num_items - first < 2 ? items.num_items - first : 2;
   const int half = lane / 16, col = lane % 16;
   float *T = delta[warp][half][0], *Tinv = delta[warp][half][1];
@@ -96,21 +97,26 @@ __global__ void __launch_bounds__(32 * kSL4JacobianWarps)
   __syncwarp();
   if (half < count && col == 0) {
     float Ti[16];
-    const bool ok = ::cunlsdx::lie::Mat4Inverse(T, Ti);
+    const bool ok = dx::lie::detail::Mat4Inverse(T, Ti);
     invertible[warp][half] = ok ? 1 : 0;
     // Mat4Inverse leaves Ti unwritten when it fails; the fallback then never reads Δ⁻¹.
     if (ok) {
 #pragma unroll
-      for (int k = 0; k < 16; ++k) Tinv[k] = Ti[k];
+      for (int k = 0; k < 16; ++k) {
+        Tinv[k] = Ti[k];
+      }
     }
   }
   __syncwarp();
   if (half < count && col < 15) {
-    SL4BetweenJacobianColumn(T, Tinv, invertible[warp][half] != 0, col, stage[warp] + half * 450);
+    dx::factor::detail::SL4BetweenJacobianColumn(T, Tinv, invertible[warp][half] != 0, col,
+                                                 stage[warp] + half * 450);
   }
   __syncwarp();
   float *dst = items.jacobians + static_cast<size_t>(first) * 450;
-  for (int k = lane; k < count * 450; k += 32) dst[k] = stage[warp][k];
+  for (int k = lane; k < count * 450; k += 32) {
+    dst[k] = stage[warp][k];
+  }
 }
 
 inline bool Empty(const FactorItems &items) {
@@ -142,7 +148,9 @@ struct BetweenOp {
  */
 inline Status LinearizeVectorBetween(const FactorItems &items, const float *measurements, int dim,
                                      cudaStream_t stream) {
-  if (between_detail::Empty(items)) return Status::kSuccess;
+  if (between_detail::Empty(items)) {
+    return Status::kSuccess;
+  }
   const size_t outputs =
       static_cast<size_t>(items.num_items) * dim * (items.jacobians != nullptr ? 2 * dim : 1);
   between_detail::VectorBetweenKernel<>
@@ -157,43 +165,49 @@ inline Status LinearizeVectorBetween(const FactorItems &items, const float *meas
 /** @brief SO(2) between: r = Log(Δ Lᵀ R) (1 float), J = [-1, 1]. */
 inline Status LinearizeSO2Between(const FactorItems &items, const float *measurements,
                                   cudaStream_t stream) {
-  return detail::LaunchStagedItems<between_detail::BetweenOp<SO2BetweenLinearize, 4, 1>>(
-      items, measurements, stream);
+  return detail::LaunchStagedItems<
+      between_detail::BetweenOp<dx::factor::SO2BetweenLinearize, 4, 1>>(items, measurements,
+                                                                        stream);
 }
 
 /** @brief SO(3) between: r = Log(Δ Lᵀ R), J = [-J_l⁻¹(r) Δ | J_r⁻¹(r)] (3 x 6). */
 inline Status LinearizeSO3Between(const FactorItems &items, const float *measurements,
                                   cudaStream_t stream) {
-  return detail::LaunchStagedItems<between_detail::BetweenOp<SO3BetweenLinearize, 9, 3>>(
-      items, measurements, stream);
+  return detail::LaunchStagedItems<
+      between_detail::BetweenOp<dx::factor::SO3BetweenLinearize, 9, 3>>(items, measurements,
+                                                                        stream);
 }
 
 /** @brief SE(2) between: r = Log(Δ L⁻¹ R) = [v, θ], J 3 x 6. */
 inline Status LinearizeSE2Between(const FactorItems &items, const float *measurements,
                                   cudaStream_t stream) {
-  return detail::LaunchStagedItems<between_detail::BetweenOp<SE2BetweenLinearize, 9, 3>>(
-      items, measurements, stream);
+  return detail::LaunchStagedItems<
+      between_detail::BetweenOp<dx::factor::SE2BetweenLinearize, 9, 3>>(items, measurements,
+                                                                        stream);
 }
 
 /** @brief SE(3) between: r = Log(Δ L⁻¹ R) = [φ, ρ], J = [-J_l⁻¹(r) Ad(Δ) | J_r⁻¹(r)] (6 x 12). */
 inline Status LinearizeSE3Between(const FactorItems &items, const float *measurements,
                                   cudaStream_t stream) {
-  return detail::LaunchStagedItems<between_detail::BetweenOp<SE3BetweenLinearize, 16, 6>>(
-      items, measurements, stream);
+  return detail::LaunchStagedItems<
+      between_detail::BetweenOp<dx::factor::SE3BetweenLinearize, 16, 6>>(items, measurements,
+                                                                         stream);
 }
 
 /** @brief Sim(2) between: r = Log(Δ L⁻¹ R) = [u, θ, λ], J 4 x 8. */
 inline Status LinearizeSim2Between(const FactorItems &items, const float *measurements,
                                    cudaStream_t stream) {
-  return detail::LaunchStagedItems<between_detail::BetweenOp<Sim2BetweenLinearize, 9, 4>>(
-      items, measurements, stream);
+  return detail::LaunchStagedItems<
+      between_detail::BetweenOp<dx::factor::Sim2BetweenLinearize, 9, 4>>(items, measurements,
+                                                                         stream);
 }
 
 /** @brief Sim(3) between: r = Log(Δ L⁻¹ R) = [w, u, λ], J 7 x 14. */
 inline Status LinearizeSim3Between(const FactorItems &items, const float *measurements,
                                    cudaStream_t stream) {
-  return detail::LaunchStagedItems<between_detail::BetweenOp<Sim3BetweenLinearize, 16, 7>>(
-      items, measurements, stream);
+  return detail::LaunchStagedItems<
+      between_detail::BetweenOp<dx::factor::Sim3BetweenLinearize, 16, 7>>(items, measurements,
+                                                                          stream);
 }
 
 /**
@@ -204,9 +218,12 @@ inline Status LinearizeSim3Between(const FactorItems &items, const float *measur
 inline Status LinearizeSL4Between(const FactorItems &items, const float *measurements,
                                   cudaStream_t stream) {
   CUNLS_KERNELS_RETURN_IF_ERROR(
-      (detail::LaunchStagedItems<between_detail::BetweenOp<SL4BetweenLinearize, 16, 15, false>>(
+      (detail::LaunchStagedItems<
+          between_detail::BetweenOp<dx::factor::SL4BetweenLinearize, 16, 15, false>>(
           items, measurements, stream)));
-  if (between_detail::Empty(items) || items.jacobians == nullptr) return Status::kSuccess;
+  if (between_detail::Empty(items) || items.jacobians == nullptr) {
+    return Status::kSuccess;
+  }
   between_detail::SL4BetweenJacobianKernel<>
       <<<cunls::kernels::detail::GridSize(items.num_items, 2 * between_detail::kSL4JacobianWarps),
          32 * between_detail::kSL4JacobianWarps, 0, stream>>>(items, measurements);

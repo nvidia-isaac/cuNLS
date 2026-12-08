@@ -15,8 +15,8 @@ namespace cunls {
 void LaunchVectorBetweenFactorKernel(const float *deltas, float const *const *state_pointers,
                                      float *residuals, float *jacobians, int dim, int num_items,
                                      const int *factor_ids, int num_factors, cudaStream_t stream) {
-  const cunlsdx::FactorItems items{num_items,      num_factors, factor_ids,
-                                   state_pointers, residuals,   jacobians};
+  const cunls::FactorItems items{num_items,      num_factors, factor_ids,
+                                 state_pointers, residuals,   jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeVectorBetween(items, deltas, dim, stream));
 }
 

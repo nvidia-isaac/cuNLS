@@ -29,20 +29,23 @@
 
 namespace cunls {
 
-static_assert(LinkFrameFactorBatch::kMaxInnerSlots == cunlsdx::kLinkFrameMaxSlots,
+static_assert(LinkFrameFactorBatch::kMaxInnerSlots == kernels::factor::kLinkFrameMaxSlots,
               "slot limits differ");
-static_assert(static_cast<int>(FrameView::kPose) == static_cast<int>(cunlsdx::FrameView::kPose) &&
+static_assert(static_cast<int>(FrameView::kPose) ==
+                      static_cast<int>(kernels::factor::FrameView::kPose) &&
                   static_cast<int>(FrameView::kPosition) ==
-                      static_cast<int>(cunlsdx::FrameView::kPosition) &&
+                      static_cast<int>(kernels::factor::FrameView::kPosition) &&
                   static_cast<int>(FrameView::kOrientation) ==
-                      static_cast<int>(cunlsdx::FrameView::kOrientation),
+                      static_cast<int>(kernels::factor::FrameView::kOrientation),
               "FrameView values differ");
 
 namespace {
 
 std::string SlotList(const std::vector<size_t> &sizes) {
   std::string out = "[";
-  for (size_t i = 0; i < sizes.size(); ++i) out += (i ? ", " : "") + std::to_string(sizes[i]);
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    out += (i ? ", " : "") + std::to_string(sizes[i]);
+  }
   return out + "]";
 }
 
@@ -111,7 +114,7 @@ LinkFrameFactorBatch::LinkFrameFactorBatch(const ArticulationTopology &topology,
                                   "FrameView value.");
     }
     const size_t tangent = static_cast<size_t>(
-        cunlsdx::factor::LinkFrameViewTangent(static_cast<cunlsdx::FrameView>(slot.view)));
+        kernels::factor::LinkFrameViewTangent(static_cast<kernels::factor::FrameView>(slot.view)));
     if (s < 0 || static_cast<size_t>(s) >= sizes.size() || sizes[s] != tangent) {
       throw std::invalid_argument(
           cls + "frame slot " + std::to_string(s) + " cannot take view " + ViewName(slot.view) +
@@ -138,7 +141,9 @@ std::vector<size_t> LinkFrameFactorBatch::StateSizes() const {
   std::vector<size_t> out = {static_cast<size_t>(Topology().DofCount())};
   const auto sizes = inner_->StateSizes();
   for (size_t k = 0; k < sizes.size(); ++k) {
-    if (!IsFrameSlot(static_cast<int>(k))) out.push_back(sizes[k]);
+    if (!IsFrameSlot(static_cast<int>(k))) {
+      out.push_back(sizes[k]);
+    }
   }
   return out;
 }
@@ -148,15 +153,17 @@ bool LinkFrameFactorBatch::Evaluate(float *residuals, float *jacobians,
                                     const int *factor_ids, size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t n = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (n == 0 || num_factors == 0) return true;
+  if (n == 0 || num_factors == 0) {
+    return true;
+  }
 
-  cunlsdx::LinkFrameSlotMap map;
+  kernels::factor::LinkFrameSlotMap map;
   const auto sizes = inner_->StateSizes();
   map.num_inner = static_cast<int>(sizes.size());
   map.num_frame_slots = static_cast<int>(frame_slots_.size());
   for (int s = 0; s < map.num_frame_slots; ++s) {
     map.frame_inner[s] = frame_slots_[s].inner_slot;
-    map.frame_view[s] = static_cast<cunlsdx::FrameView>(frame_slots_[s].view);
+    map.frame_view[s] = static_cast<kernels::factor::FrameView>(frame_slots_[s].view);
   }
   map.num_outer = 1;
   map.outer_cols = Topology().DofCount();
@@ -175,11 +182,12 @@ bool LinkFrameFactorBatch::Evaluate(float *residuals, float *jacobians,
   }
 
   const size_t m = ResidualsSize();
-  frames_.resize(std::max(frames_.size(), n * map.num_frame_slots * cunlsdx::kLinkFrameFloats));
+  frames_.resize(
+      std::max(frames_.size(), n * map.num_frame_slots * kernels::factor::kLinkFrameFloats));
   inner_pointers_.resize(std::max(inner_pointers_.size(), n * map.num_inner));
-  const cunlsdx::FactorItems items{static_cast<int>(n), static_cast<int>(num_factors),
-                                   factor_ids,          state_pointers,
-                                   residuals,           jacobians};
+  const cunls::FactorItems items{static_cast<int>(n), static_cast<int>(num_factors),
+                                 factor_ids,          state_pointers,
+                                 residuals,           jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::GatherLinkFrames(
       DxView(), map, items, topology_links_, frame_offsets_, frames_.data(), inner_pointers_.data(),
       stream));

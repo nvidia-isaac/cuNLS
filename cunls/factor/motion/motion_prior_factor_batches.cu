@@ -48,13 +48,15 @@ bool EvaluateMotionPrior(const float *dt_ptr, size_t num_active_factors, float *
                          float *jacobians, float const *const *state_pointers, cudaStream_t stream,
                          const int *factor_ids, size_t num_factor_ids) {
   const size_t num_items = num_factor_ids == 0 ? num_active_factors : num_factor_ids;
-  if (num_items == 0 || num_active_factors == 0) return true;
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_active_factors),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  if (num_items == 0 || num_active_factors == 0) {
+    return true;
+  }
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_active_factors),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   const cunls::kernels::Status status =
       cunls::kernels::factor::LinearizeMotionPrior<G, kOrder>(items, dt_ptr, stream);
   THROW_ON_KERNEL_ERROR(status);

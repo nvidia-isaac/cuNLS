@@ -16,6 +16,9 @@ SE(3) axis factors for revolute / prismatic loops), built by `pycunls.articulati
   `Log(R(q) R(q*)ᵀ)` in the parent-anchor frame for BALL and the FREE rotation rows),
   `mimic_joint_factor_batch.{h,cu}`
   (`q_m - (a + b q_ref)`), `link_frame_factor_batch.{h,cu}`.
+- `kinematics_device.cuh`: the device code of all of them (tuned `__global__` kernel templates
+  over the batch layout, moved from cuNLSDx); `kinematics_kernels.cuh` launches them. The tree they
+  read is `cunls/state/articulation_view.h` (`ArticulationView`).
 
 ## Conventions every kernel relies on
 

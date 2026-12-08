@@ -24,7 +24,7 @@
 
 #include "cunls/common/device_vector.h"
 #include "cunls/common/types.h"
-#include "cunlsdx/factor/articulation.h"
+#include "cunls/state/articulation_view.h"
 
 namespace cunls {
 
@@ -120,10 +120,10 @@ class ArticulationTopology {
  public:
   /**
    * @brief Plain pointers and sizes for kernels (no ownership; every array on the device): the
-   * kinematic tree as cuNLSDx reads it (cunlsdx::ArticulationView, cunlsdx/factor/articulation.h,
-   * documents each array's layout), so cuNLS and cuNLSDx kernels share one object.
+   * kinematic tree as the kinematic kernels read it (cunls/state/articulation_view.h documents
+   * each array's layout).
    */
-  using DeviceView = cunlsdx::ArticulationView;
+  using DeviceView = ArticulationView;
 
   /**
    * @brief Validates `description`, sorts the joints parents first and uploads

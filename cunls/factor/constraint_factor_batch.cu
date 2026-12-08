@@ -41,12 +41,12 @@ void ApplyAugmentedLagrangian(ConstraintKind kind, float scale, const float *mul
                               const float *penalties, float *values, float *jacobians, size_t rows,
                               size_t jacobian_pitch, size_t num_items, const int *factor_ids,
                               size_t num_factors, cudaStream_t stream) {
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   nullptr,
-                                   values,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 nullptr,
+                                 values,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::ApplyAugmentedLagrangian(
       items, rows, jacobian_pitch, kind == ConstraintKind::kInequality, scale, multipliers,
       penalties, stream));
@@ -82,7 +82,9 @@ void ConstraintFactorBatchBase::AllocateMultipliers() {
 }
 
 void ConstraintFactorBatchBase::ResetMultipliers(cudaStream_t stream) {
-  if (multipliers_.size() == 0) return;
+  if (multipliers_.size() == 0) {
+    return;
+  }
   THROW_ON_CUDA_ERROR(
       cudaMemsetAsync(multipliers_.data(), 0, multipliers_.size() * sizeof(float), stream));
 }
@@ -92,7 +94,9 @@ void ConstraintFactorBatchBase::SetPenalty(float penalty, cudaStream_t stream) {
     throw std::invalid_argument("SetPenalty: the penalty must be positive, got " +
                                 std::to_string(penalty));
   }
-  if (penalties_.size() == 0) return;
+  if (penalties_.size() == 0) {
+    return;
+  }
   THROW_ON_KERNEL_ERROR(
       cunls::kernels::factor::FillFloats(penalty, penalties_.data(), penalties_.size(), stream));
 }
@@ -102,7 +106,9 @@ bool ConstraintFactorBatchBase::Evaluate(float *residuals, float *jacobians,
                                          const int *factor_ids, size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
   if (!EvaluateConstraintRows(residuals, jacobians, state_pointers, stream, factor_ids,
                               num_items)) {
     return false;
@@ -119,7 +125,9 @@ bool ConstraintFactorBatchBase::EvaluateConstraint(float *values, float *jacobia
                                                    size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
   if (!EvaluateConstraintRows(values, jacobians, state_pointers, stream, factor_ids, num_items)) {
     return false;
   }

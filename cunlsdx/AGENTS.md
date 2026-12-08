@@ -42,20 +42,25 @@ namespace): `core`, `lie`, `manifold`, `factor`, `loss`, `normal`, `step`, `al`;
   through `LoadReadOnly` (`core/memory.cuh`), which uses the read-only cache only for global
   addresses (`__ldg` on a local address is CUDA error 717). An engine whose inputs are all global
   defines `CUNLSDX_INPUTS_IN_GLOBAL_MEMORY` (cuNLS does) to skip the address-space test.
-  `tests/api_test.cu` calls the one-call factors on local arrays.
-- Functions work on one item, warp or block; the caller picks the threads and owns the memory
-  (outputs through pointers, so the caller can pass registers or shared memory). Where turning a
-  tuned kernel into a function changed its machine code (IMU, kinematics), the header holds the
-  `__global__` kernel template itself, which a JIT can compile and launch.
-- `__global__` functions in headers are templates, so the headers can be included in several
-  translation units.
+  `tests/api_test.cu` calls the factors on local arrays.
+- **One form per function, no batch forms.** A factor is one function of one factor's pointers,
+  `<Name>Linearize(states..., measurement..., residual, jacobian)` (a model with parameters: a
+  struct with one member `Linearize`); no `Item` / batch-layout overloads, no public `Error` /
+  `Jacobian` / `Column` pieces. The engine owns the batch layout and the thread mapping. A tuned
+  mapping that needs the inside of a function (warp-staged rows, a row per thread) calls its
+  `detail::` building blocks; a factor that only exists as a tuned batch kernel (cuNLS's IMU and
+  kinematic factors) does not belong here.
+- Functions work on one factor, warp or block; the caller picks the threads and owns the memory
+  (outputs through pointers, so the caller can pass registers or shared memory).
+- `__global__` functions in headers, if any, are templates, so the headers can be included in
+  several translation units.
 - No dependency on cuNLS: no `cunls/` includes, no spdlog, no `dvector`.
 
 ## Naming
 
 - Functions: `<Group><Operation>` in `lie` and `manifold` (`SE3Exp`, `SE2RightJacobianInverse`,
   `SO3Plus`), `<Kind><Factor>Linearize` in `factor` (`SE3PriorLinearize`), a verb for the rest
-  (`ApplyLoss`, `AccumulateItemWarp`, `UpdateRow`). A function that needs a whole warp ends in
+  (`ApplyLoss`, `AddToNormalEquationsWarp`, `UpdateRow`). A function that needs a whole warp ends in
   `Warp`; its single-thread twin has the same name without it.
 - Parameters say what they hold: `residual`, `jacobian`, `measured`, `state_offsets`,
   `num_residuals`, `damping`, `penalty`, `multiplier`. Single letters only for math inside a

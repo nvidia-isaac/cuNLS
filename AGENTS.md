@@ -61,6 +61,9 @@ CI runs the same four commands, parameterized by `CUDA_VERSION` / `UBUNTU_VERSIO
    names in docs and `AGENTS.md`; the Sphinx build has no warnings; `llms.txt` is generated.
 9. Agent-facing doc or API changes must not lower the pass rate of `scripts/run_agent_eval.sh`
    (tasks in `python/agent_tasks`).
+10. Braces on every `if`, `for` and `while` body, one statement included (`.clang-format`
+    `InsertBraces`, applied by pre-commit to the files a change touches), and a blank line between
+    the logical blocks of a function (inputs, computation, outputs), so code reads in steps.
 
 ## CI and build principles
 

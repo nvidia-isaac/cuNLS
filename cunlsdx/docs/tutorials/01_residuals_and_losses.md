@@ -7,13 +7,13 @@ compute a cost. These are the first steps of every solve.
 ## The problem
 
 A pose graph: SE(2) poses connected by edges, each edge measuring the relative pose Δ between
-two poses. An edge's residual is r = Log(Δ⁻¹ L⁻¹ R): zero when the poses agree with the
+two poses. An edge's residual is r = Log(Δ L⁻¹ R): zero when the poses agree with the
 measurement. Some measurements are wrong (outliers), so we use a Huber loss.
 
 ## Step 1: evaluate the factor
 
-Every built-in factor has a one-call form that writes the residual and Jacobian to memory you
-choose: registers, shared memory or global memory.
+Every built-in factor is one function, `<Name>Linearize`, that writes one factor's residual and
+Jacobian to memory you choose: registers, shared memory or global memory.
 
 ```cpp
 #include "cunlsdx/factor/between.cuh"
@@ -44,21 +44,27 @@ starts to bend, use `loss::Cauchy::FromScale(k)` and the like.
 
 ## Putting it together
 
-A thread per edge, the cost summed per graph:
+A thread per edge, the cost summed per problem:
 
 ```cpp
 __global__ void EdgeCostKernel(int num_edges, const float *poses, const int *edge_left,
                                const int *edge_right, const float *measured, float huber_delta,
                                float *residuals, float *jacobians, float *cost) {
   const int edge = blockIdx.x * blockDim.x + threadIdx.x;
-  if (edge >= num_edges) return;
+  if (edge >= num_edges) {
+    return;
+  }
   float r[3], J[3 * 6];
   factor::SE2BetweenLinearize(poses + 9 * edge_left[edge], poses + 9 * edge_right[edge],
                               measured + 9 * edge, r, J);
   const loss::LossValue rho = loss::ApplyLoss(loss::Huber{huber_delta}, r, J, 3, 6);
   atomicAdd(cost, 0.5f * rho.value);
-  for (int i = 0; i < 3; ++i) residuals[3 * edge + i] = r[i];
-  for (int k = 0; k < 18; ++k) jacobians[18 * edge + k] = J[k];
+  for (int i = 0; i < 3; ++i) {
+    residuals[3 * edge + i] = r[i];
+  }
+  for (int k = 0; k < 18; ++k) {
+    jacobians[18 * edge + k] = J[k];
+  }
 }
 ```
 

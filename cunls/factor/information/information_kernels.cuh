@@ -18,7 +18,7 @@
 /**
  * @file information_kernels.cuh
  * @brief Weighting by square-root information matrices, and the closed-form
- * sqrt information of the motion priors (cunlsdx/factor/information.cuh). Every function
+ * sqrt information of the motion priors (cuNLSDx's cunlsdx/factor/motion.cuh). Every function
  * runs on `stream` without host synchronization and returns a Status.
  *
  * `sqrt_information` holds the N row-major m x m matrices S_f (m = residual size); item t is
@@ -34,18 +34,122 @@
 #include <cstddef>
 
 #include "cunls/common/kernel_status.h"
-#include "cunlsdx/core/items.h"
-#include "cunlsdx/factor/information.cuh"
+#include "cunls/factor/factor_items.h"
+#include "cunlsdx/factor/motion.cuh"
 
 namespace cunls {
 namespace kernels {
-using namespace ::cunlsdx;
+namespace dx = ::cunlsdx;
 namespace factor {
-using namespace ::cunlsdx::factor;
 
 namespace information_detail {
 
 constexpr int kBlockSize = 128;
+
+// Vector layout of the weighting: vector v belongs to item v / vectors_per_item and starts at
+// data[(v / vectors_per_item) * item_stride + (v % vectors_per_item)], element stride
+// element_stride. Residuals: one vector per item, item stride m, element stride 1. Jacobians
+// (m x J row-major per item): one vector per column, item stride m J, element stride J. Each
+// vector is weighted y = S x in place with a fixed summation order, so an item gives bitwise the
+// same result however many items are evaluated together.
+
+/**
+ * @brief The start of vector `vector_index` in `data` (see SqrtInformationVector).
+ *
+ * @param data [in] The residuals or Jacobians being weighted.
+ * @param vector_index [in] The vector v, in [0, num_items vectors_per_item).
+ * @param vectors_per_item [in] 1 for residuals; the Jacobian column count J for Jacobians.
+ * @param item_stride [in] Floats between two items in `data`: m for residuals, m J for Jacobians.
+ * @return data + (v / vectors_per_item) item_stride + (v % vectors_per_item).
+ */
+__device__ __forceinline__ float *SqrtInformationVector(float *data, int vector_index,
+                                                        int vectors_per_item, int item_stride) {
+  return data + static_cast<size_t>(vector_index / vectors_per_item) * item_stride +
+         (vector_index % vectors_per_item);
+}
+
+/**
+ * @brief Weights one vector in place, y = S x, with x staged in `staging`.
+ *
+ * One thread per vector. Copies x into `staging` first, so each entry of `data` is read once; fixed
+ * summation order (bitwise reproducible).
+ *
+ * @param items [in] The batch: only its factor map is read (the factor of vector v is
+ *        items.Factor(v / vectors_per_item)).
+ * @param sqrt_information [in] residual_size² floats per factor: the row-major square-root
+ *        information matrices S.
+ * @param data [in,out] The residuals or Jacobians being weighted (see SqrtInformationVector).
+ * @param residual_size [in] m: rows of S (the factor's residual size).
+ * @param vectors_per_item [in] 1 for residuals; the Jacobian column count J for Jacobians.
+ * @param item_stride [in] Floats between two items in `data`: m for residuals, m J for Jacobians.
+ * @param element_stride [in] Floats between two elements of a vector: 1 for residuals, J for
+ *        Jacobians.
+ * @param vector_index [in] The vector v to weight, in [0, num_items vectors_per_item).
+ * @param staging [in,out] Scratch for x: residual_size floats, staging_stride apart, owned by this
+ *        thread (typically shared memory: staging = block_staging + threadIdx.x).
+ * @param staging_stride [in] Floats between consecutive entries of `staging` (typically blockDim.x,
+ *        so a warp's accesses are conflict-free).
+ */
+__device__ __forceinline__ void SqrtInformationStagedVector(const FactorItems &items,
+                                                            const float *sqrt_information,
+                                                            float *data, int residual_size,
+                                                            int vectors_per_item, int item_stride,
+                                                            int element_stride, int vector_index,
+                                                            float *staging, int staging_stride) {
+  const int m = items.Factor(vector_index / vectors_per_item);
+  const float *S = sqrt_information + static_cast<size_t>(m) * residual_size * residual_size;
+  float *x = SqrtInformationVector(data, vector_index, vectors_per_item, item_stride);
+
+  for (int k = 0; k < residual_size; ++k) {
+    staging[k * staging_stride] = x[k * element_stride];
+  }
+  for (int i = 0; i < residual_size; ++i) {
+    float acc = 0.0f;
+    for (int k = 0; k < residual_size; ++k) {
+      acc += S[i * residual_size + k] * staging[k * staging_stride];
+    }
+    x[i * element_stride] = acc;
+  }
+}
+
+/**
+ * @brief Weights one vector in place, y = S x, without staging x.
+ *
+ * For residual sizes too large to stage: reads x and S from `data` and `sqrt_information`, writes y
+ * = S x to `scratch`, then copies it back over x. One thread per vector; same summation order as
+ * SqrtInformationStagedVector.
+ *
+ * @param items [in] The batch: only its factor map is read (the factor of vector v is
+ *        items.Factor(v / vectors_per_item)).
+ * @param sqrt_information [in] residual_size² floats per factor: the row-major square-root
+ *        information matrices S.
+ * @param data [in,out] The residuals or Jacobians being weighted (see SqrtInformationVector).
+ * @param residual_size [in] m: rows of S (the factor's residual size).
+ * @param vectors_per_item [in] 1 for residuals; the Jacobian column count J for Jacobians.
+ * @param item_stride [in] Floats between two items in `data`: m for residuals, m J for Jacobians.
+ * @param element_stride [in] Floats between two elements of a vector: 1 for residuals, J for
+ *        Jacobians.
+ * @param vector_index [in] The vector v to weight, in [0, num_items vectors_per_item).
+ * @param scratch [out] residual_size floats owned by this thread (for example global memory):
+ *        receives y before it is copied over x.
+ */
+__device__ __forceinline__ void SqrtInformationDirectVector(
+    const FactorItems &items, const float *sqrt_information, float *data, int residual_size,
+    int vectors_per_item, int item_stride, int element_stride, int vector_index, float *scratch) {
+  const int m = items.Factor(vector_index / vectors_per_item);
+  const float *S = sqrt_information + static_cast<size_t>(m) * residual_size * residual_size;
+  float *x = SqrtInformationVector(data, vector_index, vectors_per_item, item_stride);
+  for (int i = 0; i < residual_size; ++i) {
+    float acc = 0.0f;
+    for (int k = 0; k < residual_size; ++k) {
+      acc += S[i * residual_size + k] * x[k * element_stride];
+    }
+    scratch[i] = acc;
+  }
+  for (int i = 0; i < residual_size; ++i) {
+    x[i * element_stride] = scratch[i];
+  }
+}
 
 template <int kUnused = 0>
 __global__ void SqrtInformationStagedKernel(FactorItems items, const float *sqrt_information,
@@ -79,8 +183,11 @@ __global__ void ConstantVelocitySqrtInformationKernel(const float *dt, const flo
                                                       size_t num_factors,
                                                       float *sqrt_information_out) {
   const int f = threadIdx.x + blockIdx.x * blockDim.x;
-  if (f >= (int)num_factors) return;
-  ConstantVelocitySqrtInformationItem<Dim>(dt, qc_diag, f, sqrt_information_out);
+  if (f >= (int)num_factors) {
+    return;
+  }
+  dx::factor::ConstantVelocitySqrtInformation<Dim>(
+      dt[f], qc_diag, sqrt_information_out + static_cast<size_t>(f) * 4 * Dim * Dim);
 }
 
 template <int Dim>
@@ -88,13 +195,16 @@ __global__ void ConstantAccelerationSqrtInformationKernel(const float *dt, const
                                                           size_t num_factors,
                                                           float *sqrt_information_out) {
   const int f = threadIdx.x + blockIdx.x * blockDim.x;
-  if (f >= (int)num_factors) return;
-  ConstantAccelerationSqrtInformationItem<Dim>(dt, qc_diag, f, sqrt_information_out);
+  if (f >= (int)num_factors) {
+    return;
+  }
+  dx::factor::ConstantAccelerationSqrtInformation<Dim>(
+      dt[f], qc_diag, sqrt_information_out + static_cast<size_t>(f) * 9 * Dim * Dim);
 }
 
 constexpr size_t kMotionBlockSize = 256;
 
-/** y = S x for the vectors_per_item vectors of each item (layout: device information.cuh). */
+/** y = S x for the vectors_per_item vectors of each item (layout: see the vector layout above). */
 inline Status ApplySqrtInformation(const FactorItems &items, const float *sqrt_information,
                                    float *data, int residual_size, int vectors_per_item,
                                    int item_stride, int element_stride, float *scratch,
@@ -114,7 +224,9 @@ constexpr int kSqrtInformationMaxStaged =
  * residual_size.
  */
 inline size_t SqrtInformationScratchFloats(int num_items, int residual_size, int vectors_per_item) {
-  if (num_items <= 0 || residual_size <= kSqrtInformationMaxStaged) return 0;
+  if (num_items <= 0 || residual_size <= kSqrtInformationMaxStaged) {
+    return 0;
+  }
   return static_cast<size_t>(num_items) * vectors_per_item * residual_size;
 }
 
@@ -154,7 +266,9 @@ inline Status ComputeConstantVelocitySqrtInformation(const float *dt, const floa
                                                      size_t num_factors,
                                                      float *sqrt_information_out,
                                                      cudaStream_t stream) {
-  if (num_factors == 0) return Status::kSuccess;
+  if (num_factors == 0) {
+    return Status::kSuccess;
+  }
   const unsigned blocks =
       cunls::kernels::detail::GridSize(num_factors, information_detail::kMotionBlockSize);
   information_detail::ConstantVelocitySqrtInformationKernel<Dim>
@@ -172,7 +286,9 @@ inline Status ComputeConstantAccelerationSqrtInformation(const float *dt, const 
                                                          size_t num_factors,
                                                          float *sqrt_information_out,
                                                          cudaStream_t stream) {
-  if (num_factors == 0) return Status::kSuccess;
+  if (num_factors == 0) {
+    return Status::kSuccess;
+  }
   const unsigned blocks =
       cunls::kernels::detail::GridSize(num_factors, information_detail::kMotionBlockSize);
   information_detail::ConstantAccelerationSqrtInformationKernel<Dim>
@@ -191,7 +307,9 @@ inline Status ApplySqrtInformation(const FactorItems &items, const float *sqrt_i
       vectors_per_item <= 0) {
     return Status::kSuccess;
   }
-  if (sqrt_information == nullptr || data == nullptr) return Status::kInvalidValue;
+  if (sqrt_information == nullptr || data == nullptr) {
+    return Status::kInvalidValue;
+  }
   const size_t num_vectors = static_cast<size_t>(items.num_items) * vectors_per_item;
   const unsigned num_blocks = cunls::kernels::detail::GridSize(num_vectors, kBlockSize);
   if (residual_size <= kSqrtInformationMaxStaged) {
@@ -201,7 +319,9 @@ inline Status ApplySqrtInformation(const FactorItems &items, const float *sqrt_i
         static_cast<int>(num_vectors));
     return cunls::kernels::detail::Check(cudaPeekAtLastError());
   }
-  if (scratch == nullptr) return Status::kInvalidValue;
+  if (scratch == nullptr) {
+    return Status::kInvalidValue;
+  }
   SqrtInformationDirectKernel<><<<num_blocks, kBlockSize, 0, stream>>>(
       items, sqrt_information, data, residual_size, vectors_per_item, item_stride, element_stride,
       static_cast<int>(num_vectors), scratch);

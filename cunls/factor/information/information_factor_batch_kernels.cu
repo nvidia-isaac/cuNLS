@@ -49,12 +49,12 @@ void LaunchSqrtInformation(const float *sqrt_information, float *residuals, floa
   if (num_factors == 0) {
     num_factors = num_items;
   }
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(num_factors),
-                                   factor_ids,
-                                   nullptr,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(num_factors),
+                                 factor_ids,
+                                 nullptr,
+                                 residuals,
+                                 jacobians};
   const int m = static_cast<int>(residual_size);
   const int cols = static_cast<int>(jacobian_cols);
   const size_t scratch_floats = cunls::kernels::factor::SqrtInformationScratchFloats(
@@ -100,7 +100,9 @@ bool EvaluateWithSqrtInformation(const FactorBatch &inner, const float *sqrt_inf
                                  const int *factor_ids, size_t num_factor_ids) {
   const size_t num_factors = inner.NumActiveFactors();
   const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (num_items == 0 || num_factors == 0) return true;
+  if (num_items == 0 || num_factors == 0) {
+    return true;
+  }
   if (!inner.Evaluate(residuals, jacobians, state_pointers, stream, factor_ids, num_items)) {
     return false;
   }

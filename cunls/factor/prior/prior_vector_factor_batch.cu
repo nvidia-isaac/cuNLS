@@ -30,8 +30,8 @@ void LaunchPriorVectorFactorKernel(const float *observations, float const *const
   if (num_factors == 0) {
     num_factors = num_vectors;
   }
-  const cunlsdx::FactorItems items{num_vectors,    num_factors, factor_ids,
-                                   state_pointers, residuals,   jacobians};
+  const cunls::FactorItems items{num_vectors,    num_factors, factor_ids,
+                                 state_pointers, residuals,   jacobians};
   THROW_ON_KERNEL_ERROR(
       cunls::kernels::factor::LinearizeVectorPrior(items, observations, dim, stream));
 }

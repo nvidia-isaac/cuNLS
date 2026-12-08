@@ -29,15 +29,15 @@ In the linearization kernel, next to the objective:
 const float x = points[2 * p], y = points[2 * p + 1];
 constraint_values[p] = x * x + y * y - 1.f;          // keep c for the outer step
 float r[1] = {constraint_values[p]}, J[2] = {2.f * x, 2.f * y};
-al::AugmentedLagrangianItem(r, J, /*num_rows=*/1, /*num_columns=*/2, multipliers + p,
-                            penalties[p], /*constraint_scale=*/1.f, /*is_inequality=*/true);
+al::ApplyAugmentedLagrangian(r, J, /*num_rows=*/1, /*num_columns=*/2, multipliers + p,
+                             penalties[p], /*constraint_scale=*/1.f, /*is_inequality=*/true);
 atomicAdd(cost + p, 0.5f * r[0] * r[0]);
-// accumulate r, J into H, g like any residual block (normal::AccumulateItem*)
+// accumulate r, J into H, g like any residual block (normal::AddToNormalEquations*)
 ```
 
 An inequality that is inactive (c + λ/ρ ≤ 0) contributes nothing: its residual and Jacobian
-become zero. For constraints that come in batches (a `FactorItems` batch with a thread per row),
-use `al::AugmentedLagrangianRow` instead.
+become zero. To spread a factor's rows over threads, call it per row with `num_rows = 1` and the
+row's multiplier.
 
 ## Outer step, pass 1: multipliers and violations
 

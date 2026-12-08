@@ -16,7 +16,7 @@
  */
 
 // The mimic-joint factor: the linearization kernels are in
-// cunls/factor/kinematics/kinematics_kernels.cuh, on cuNLSDx's device functions.
+// cunls/factor/kinematics/kinematics_kernels.cuh.
 
 #include <stdexcept>
 
@@ -45,10 +45,12 @@ bool MimicJointFactorBatch::Evaluate(float *residuals, float *jacobians,
                                      const int *factor_ids, size_t num_factor_ids) const {
   const size_t num_factors = NumActiveFactors();
   const size_t n = num_factor_ids == 0 ? num_factors : num_factor_ids;
-  if (n == 0 || num_factors == 0) return true;
-  const cunlsdx::FactorItems items{static_cast<int>(n), static_cast<int>(num_factors),
-                                   factor_ids,          state_pointers,
-                                   residuals,           jacobians};
+  if (n == 0 || num_factors == 0) {
+    return true;
+  }
+  const cunls::FactorItems items{static_cast<int>(n), static_cast<int>(num_factors),
+                                 factor_ids,          state_pointers,
+                                 residuals,           jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeMimicJoint(
       DxView(), items, mimic_dofs_, reference_dofs_, coefficients_, stream));
   return true;

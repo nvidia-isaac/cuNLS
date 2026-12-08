@@ -37,12 +37,12 @@ bool SE3BetweenFactorBatch::Evaluate(float *residuals, float *jacobians,
   if (num_items == 0 || NumActiveFactors() == 0) {
     return true;
   }
-  const cunlsdx::FactorItems items{static_cast<int>(num_items),
-                                   static_cast<int>(NumActiveFactors()),
-                                   factor_ids,
-                                   state_pointers,
-                                   residuals,
-                                   jacobians};
+  const cunls::FactorItems items{static_cast<int>(num_items),
+                                 static_cast<int>(NumActiveFactors()),
+                                 factor_ids,
+                                 state_pointers,
+                                 residuals,
+                                 jacobians};
   THROW_ON_KERNEL_ERROR(cunls::kernels::factor::LinearizeSE3Between(
       items, reinterpret_cast<const float *>(pose_deltas_ptr_), stream));
   return true;

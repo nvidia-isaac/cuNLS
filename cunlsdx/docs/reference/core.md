@@ -1,56 +1,21 @@
-# `core`: batch layout and memory helpers
+# `core`: memory helpers
 
-**Namespace** `cunlsdx` · **Headers** `cunlsdx/core/items.h` (host and device),
-`cunlsdx/core/memory.cuh`
+**Namespace** `cunlsdx` · **Header** `cunlsdx/core/memory.cuh`
 
-`FactorItems` is the batch layout factors write and the normal equations read: residuals,
-Jacobians and state pointers of many residual blocks. The memory helpers are the load and store
-patterns that let memory-bound factor kernels reach copy bandwidth.
+The load and store patterns that let memory-bound factor kernels reach copy bandwidth. cuNLSDx
+has no batch layout of its own: every function works on one factor's pointers, and the engine
+decides where a batch's states and outputs live.
 
 ## At a glance
 
 | Name | Header | What it is |
 |---|---|---|
-| [`FactorItems`](#factoritems) | `items.h` | Residuals, Jacobians and state pointers of a batch of items |
 | [`LoadReadOnly`](#loadreadonly) | `memory.cuh` | A read through the read-only cache where that is legal |
 | [`Load16`](#load16) | `memory.cuh` | 16 floats into registers, as four vector loads |
 | [`Store16`](#store16) | `memory.cuh` | 16 floats from registers, as four vector stores |
 | [`LoadsBarrier`](#loadsbarrier) | `memory.cuh` | Keeps a kernel's loads together before a branch |
 | [`WriteWarpRows`](#writewarprows) | `memory.cuh` | Coalesced stores of one row per lane through shared memory |
-| `CUNLSDX_HD` | `items.h` | `__host__ __device__` under a CUDA compiler, else empty |
 | `CUNLSDX_INPUTS_IN_GLOBAL_MEMORY` | `memory.cuh` | Define it when every input is in global memory |
-
-## `FactorItems`
-
-A batch has N factors (measurements). Each factor reads B states and produces m residuals,
-whose Jacobian has J columns (the sum of the states' tangent sizes). One evaluation covers n
-**items**: item t evaluates factor f(t) at its own B states and writes its own rows.
-
-| Field | Meaning |
-|---|---|
-| `int num_items` | n: items to evaluate |
-| `int num_factors` | N: factors (measurements) in the batch |
-| `const int *factor_ids` | n entries: f(t) per item; or `nullptr` for f(t) = t % N (n = kN evaluates the batch k times) |
-| `float const *const *state_pointers` | n · B pointers: state b of item t is `state_pointers[t * B + b]`, pointing to the state's ambient floats |
-| `float *residuals` | n · m floats: residual r of item t is `residuals[t * m + r]` |
-| `float *jacobians` | n · m · J floats, or `nullptr` when not requested: entry (r, c) of item t is `jacobians[(t * m + r) * J + c]`, columns state by state |
-
-Measurements are indexed by f(t); everything else is indexed by t. cuNLS's
-`FactorBatch::Evaluate` uses the same contract, so cuNLS batches, cuNLSDx functions and user
-kernels interoperate.
-
-### `Factor`
-
-```cpp
-CUNLSDX_HD int Factor(int item) const;
-```
-
-| Parameter | | Meaning |
-|---|---|---|
-| `item` | in | The item, in [0, `num_items`) |
-
-**Returns** the factor (measurement) the item evaluates: `factor_ids[item]`, or
-`item % num_factors` when there are no factor ids.
 
 ## Memory helpers
 
@@ -129,7 +94,7 @@ __device__ void WriteWarpRows(float *stage, int lane, const float *values, int n
                               float *dst, size_t item_stride);
 ```
 
-Coalesced stores of one row of n floats per lane, for a warp's `count` consecutive items. Each
+Coalesced stores of one row of n floats per lane, for a warp's `count` consecutive factors. Each
 lane stages its row in shared memory; then the warp stores the rows, with consecutive lanes on
 consecutive addresses. All 32 lanes call it. Use it for results whose size is not 16 (3 x 3
 rotations, residual rows).
@@ -139,9 +104,9 @@ rotations, residual rows).
 | `kMaxColumns` | template | Upper bound of n known at compile time (unrolls the staging) |
 | `kRowStride` | template | Floats between staged rows (≥ `kMaxColumns`; `kMaxColumns + 1` avoids bank conflicts) |
 | `stage` | in, out | This warp's shared memory, 32 · `kRowStride` floats |
-| `lane` | in | The calling lane, 0–31; lane k holds the row of item k |
+| `lane` | in | The calling lane, 0–31; lane k holds the row of factor k |
 | `values` | in | `n` floats: this lane's row |
 | `n` | in | Floats per row |
-| `count` | in | Items (lanes) whose rows are stored, ≤ 32 |
+| `count` | in | Factors (lanes) whose rows are stored, ≤ 32 |
 | `dst` | out | Destination of lane 0's row; lane k's row goes to `dst + k * item_stride` |
-| `item_stride` | in | Floats between consecutive items' rows in `dst` |
+| `item_stride` | in | Floats between consecutive factors' rows in `dst` |

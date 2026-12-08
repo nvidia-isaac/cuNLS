@@ -16,10 +16,10 @@
  */
 
 /**
- * @file imu.cuh
- * @brief The IMU factor between two keyframes, whose raw samples are integrated (and their
- * intermediate states marginalized) inside the factor at every evaluation. Device code only:
- * compiles with NVRTC.
+ * @file imu_device.cuh
+ * @brief The IMU factor's device code (moved from cuNLSDx: a tuned batch kernel, not a one-factor
+ * function): between two keyframes, the raw samples are integrated (and their intermediate states
+ * marginalized) inside the factor at every evaluation. Launched by imu_kernels.cuh.
  *
  * imu::ImuKernel is the whole evaluation and the API of this header: launch it with
  * imu::kBlockSize threads per block and imu::SharedFloats(...) floats of dynamic shared memory.
@@ -40,12 +40,14 @@
 
 #pragma once
 
-#include "cunlsdx/core/items.h"
+#include "cunls/factor/factor_items.h"
 #include "cunlsdx/core/memory.cuh"
 #include "cunlsdx/lie/lie.cuh"
 
-namespace cunlsdx {
+namespace cunls {
+namespace kernels {
 namespace factor {
+namespace dx = ::cunlsdx;
 
 /**
  * @brief Noise model and mounting of an IMU (plain data, 24 floats, passed by value to the
@@ -145,9 +147,10 @@ __device__ __forceinline__ void Mul(const float *lhs, const float *rhs, float *p
 #pragma unroll
   for (int i = 0; i < 3; ++i)
 #pragma unroll
-    for (int j = 0; j < 3; ++j)
+    for (int j = 0; j < 3; ++j) {
       product[i * 3 + j] =
           lhs[i * 3] * rhs[j] + lhs[i * 3 + 1] * rhs[3 + j] + lhs[i * 3 + 2] * rhs[6 + j];
+    }
 }
 
 /**
@@ -160,9 +163,10 @@ __device__ __forceinline__ void MulBt(const float *lhs, const float *rhs, float 
 #pragma unroll
   for (int i = 0; i < 3; ++i)
 #pragma unroll
-    for (int j = 0; j < 3; ++j)
+    for (int j = 0; j < 3; ++j) {
       product[i * 3 + j] = lhs[i * 3] * rhs[j * 3] + lhs[i * 3 + 1] * rhs[j * 3 + 1] +
                            lhs[i * 3 + 2] * rhs[j * 3 + 2];
+    }
 }
 
 /**
@@ -175,8 +179,9 @@ __device__ __forceinline__ void MulAt(const float *lhs, const float *rhs, float 
 #pragma unroll
   for (int i = 0; i < 3; ++i)
 #pragma unroll
-    for (int j = 0; j < 3; ++j)
+    for (int j = 0; j < 3; ++j) {
       product[i * 3 + j] = lhs[i] * rhs[j] + lhs[3 + i] * rhs[3 + j] + lhs[6 + i] * rhs[6 + j];
+    }
 }
 
 /**
@@ -189,9 +194,10 @@ __device__ __forceinline__ void MulRotation(const float *lhs, const float *pose,
 #pragma unroll
   for (int i = 0; i < 3; ++i)
 #pragma unroll
-    for (int j = 0; j < 3; ++j)
+    for (int j = 0; j < 3; ++j) {
       product[i * 3 + j] =
           lhs[i * 3] * pose[j] + lhs[i * 3 + 1] * pose[4 + j] + lhs[i * 3 + 2] * pose[8 + j];
+    }
 }
 
 /**
@@ -204,8 +210,9 @@ __device__ __forceinline__ void MulRotationT(const float *pose, const float *rhs
 #pragma unroll
   for (int i = 0; i < 3; ++i)
 #pragma unroll
-    for (int j = 0; j < 3; ++j)
+    for (int j = 0; j < 3; ++j) {
       product[i * 3 + j] = pose[i] * rhs[j] + pose[4 + i] * rhs[3 + j] + pose[8 + i] * rhs[6 + j];
+    }
 }
 
 /**
@@ -228,8 +235,9 @@ __device__ __forceinline__ void Rotate(const float *rotation, const float *matri
  */
 __device__ __forceinline__ void RowMul(const float *row, const float *matrix, float *product) {
 #pragma unroll
-  for (int j = 0; j < 3; ++j)
+  for (int j = 0; j < 3; ++j) {
     product[j] = row[0] * matrix[j] + row[1] * matrix[3 + j] + row[2] * matrix[6 + j];
+  }
 }
 
 /**
@@ -262,7 +270,9 @@ __host__ __device__ constexpr int Tri(int row, int column) { return row * (row +
  */
 __device__ __forceinline__ void Identity(Summary &summary) {
 #pragma unroll
-  for (int i = 0; i < kSummaryFloats; ++i) reinterpret_cast<float *>(&summary)[i] = 0.f;
+  for (int i = 0; i < kSummaryFloats; ++i) {
+    reinterpret_cast<float *>(&summary)[i] = 0.f;
+  }
   summary.R[0] = summary.R[4] = summary.R[8] = 1.f;
 }
 
@@ -318,7 +328,9 @@ __device__ __forceinline__ void Propagate(const float *transition_rr, const floa
       }
     MulBt(TPR, transition_pr, X);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.QPP[i] += X[i] + tau * TPV[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.QPP[i] += X[i] + tau * TPV[i];
+    }
   }
   {
     // Row block V: T_V* = transition_vr Q_R* + Q_V*; Q'_VV = T_VR Uᵀ + T_VV, Q'_VP = T_VR Wᵀ + τ
@@ -327,7 +339,9 @@ __device__ __forceinline__ void Propagate(const float *transition_rr, const floa
 #pragma unroll
     for (int i = 0; i < 3; ++i)
 #pragma unroll
-      for (int j = 0; j < 3; ++j) TVR[i * 3 + j] = UR[i * 3 + j] + summary.QRV[j * 3 + i];
+      for (int j = 0; j < 3; ++j) {
+        TVR[i * 3 + j] = UR[i * 3 + j] + summary.QRV[j * 3 + i];
+      }
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
       summary.QVV[i] += UV[i];                         // T_VV
@@ -335,10 +349,14 @@ __device__ __forceinline__ void Propagate(const float *transition_rr, const floa
     }
     MulBt(TVR, transition_pr, X);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.QVP[i] += X[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.QVP[i] += X[i];
+    }
     MulBt(TVR, transition_vr, X);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.QVV[i] += X[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.QVV[i] += X[i];
+    }
   }
   {
     // Row block R: T_R* = transition_rr Q_R*; Q'_RR = T_RR Fᵀ, Q'_RV = T_RR Uᵀ + T_RV, Q'_RP = T_RR
@@ -389,17 +407,18 @@ __device__ __forceinline__ void Step(const float *sample, const float *gyro_bias
   {
     const float n = norm3df(th[0], th[1], th[2]);
     float c1, c2, c3;
-    lie::SO3Coefficients(n, &c1, &c2, &c3);
-    lie::RodriguesMatrix(th, 1.f - c2 * n * n, c1, c2, 1.f, E, 3);
+    dx::lie::detail::SO3Coefficients(n, &c1, &c2, &c3);
+    dx::lie::detail::RodriguesMatrix(th, 1.f - c2 * n * n, c1, c2, 1.f, E, 3);
     const float mth[3] = {-th[0], -th[1], -th[2]};
-    lie::RodriguesMatrix(mth, c1, c2, c3, 0.5f, Jr, 3);
+    dx::lie::detail::RodriguesMatrix(mth, c1, c2, c3, 0.5f, Jr, 3);
   }
   const float half_h = 0.5f * h;
   // u = ΔR a; one step has Φ = [[Eᵀ, 0, 0], [U, I, 0], [½Δt U, Δt I, I]], U = -ΔR [a]x Δt.
   float u[3], U[9], W[9], F[9];
 #pragma unroll
-  for (int i = 0; i < 3; ++i)
+  for (int i = 0; i < 3; ++i) {
     u[i] = summary.R[i * 3] * a[0] + summary.R[i * 3 + 1] * a[1] + summary.R[i * 3 + 2] * a[2];
+  }
   MulSkew(summary.R, a, -h, U);
 #pragma unroll
   for (int i = 0; i < 9; ++i) {
@@ -434,7 +453,9 @@ __device__ __forceinline__ void Step(const float *sample, const float *gyro_bias
     const float qi =
         parameters.integration_noise_density * parameters.integration_noise_density * h;
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.QRR[i] += qr * X[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.QRR[i] += qr * X[i];
+    }
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
       summary.QVV[i * 4] += qv;
@@ -450,7 +471,9 @@ __device__ __forceinline__ void Step(const float *sample, const float *gyro_bias
   float Rn[9];
   Mul(summary.R, E, Rn);
 #pragma unroll
-  for (int i = 0; i < 9; ++i) summary.R[i] = Rn[i];
+  for (int i = 0; i < 9; ++i) {
+    summary.R[i] = Rn[i];
+  }
   summary.T += h;
 }
 
@@ -483,20 +506,30 @@ __device__ __forceinline__ void Combine(Summary &summary, const Summary *appende
     Mul(W, summary.GR, X);
     Mul(RA, appended->GPg, Y);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.GPg[i] += X[i] + tau * summary.GVg[i] + Y[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.GPg[i] += X[i] + tau * summary.GVg[i] + Y[i];
+    }
     Mul(U, summary.GR, X);
     Mul(RA, appended->GVg, Y);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.GVg[i] += X[i] + Y[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.GVg[i] += X[i] + Y[i];
+    }
     Mul(F, summary.GR, X);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.GR[i] = X[i] + appended->GR[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.GR[i] = X[i] + appended->GR[i];
+    }
     Mul(RA, appended->GPa, Y);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.GPa[i] += tau * summary.GVa[i] + Y[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.GPa[i] += tau * summary.GVa[i] + Y[i];
+    }
     Mul(RA, appended->GVa, Y);
 #pragma unroll
-    for (int i = 0; i < 9; ++i) summary.GVa[i] += Y[i];
+    for (int i = 0; i < 9; ++i) {
+      summary.GVa[i] += Y[i];
+    }
   }
   Propagate(F, U, W, tau, summary);
   // + D Q_b Dᵀ.
@@ -517,7 +550,9 @@ __device__ __forceinline__ void Combine(Summary &summary, const Summary *appende
   }
   Rotate(RA, appended->QPP, X);
 #pragma unroll
-  for (int i = 0; i < 9; ++i) summary.QPP[i] += X[i];
+  for (int i = 0; i < 9; ++i) {
+    summary.QPP[i] += X[i];
+  }
 #pragma unroll
   for (int i = 0; i < 3; ++i) {
     summary.p[i] +=
@@ -526,7 +561,9 @@ __device__ __forceinline__ void Combine(Summary &summary, const Summary *appende
   }
   float Rb[9];
 #pragma unroll
-  for (int i = 0; i < 9; ++i) Rb[i] = appended->R[i];
+  for (int i = 0; i < 9; ++i) {
+    Rb[i] = appended->R[i];
+  }
   Mul(RA, Rb, summary.R);
   summary.T += tau;
 }
@@ -573,14 +610,17 @@ __device__ __forceinline__ void WriteGroupRows(float *stage, const int *group_it
   if (leader) {
 #pragma unroll
     for (int c = 0; c < kColumns; ++c) {
-      if (c < num_values) stage[group_in_warp * kRowStride + c] = values[c];
+      if (c < num_values) {
+        stage[group_in_warp * kRowStride + c] = values[c];
+      }
     }
   }
   __syncwarp();
   for (int k = lane; k < num_groups * num_values; k += 32) {
     const int g = k / num_values, c = k % num_values;
-    if (group_items[g] >= 0)
+    if (group_items[g] >= 0) {
       destination[group_items[g] * item_stride + row * num_values + c] = stage[g * kRowStride + c];
+    }
   }
   __syncwarp();
 }
@@ -657,10 +697,14 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t num_rows = static_cast<size_t>(num_items) * kRows;
     if (residuals != nullptr) {
-      for (size_t k = first; k < num_rows; k += stride) residuals[k] = nan;
+      for (size_t k = first; k < num_rows; k += stride) {
+        residuals[k] = nan;
+      }
     }
     if (kJacobian && jacobians != nullptr) {
-      for (size_t k = first; k < num_rows * kColumns; k += stride) jacobians[k] = nan;
+      for (size_t k = first; k < num_rows * kColumns; k += stride) {
+        jacobians[k] = nan;
+      }
     }
     return;
   }
@@ -679,7 +723,9 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
   const bool leader = group_lane == 0;
   const int warp_groups = 32 / group_size;
   const int group_in_warp = (threadIdx.x & 31) / group_size;
-  if (leader) items[group_in_warp] = valid ? t : -1;
+  if (leader) {
+    items[group_in_warp] = valid ? t : -1;
+  }
   // Lanes of items past the end read item 0's states and no samples (outputs not written).
   float const *const *s = factor_items.state_pointers + 6 * static_cast<size_t>(valid ? t : 0);
 
@@ -688,16 +734,20 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
   int first_sample = 0, end_sample = 0, active = 1;
   if (valid) {
     const int f = factor_items.Factor(t);
-    const int begin = LoadReadOnly(offsets + f), n = LoadReadOnly(offsets + f + 1) - begin;
+    const int begin = dx::LoadReadOnly(offsets + f), n = dx::LoadReadOnly(offsets + f + 1) - begin;
     active = group_size;
-    while (active > 1 && active * kMinSamplesPerLane > n) active >>= 1;
+    while (active > 1 && active * kMinSamplesPerLane > n) {
+      active >>= 1;
+    }
     if (group_lane < active) {
       first_sample = begin + (group_lane * n) / active;
       end_sample = begin + ((group_lane + 1) * n) / active;
     }
   }
-  const float bg[3] = {LoadReadOnly(s[2] + 0), LoadReadOnly(s[2] + 1), LoadReadOnly(s[2] + 2)};
-  const float ba[3] = {LoadReadOnly(s[2] + 3), LoadReadOnly(s[2] + 4), LoadReadOnly(s[2] + 5)};
+  const float bg[3] = {dx::LoadReadOnly(s[2] + 0), dx::LoadReadOnly(s[2] + 1),
+                       dx::LoadReadOnly(s[2] + 2)};
+  const float ba[3] = {dx::LoadReadOnly(s[2] + 3), dx::LoadReadOnly(s[2] + 4),
+                       dx::LoadReadOnly(s[2] + 5)};
 
   Summary sum;
   Identity(sum);
@@ -706,17 +756,21 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
   float next[kSampleSize];
   if (first_sample < end_sample) {
 #pragma unroll
-    for (int i = 0; i < kSampleSize; ++i)
-      next[i] = LoadReadOnly(samples + static_cast<size_t>(kSampleSize) * first_sample + i);
+    for (int i = 0; i < kSampleSize; ++i) {
+      next[i] = dx::LoadReadOnly(samples + static_cast<size_t>(kSampleSize) * first_sample + i);
+    }
   }
   for (int k = first_sample; k < end_sample; ++k) {
     float cur[kSampleSize];
 #pragma unroll
-    for (int i = 0; i < kSampleSize; ++i) cur[i] = next[i];
+    for (int i = 0; i < kSampleSize; ++i) {
+      cur[i] = next[i];
+    }
     if (k + 1 < end_sample) {
 #pragma unroll
-      for (int i = 0; i < kSampleSize; ++i)
-        next[i] = LoadReadOnly(samples + static_cast<size_t>(kSampleSize) * (k + 1) + i);
+      for (int i = 0; i < kSampleSize; ++i) {
+        next[i] = dx::LoadReadOnly(samples + static_cast<size_t>(kSampleSize) * (k + 1) + i);
+      }
     }
     Step<kJacobian>(cur, bg, ba, parameters, sum);
   }
@@ -730,10 +784,14 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     const bool pair = group_lane - rel + half < active;  // receiver and sender both active
     if (rel == half && pair) {
 #pragma unroll
-      for (int i = 0; i < kCopied; ++i) slot[i] = reinterpret_cast<const float *>(&sum)[i];
+      for (int i = 0; i < kCopied; ++i) {
+        slot[i] = reinterpret_cast<const float *>(&sum)[i];
+      }
     }
     __syncwarp();
-    if (rel == 0 && pair) Combine<kJacobian>(sum, reinterpret_cast<const Summary *>(slot));
+    if (rel == 0 && pair) {
+      Combine<kJacobian>(sum, reinterpret_cast<const Summary *>(slot));
+    }
     __syncwarp();
   }
 
@@ -751,15 +809,15 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     for (int i = 0; i < 3; ++i) {
 #pragma unroll
       for (int j = 0; j < 3; ++j) {
-        Ra[i * 3 + j] = LoadReadOnly(Ta + i * 4 + j);
-        Rb[i * 3 + j] = LoadReadOnly(Tb + i * 4 + j);
+        Ra[i * 3 + j] = dx::LoadReadOnly(Ta + i * 4 + j);
+        Rb[i * 3 + j] = dx::LoadReadOnly(Tb + i * 4 + j);
       }
     }
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-      pa[i] = LoadReadOnly(Ta + i * 4 + 3) + Ra[i * 3] * tbi[0] + Ra[i * 3 + 1] * tbi[1] +
+      pa[i] = dx::LoadReadOnly(Ta + i * 4 + 3) + Ra[i * 3] * tbi[0] + Ra[i * 3 + 1] * tbi[1] +
               Ra[i * 3 + 2] * tbi[2];
-      pb[i] = LoadReadOnly(Tb + i * 4 + 3) + Rb[i * 3] * tbi[0] + Rb[i * 3 + 1] * tbi[1] +
+      pb[i] = dx::LoadReadOnly(Tb + i * 4 + 3) + Rb[i * 3] * tbi[0] + Rb[i * 3 + 1] * tbi[1] +
               Rb[i * 3 + 2] * tbi[2];
     }
     MulRotation(Ra, parameters.body_from_imu, R0);  // IMU rotation at keyframe a
@@ -770,12 +828,12 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
       float RbI[9], Rt[9];
       MulRotation(Rb, parameters.body_from_imu, RbI);
       MulAt(Rh, RbI, Rt);  // R̂ᵀ R_b,imu
-      lie::SO3Log(Rt, 3, e);
+      dx::lie::SO3Log(Rt, 3, e);
     }
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
       // v̂ - v_a = g T + R0 Δv; p̂ - p_a - v_a T = ½ g T² + R0 Δp.
-      const float va = LoadReadOnly(s[1] + i), vb = LoadReadOnly(s[4] + i);
+      const float va = dx::LoadReadOnly(s[1] + i), vb = dx::LoadReadOnly(s[4] + i);
       const float dv = parameters.gravity[i] * Tsum +
                        (R0[i * 3] * sum.v[0] + R0[i * 3 + 1] * sum.v[1] + R0[i * 3 + 2] * sum.v[2]);
       const float dp = 0.5f * parameters.gravity[i] * Tsum * Tsum +
@@ -813,7 +871,9 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     for (int j = 0; j < 9; ++j) {
       float d = L[Tri(j, j)];
 #pragma unroll
-      for (int k = 0; k < j; ++k) d -= L[Tri(j, k)] * L[Tri(j, k)];
+      for (int k = 0; k < j; ++k) {
+        d -= L[Tri(j, k)] * L[Tri(j, k)];
+      }
       d = sqrtf(fmaxf(d, kMinVariance));
       L[Tri(j, j)] = d;
       const float inv = 1.f / d;
@@ -821,7 +881,9 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
       for (int i = j + 1; i < 9; ++i) {
         float v = L[Tri(i, j)];
 #pragma unroll
-        for (int k = 0; k < j; ++k) v -= L[Tri(i, k)] * L[Tri(j, k)];
+        for (int k = 0; k < j; ++k) {
+          v -= L[Tri(i, k)] * L[Tri(j, k)];
+        }
         L[Tri(i, j)] = v * inv;
       }
     }
@@ -833,7 +895,9 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
       for (int j = 0; j < i; ++j) {
         float v = 0.f;
 #pragma unroll
-        for (int k = j; k < i; ++k) v += L[Tri(i, k)] * Li[Tri(k, j)];
+        for (int k = j; k < i; ++k) {
+          v += L[Tri(i, k)] * Li[Tri(k, j)];
+        }
         Li[Tri(i, j)] = -v * inv;
       }
     }
@@ -850,24 +914,33 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     // which would give it weights near 1e18 and let it dominate the solve.
     if (!(Tsum > 0.f)) {
 #pragma unroll
-      for (int i = 0; i < 45; ++i) Li[i] = 0.f;
+      for (int i = 0; i < 45; ++i) {
+        Li[i] = 0.f;
+      }
 #pragma unroll
-      for (int i = 0; i < 6; ++i) sigma_inv[i] = 0.f;
+      for (int i = 0; i < 6; ++i) {
+        sigma_inv[i] = 0.f;
+      }
     }
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
       float v = 0.f;
 #pragma unroll
-      for (int j = 0; j <= i; ++j) v += Li[Tri(i, j)] * e[j];
+      for (int j = 0; j <= i; ++j) {
+        v += Li[Tri(i, j)] * e[j];
+      }
       res[i] = v;
     }
 #pragma unroll
-    for (int i = 0; i < 6; ++i)
-      res[9 + i] = sigma_inv[i] * (LoadReadOnly(s[5] + i) - LoadReadOnly(s[2] + i));
+    for (int i = 0; i < 6; ++i) {
+      res[9 + i] = sigma_inv[i] * (dx::LoadReadOnly(s[5] + i) - dx::LoadReadOnly(s[2] + i));
+    }
   }
   WriteGroupRows(stage, items, lane, warp_groups, leader, group_in_warp, res, kRows, 0,
                  factor_items.residuals, kRows);
-  if constexpr (!kJacobian) return;
+  if constexpr (!kJacobian) {
+    return;
+  }
 
   // --- Jacobian rows L⁻¹ D⁻¹ ∂e/∂x (D = diag(J_l⁻¹(e_R), I, I)), one row at a time ---
   // Sensitivities of the prediction in the world frame: the IMU rotation at a, perturbed
@@ -902,7 +975,9 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
     if (leader) {
       float l[9];
 #pragma unroll
-      for (int j = 0; j < 9; ++j) l[j] = j <= i ? Li[Tri(i, j)] : 0.f;
+      for (int j = 0; j < 9; ++j) {
+        l[j] = j <= i ? Li[Tri(i, j)] : 0.f;
+      }
       const float *lR = l, *lV = l + 3, *lP = l + 6;
       float x[3], y[3], z[3], w[3], u[3];
       // T_a
@@ -922,11 +997,15 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
       RowMul(lV, GVg, y);
       RowMul(lP, GPg, z);
 #pragma unroll
-      for (int j = 0; j < 3; ++j) row[9 + j] = -(x[j] + y[j] + z[j]);
+      for (int j = 0; j < 3; ++j) {
+        row[9 + j] = -(x[j] + y[j] + z[j]);
+      }
       RowMul(lV, GVa, x);
       RowMul(lP, GPa, y);
 #pragma unroll
-      for (int j = 0; j < 3; ++j) row[12 + j] = -(x[j] + y[j]);
+      for (int j = 0; j < 3; ++j) {
+        row[12 + j] = -(x[j] + y[j]);
+      }
       // T_b, v_b, b_b
       RowMul(lR, RhTRb, x);
       RowMul(lP, Sb, y);
@@ -947,7 +1026,9 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
 #pragma unroll
   for (int i = 0; i < 6; ++i) {
 #pragma unroll
-    for (int j = 0; j < kColumns; ++j) row[j] = 0.f;
+    for (int j = 0; j < kColumns; ++j) {
+      row[j] = 0.f;
+    }
     row[9 + i] = -sigma_inv[i];
     row[24 + i] = sigma_inv[i];
     WriteGroupRows(stage, items, lane, warp_groups, leader, group_in_warp, row, kColumns, 9 + i,
@@ -957,4 +1038,5 @@ __global__ void __launch_bounds__(kBlockSize, kJacobian ? 2 : 3)
 
 }  // namespace imu
 }  // namespace factor
-}  // namespace cunlsdx
+}  // namespace kernels
+}  // namespace cunls

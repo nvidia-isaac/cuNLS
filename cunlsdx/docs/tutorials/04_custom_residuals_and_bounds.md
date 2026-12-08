@@ -37,13 +37,13 @@ A robust loss would go here (`loss::ApplyLoss(..., r, J, 1, kParams)`, tutorial 
 
 ## Accumulate
 
-The item has a single state slot (the parameter vector), starting at row 0 of the channel's
-5 x 5 system. With a 1 x 5 Jacobian, a thread per item is right: `AccumulateItem<true>`, which
+The factor has a single state slot (the parameter vector), starting at row 0 of the channel's
+5 x 5 system. With a 1 x 5 Jacobian, a thread per factor is right: `AddToNormalEquations<true>`, which
 uses atomics because many samples add to one system.
 
 ```cpp
 const int state_offsets[1] = {0}, state_tangent_sizes[1] = {kParams};
-normal::AccumulateItem</*kAtomic=*/true>(
+normal::AddToNormalEquations</*kAtomic=*/true>(
     J, r, /*num_residuals=*/1, /*num_states=*/1, state_tangent_sizes,
     normal::DenseStorage{state_offsets, hessians + 25 * channel, kParams,
                          gradients + kParams * channel});
@@ -67,7 +67,9 @@ held: its row and column become the identity's and g_i = 0, so its step is zero.
 // a thread per (channel, parameter i)
 float *H = hessians + 25 * channel, *g = gradients + kParams * channel;
 if (manifold::HeldAtBound(params[t], lower[i], upper[i], /*descent_direction=*/-g[i])) {
-  for (int k = 0; k < kParams; ++k) H[i * kParams + k] = H[k * kParams + i] = 0.f;
+  for (int k = 0; k < kParams; ++k) {
+    H[i * kParams + k] = H[k * kParams + i] = 0.f;
+  }
   H[i * kParams + i] = 1.f;
   g[i] = 0.f;
 }
