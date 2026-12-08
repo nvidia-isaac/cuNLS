@@ -47,7 +47,9 @@ namespace {
 //   kind 0: 10 (x2 - x1²)    kind 1: 1 - x1    kind 2: both rows
 __global__ void HsRowsKernel(int kind, float const *const *ptrs, float *res, float *jac, int n) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= n) return;
+  if (t >= n) {
+    return;
+  }
   const float *x = ptrs[t];
   const int rows = kind == 2 ? 2 : 1;
   int r = t * rows;
@@ -87,11 +89,15 @@ class HsRows : public FactorBatch {
 // Row of the unit sphere constraint |x|² - 1 of a 3-vector, one factor per state.
 __global__ void SphereKernel(float const *const *ptrs, float *res, float *jac, int n) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= n) return;
+  if (t >= n) {
+    return;
+  }
   const float *x = ptrs[t];
   res[t] = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] - 1.f;
   if (jac) {
-    for (int k = 0; k < 3; ++k) jac[3 * t + k] = 2.f * x[k];
+    for (int k = 0; k < 3; ++k) {
+      jac[3 * t + k] = 2.f * x[k];
+    }
   }
 }
 

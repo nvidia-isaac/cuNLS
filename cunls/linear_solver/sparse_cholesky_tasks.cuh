@@ -93,7 +93,9 @@ struct Args {
  */
 template <bool kWarp>
 __device__ inline bool PanelActive(const Panel &panel, const Args &args) {
-  if (args.row_active == nullptr) return true;
+  if (args.row_active == nullptr) {
+    return true;
+  }
   const int i = kWarp ? threadIdx.x % 32 : threadIdx.x;
   const bool active = i < panel.width && args.row_active[args.perm[panel.col + i]] != 0;
   return kWarp ? __any_sync(kFullMask, active) : __syncthreads_or(active);
@@ -129,7 +131,9 @@ __device__ __forceinline__ void StartSuccessor() {
  * panel: its own columns by arithmetic, its below rows by binary search.
  */
 __device__ inline int PanelRowPosition(const Panel &panel, const int *below_rows, int row) {
-  if (row < panel.col + panel.width) return row - panel.col;
+  if (row < panel.col + panel.width) {
+    return row - panel.col;
+  }
   const int *rows = below_rows + panel.rows_offset;
   int lo = 0, hi = panel.height - panel.width;
   while (lo < hi) {
@@ -154,7 +158,9 @@ __device__ inline void LoadDiagonal(const float *d, int w, float (*ld)[kPad]) {
     v[m] = i < w && c < w ? d[c * w + i] : 0.f;
   }
 #pragma unroll
-  for (int m = 0; m < kW * kW / kThreads; ++m) ld[i][c0 + m * (kThreads / kW)] = v[m];
+  for (int m = 0; m < kW * kW / kThreads; ++m) {
+    ld[i][c0 + m * (kThreads / kW)] = v[m];
+  }
 }
 
 /**
@@ -177,15 +183,27 @@ __device__ inline void WarpTriangularSolve(const float (*ld)[kPad], int w, float
     }
     const float xk = __shfl_sync(0xffffffffu, owner_hi ? hi : lo, k % 32);
     if (kTranspose) {
-      if (lane < k) lo -= ld[k][lane] * xk;
-      if (lane + 32 < k) hi -= ld[k][lane + 32] * xk;
+      if (lane < k) {
+        lo -= ld[k][lane] * xk;
+      }
+      if (lane + 32 < k) {
+        hi -= ld[k][lane + 32] * xk;
+      }
     } else {
-      if (lane > k && lane < w) lo -= ld[lane][k] * xk;
-      if (lane + 32 > k && lane + 32 < w) hi -= ld[lane + 32][k] * xk;
+      if (lane > k && lane < w) {
+        lo -= ld[lane][k] * xk;
+      }
+      if (lane + 32 > k && lane + 32 < w) {
+        hi -= ld[lane + 32][k] * xk;
+      }
     }
   }
-  if (lane < w) v[lane] = lo;
-  if (lane + 32 < w) v[lane + 32] = hi;
+  if (lane < w) {
+    v[lane] = lo;
+  }
+  if (lane + 32 < w) {
+    v[lane + 32] = hi;
+  }
 }
 
 /**
@@ -224,7 +242,9 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
   const int t = threadIdx.x, lane = t % 32;
   if (!PanelActive<false>(panel_info, args)) {
     // An idle panel is not factored; a root gets its zero solution here.
-    if (root && t < w) args.x[col + t] = 0.f;
+    if (root && t < w) {
+      args.x[col + t] = 0.f;
+    }
     return;
   }
   AwaitPredecessor();
@@ -240,10 +260,14 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
     }
     if (i < rows - 1) {
 #pragma unroll
-      for (int m = 0; m < kW / 2; ++m) tile[i][j0 + 2 * m] = v[m];
+      for (int m = 0; m < kW / 2; ++m) {
+        tile[i][j0 + 2 * m] = v[m];
+      }
     }
   }
-  if (t < w) tile[rows - 1][t] = args.y[col + t];
+  if (t < w) {
+    tile[rows - 1][t] = args.y[col + t];
+  }
   if (t < kW) {
     // A's diagonal: in the panel itself while no update has reached it (a leaf).
     const float a_tt = t >= w ? 0.f : panel_info.leaf ? panel[t * h + t] : args.original[col + t];
@@ -256,7 +280,9 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
       // 16 x 16 diagonal block: lane i holds row kb + i.
       float r[kB];
 #pragma unroll
-      for (int c = 0; c < kB; ++c) r[c] = lane < bw && c <= lane ? tile[kb + lane][kb + c] : 0.f;
+      for (int c = 0; c < kB; ++c) {
+        r[c] = lane < bw && c <= lane ? tile[kb + lane][kb + c] : 0.f;
+      }
       float lim[kB];
 #pragma unroll
       for (int q = 0; q < kB / 4; ++q) {
@@ -278,7 +304,9 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
         if (c0 < bw) {
           if (lane >= c0 && lane < c0 + 4) {
 #pragma unroll
-            for (int b = 0; b < 4; ++b) corner[lane - c0][b] = r[c0 + b];
+            for (int b = 0; b < 4; ++b) {
+              corner[lane - c0][b] = r[c0 + b];
+            }
           }
           __syncwarp();
           float a[4][4];
@@ -297,11 +325,15 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
           for (int b = 0; b < 4; ++b) {
             float pivot = a[b][b];
 #pragma unroll
-            for (int q = 0; q < b; ++q) pivot -= lg[b][q] * lg[b][q];
+            for (int q = 0; q < b; ++q) {
+              pivot -= lg[b][q] * lg[b][q];
+            }
             // Only a finite pivot can be a rank deficiency; an infinite one fails below.
             const bool zero = isfinite(pivot) && fabsf(pivot) <= lim[c0 + b];
             asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(scale[b]) : "f"(pivot));
-            if (zero) scale[b] = 0.f;
+            if (zero) {
+              scale[b] = 0.f;
+            }
             const bool own = lane == c0 + b;
             own_scale = own ? scale[b] : own_scale;
             own_failure |= own && !zero && (!(pivot > 0.f) || !isfinite(pivot));
@@ -309,7 +341,9 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
             for (int x = b + 1; x < 4; ++x) {
               float v = a[x][b];
 #pragma unroll
-              for (int q = 0; q < b; ++q) v -= lg[x][q] * lg[b][q];
+              for (int q = 0; q < b; ++q) {
+                v -= lg[x][q] * lg[b][q];
+              }
               lg[x][b] = v * scale[b];
             }
           }
@@ -319,12 +353,16 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
           for (int b = 0; b < 4; ++b) {
             float v = r[c0 + b];
 #pragma unroll
-            for (int q = 0; q < b; ++q) v -= xv[q] * lg[b][q];
+            for (int q = 0; q < b; ++q) {
+              v -= xv[q] * lg[b][q];
+            }
             xv[b] = lane >= c0 + b ? v * scale[b] : 0.f;
           }
           if (lane < kB) {
 #pragma unroll
-            for (int b = 0; b < 4; ++b) group[b][lane] = xv[b];
+            for (int b = 0; b < 4; ++b) {
+              group[b][lane] = xv[b];
+            }
           }
           __syncwarp();
 #pragma unroll
@@ -339,17 +377,27 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
               lc[4 * q + 3] = v.w;
             }
 #pragma unroll
-            for (int j = c0 + 4; j < kB; ++j) r[j] -= xv[b] * lc[j];
-            if (lane >= c0 + b) r[c0 + b] = xv[b];
+            for (int j = c0 + 4; j < kB; ++j) {
+              r[j] -= xv[b] * lc[j];
+            }
+            if (lane >= c0 + b) {
+              r[c0 + b] = xv[b];
+            }
           }
         }
       }
-      if (lane < bw) reciprocal[kb + lane] = own_scale;
-      if (own_failure) atomicOr(args.failure, 1);
+      if (lane < bw) {
+        reciprocal[kb + lane] = own_scale;
+      }
+      if (own_failure) {
+        atomicOr(args.failure, 1);
+      }
       if (lane < bw) {
 #pragma unroll
         for (int c = 0; c < kB; ++c) {
-          if (c <= lane) tile[kb + lane][kb + c] = r[c];
+          if (c <= lane) {
+            tile[kb + lane][kb + c] = r[c];
+          }
         }
       }
     }
@@ -368,7 +416,9 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
             acc0 -= x[j] * tile[kb + c][kb + j];
             acc1 -= x[j + 1] * tile[kb + c][kb + j + 1];
           }
-          if (c % 2 == 1) acc0 -= x[c - 1] * tile[kb + c][kb + c - 1];
+          if (c % 2 == 1) {
+            acc0 -= x[c - 1] * tile[kb + c][kb + c - 1];
+          }
           x[c] = (acc0 + acc1) * reciprocal[kb + c];
           tile[i][kb + c] = x[c];
         }
@@ -383,7 +433,9 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
       for (int q = 0; q < 3; ++q) {
         const int j = first + jj + 16 * q;
 #pragma unroll
-        for (int c = 0; c < kB; ++c) lj[q][c] = j < w && c < bw ? tile[j][kb + c] : 0.f;
+        for (int c = 0; c < kB; ++c) {
+          lj[q][c] = j < w && c < bw ? tile[j][kb + c] : 0.f;
+        }
       }
 #pragma unroll
       for (int m = 0; m < 8; ++m) {
@@ -391,14 +443,20 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
         if (i < rows) {
           float li[kB];
 #pragma unroll
-          for (int c = 0; c < kB; ++c) li[c] = tile[i][kb + c];
+          for (int c = 0; c < kB; ++c) {
+            li[c] = tile[i][kb + c];
+          }
 #pragma unroll
           for (int q = 0; q < 3; ++q) {
             const int j = first + jj + 16 * q;
             float acc = 0.f;
 #pragma unroll
-            for (int c = 0; c < kB; ++c) acc += li[c] * lj[q][c];
-            if (j < w) tile[i][j] -= acc;
+            for (int c = 0; c < kB; ++c) {
+              acc += li[c] * lj[q][c];
+            }
+            if (j < w) {
+              tile[i][j] -= acc;
+            }
           }
         }
       }
@@ -410,21 +468,31 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
   if (root) {
     // Nothing below the panel: its backward step L_Dᵀ x_p = z_p needs nothing from other
     // panels, so it is taken here (L_D with the reciprocals on its diagonal, in the tile).
-    if (t < w) tile[t][t] = reciprocal[t];
+    if (t < w) {
+      tile[t][t] = reciprocal[t];
+    }
     __syncthreads();
-    if (t < 32) WarpTriangularSolve<true>(tile, w, zp);
+    if (t < 32) {
+      WarpTriangularSolve<true>(tile, w, zp);
+    }
     __syncthreads();
-    if (t < w) args.x[col + t] = zp[t];
+    if (t < w) {
+      args.x[col + t] = zp[t];
+    }
     return;
   }
   if (task.row_begin == 0) {
-    if (t < w) args.x[col + t] = zp[t];
+    if (t < w) {
+      args.x[col + t] = zp[t];
+    }
     // L_D, column-major.
     float *d = args.diagonal + panel_info.diagonal_offset;
     const int i = t % kW;
 #pragma unroll 4
     for (int c = t / kW; c < w; c += kThreads / kW) {
-      if (i < w) d[c * w + i] = i > c ? tile[i][c] : i == c ? reciprocal[c] : 0.f;
+      if (i < w) {
+        d[c * w + i] = i > c ? tile[i][c] : i == c ? reciprocal[c] : 0.f;
+      }
     }
   }
   if (below > 0) {
@@ -444,7 +512,9 @@ __device__ inline void FactorTaskByBlock(const Args &args, const Task task) {
     if (t < below) {
       float sum = 0.f;
 #pragma unroll
-      for (int s = 0; s < kThreads / kR; ++s) sum += partial[s][t];
+      for (int s = 0; s < kThreads / kR; ++s) {
+        sum += partial[s][t];
+      }
       atomicAdd(args.y + args.below_rows[panel_info.rows_offset + task.row_begin + t], -sum);
     }
   }
@@ -470,7 +540,9 @@ __device__ inline void UpdateTaskByBlock(const Args &args, const Task task) {
   const Run run = args.runs[task.index];
   const Panel source = args.panels[run.source];
   // An idle source updates only panels of its own (idle) subproblem.
-  if (!PanelActive<false>(source, args)) return;
+  if (!PanelActive<false>(source, args)) {
+    return;
+  }
   const int w = source.width, h = source.height;
   const int rows = min(kR, h - w - task.row_begin), cols = run.end - run.begin;
   const float *src = args.factor + source.offset + w;
@@ -516,7 +588,9 @@ __device__ inline void UpdateTaskByBlock(const Args &args, const Task task) {
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
 #pragma unroll
-      for (int n = 0; n < 4; ++n) acc[m][n] += av[m] * bv[n];
+      for (int n = 0; n < 4; ++n) {
+        acc[m][n] += av[m] * bv[n];
+      }
     }
   }
   __syncthreads();
@@ -532,7 +606,9 @@ __device__ inline void UpdateTaskByBlock(const Args &args, const Task task) {
 #pragma unroll
   for (int c = 0; c < kW / kWarps; ++c) {
     const int j = warp + kWarps * c;
-    if (j >= cols) break;  // the whole warp
+    if (j >= cols) {
+      break;  // the whole warp
+    }
     float *column = dst + static_cast<int64_t>(col_pos[c]) * target.height;
 #pragma unroll
     for (int half = 0; half < kR / 32; ++half) {
@@ -562,13 +638,19 @@ __device__ inline void BackwardTaskByBlock(const Args &args, const Task task) {
   float *x = args.x;
   if (!PanelActive<false>(panel, args)) {
     // Idle panel (not factored): a zero solution, so nothing stale is read.
-    if (task.row_begin == 0 && t < w) x[col + t] = 0.f;
+    if (task.row_begin == 0 && t < w) {
+      x[col + t] = 0.f;
+    }
     return;
   }
   const int below = min(kR, h - w - task.row_begin);
   const int tiles = (h - w + kR - 1) / kR;  // a root (no rows below) has no backward task
-  if (tiles == 1) LoadDiagonal(args.diagonal + panel.diagonal_offset, w, ld);
-  if (t < kW) v[t] = 0.f;
+  if (tiles == 1) {
+    LoadDiagonal(args.diagonal + panel.diagonal_offset, w, ld);
+  }
+  if (t < kW) {
+    v[t] = 0.f;
+  }
   {
     const float *l = args.factor + panel.offset + w + task.row_begin;
     const int r = t % kR, q = t / kR;
@@ -588,33 +670,51 @@ __device__ inline void BackwardTaskByBlock(const Args &args, const Task task) {
       const int k = q + m * (kThreads / kR);
       float acc = lr[m] * xr;
 #pragma unroll
-      for (int s = 16; s > 0; s /= 2) acc += __shfl_xor_sync(kFullMask, acc, s);
-      if (lane == 0 && k < w) atomicAdd(v + k, acc);
+      for (int s = 16; s > 0; s /= 2) {
+        acc += __shfl_xor_sync(kFullMask, acc, s);
+      }
+      if (lane == 0 && k < w) {
+        atomicAdd(v + k, acc);
+      }
     }
   }
   __syncthreads();
   if (tiles > 1) {
-    if (t < w) atomicAdd(args.accumulator + col + t, v[t]);
+    if (t < w) {
+      atomicAdd(args.accumulator + col + t, v[t]);
+    }
     __threadfence();
     __syncthreads();
-    if (t == 0) last = atomicAdd(args.counter + task.index, 1) == tiles - 1;
+    if (t == 0) {
+      last = atomicAdd(args.counter + task.index, 1) == tiles - 1;
+    }
     __syncthreads();
-    if (!last) return;
+    if (!last) {
+      return;
+    }
     __threadfence();
     LoadDiagonal(args.diagonal + panel.diagonal_offset, w, ld);
     if (t < w) {
       v[t] = __ldcg(args.accumulator + col + t);
       args.accumulator[col + t] = 0.f;
     }
-    if (t == 0) args.counter[task.index] = 0;
+    if (t == 0) {
+      args.counter[task.index] = 0;
+    }
     __syncthreads();
   }
   StartSuccessor();
-  if (t < w) v[t] = x[col + t] - v[t];
+  if (t < w) {
+    v[t] = x[col + t] - v[t];
+  }
   __syncthreads();
-  if (t < 32) WarpTriangularSolve<true>(ld, w, v);
+  if (t < 32) {
+    WarpTriangularSolve<true>(ld, w, v);
+  }
   __syncthreads();
-  if (t < w) x[col + t] = v[t];
+  if (t < w) {
+    x[col + t] = v[t];
+  }
 }
 
 /// Small panels (or runs) per CTA of the warp kernels below, one warp each.
@@ -657,7 +757,9 @@ __device__ inline void FactorPanelByWarp(const Panel &info, const Args &args, fl
   float a_ii = 0.f;
   if (info.leaf) {
 #pragma unroll
-    for (int c = 0; c < W; ++c) a_ii = c == lane ? s[c] : a_ii;
+    for (int c = 0; c < W; ++c) {
+      a_ii = c == lane ? s[c] : a_ii;
+    }
   } else if (lane < w) {
     a_ii = args.original[col + lane];
   }
@@ -673,7 +775,9 @@ __device__ inline void FactorPanelByWarp(const Panel &info, const Args &args, fl
     const bool zero = isfinite(pivot) && fabsf(pivot) <= __shfl_sync(kFullMask, limit, j);
     float scale;
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(scale) : "f"(pivot));
-    if (zero) scale = 0.f;  // a rank deficiency fixes the unknown (zero column)
+    if (zero) {
+      scale = 0.f;  // a rank deficiency fixes the unknown (zero column)
+    }
     const float zj = __shfl_sync(kFullMask, y_own, j) * scale;
     const float lij = lane > j ? s[0] * scale : 0.f;
     if (lane == j) {
@@ -681,9 +785,13 @@ __device__ inline void FactorPanelByWarp(const Panel &info, const Args &args, fl
       own_scale = scale;
       own_z = zj;
     }
-    if (lane < w) y_own -= lij * zj;
+    if (lane < w) {
+      y_own -= lij * zj;
+    }
     if (root) {
-      if (lane < W) l_root[lane * (W + 1) + j] = lij;  // L(lane, j), 0 for lane <= j
+      if (lane < W) {
+        l_root[lane * (W + 1) + j] = lij;  // L(lane, j), 0 for lane <= j
+      }
     } else {
       if (lane < w) {
         float *d = args.diagonal + info.diagonal_offset;
@@ -692,17 +800,25 @@ __device__ inline void FactorPanelByWarp(const Panel &info, const Args &args, fl
         panel[static_cast<int64_t>(j) * h + lane] = lij;
         below_dot += lij * zj;
       }
-      if (lane == 0) z[col + j] = zj;
+      if (lane == 0) {
+        z[col + j] = zj;
+      }
     }
 #pragma unroll
     for (int l = 1; l < W; ++l) {
       const float llj = __shfl_sync(kFullMask, lij, (j + l) & 31);  // L(j + l, j)
-      if (j + l < w && lane >= j + l) s[l] -= lij * llj;
+      if (j + l < w && lane >= j + l) {
+        s[l] -= lij * llj;
+      }
     }
 #pragma unroll
-    for (int l = 1; l < W; ++l) s[l - 1] = s[l];
+    for (int l = 1; l < W; ++l) {
+      s[l - 1] = s[l];
+    }
   }
-  if (failed) atomicOr(args.failure, 1);
+  if (failed) {
+    atomicOr(args.failure, 1);
+  }
   if (root) {
     // L_Dᵀ x = z_p, lane c for x_c (L(k, c) from l_root; columns past the width never read).
     __syncwarp();
@@ -710,10 +826,16 @@ __device__ inline void FactorPanelByWarp(const Panel &info, const Args &args, fl
 #pragma unroll
     for (int k = W - 1; k >= 0; --k) {
       const float xk = __shfl_sync(kFullMask, t * own_scale, k);
-      if (lane == k) own_x = xk;
-      if (lane < k && k < w) t -= l_root[k * (W + 1) + lane] * xk;
+      if (lane == k) {
+        own_x = xk;
+      }
+      if (lane < k && k < w) {
+        t -= l_root[k * (W + 1) + lane] * xk;
+      }
     }
-    if (lane < w) z[col + lane] = own_x;
+    if (lane < w) {
+      z[col + lane] = own_x;
+    }
   } else if (lane >= w && lane < h) {
     atomicAdd(args.y + args.below_rows[info.rows_offset + lane - w], -below_dot);
   }
@@ -729,7 +851,9 @@ __device__ inline void FactorTaskByWarp(const Args &args, const Task task, float
   const Panel info = args.panels[task.index];
   if (!PanelActive<true>(info, args)) {
     const int lane = threadIdx.x % 32;
-    if (info.height == info.width && lane < info.width) args.x[info.col + lane] = 0.f;
+    if (info.height == info.width && lane < info.width) {
+      args.x[info.col + lane] = 0.f;
+    }
     return;
   }
   AwaitPredecessor();
@@ -772,7 +896,9 @@ __device__ inline void UpdateRunByWarp(const Run &run, const Args &args) {
   for (int j = run.begin; j < run.end; ++j) {
     float acc = 0.f;
 #pragma unroll
-    for (int k = 0; k < W; ++k) acc += lb[k] * __shfl_sync(kFullMask, lb[k], j);
+    for (int k = 0; k < W; ++k) {
+      acc += lb[k] * __shfl_sync(kFullMask, lb[k], j);
+    }
     const int col_pos = __shfl_sync(kFullMask, row_pos, j);
     if (row_pos >= col_pos) {
       atomicAdd(dst + static_cast<int64_t>(col_pos) * target.height + row_pos, -acc);
@@ -789,7 +915,9 @@ __device__ inline void UpdateTaskByWarp(const Args &args, const Task task) {
   const Run run = args.runs[task.index];
   const Panel source = args.panels[run.source];
   // An idle source updates only panels of its own (idle) subproblem.
-  if (!PanelActive<true>(source, args)) return;
+  if (!PanelActive<true>(source, args)) {
+    return;
+  }
   if (W == 8 || source.width <= 8) {
     UpdateRunByWarp<8>(run, args);
   } else if (W == 16 || source.width <= 16) {
@@ -820,22 +948,34 @@ __device__ inline void BackwardPanelByWarp(const Panel &info, const Args &args) 
   float l_col[32 - 1];  // L_b(r, lane): at most 31 rows below (w >= 1)
   float d_col[W];       // L_D(k, lane), 1 / L_D at k = lane
 #pragma unroll
-  for (int r = 0; r < 32 - 1; ++r) l_col[r] = own && r < below ? lb[r] : 0.f;
+  for (int r = 0; r < 32 - 1; ++r) {
+    l_col[r] = own && r < below ? lb[r] : 0.f;
+  }
 #pragma unroll
-  for (int k = 0; k < W; ++k) d_col[k] = own && k < w ? d[k] : 0.f;
+  for (int k = 0; k < W; ++k) {
+    d_col[k] = own && k < w ? d[k] : 0.f;
+  }
   AwaitPredecessor();
   const float x_below = row >= 0 ? x[row] : 0.f;
   float t = own ? x[col + lane] : 0.f;
 #pragma unroll
-  for (int r = 0; r < 32 - 1; ++r) t -= l_col[r] * __shfl_sync(kFullMask, x_below, r);
+  for (int r = 0; r < 32 - 1; ++r) {
+    t -= l_col[r] * __shfl_sync(kFullMask, x_below, r);
+  }
   float own_x = 0.f;
 #pragma unroll
   for (int k = W - 1; k >= 0; --k) {
     const float xk = __shfl_sync(kFullMask, t * d_col[k], k);
-    if (lane == k) own_x = xk;
-    if (lane < k) t -= d_col[k] * xk;
+    if (lane == k) {
+      own_x = xk;
+    }
+    if (lane < k) {
+      t -= d_col[k] * xk;
+    }
   }
-  if (own) x[col + lane] = own_x;
+  if (own) {
+    x[col + lane] = own_x;
+  }
 }
 
 /**
@@ -847,7 +987,9 @@ __device__ inline void BackwardTaskByWarp(const Args &args, const Task task) {
   const Panel info = args.panels[task.index];
   if (!PanelActive<true>(info, args)) {
     // Idle panel (not factored): a zero solution.
-    if (threadIdx.x % 32 < info.width) args.x[info.col + threadIdx.x % 32] = 0.f;
+    if (threadIdx.x % 32 < info.width) {
+      args.x[info.col + threadIdx.x % 32] = 0.f;
+    }
     return;
   }
   if (W == 8 || info.width <= 8) {

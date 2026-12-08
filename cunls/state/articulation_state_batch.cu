@@ -54,7 +54,9 @@ __device__ __forceinline__ void QuatLeftExp(const float *phi, float *q) {
                 ew * z + ex * y - ey * x + ez * w, ew * w - ex * x - ey * y - ez * z};
   const float inv = rsqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) q[i] = r[i] * inv;
+  for (int i = 0; i < 4; ++i) {
+    q[i] = r[i] * inv;
+  }
 }
 
 /**
@@ -71,7 +73,9 @@ __device__ __forceinline__ void NormalizeQuat(float *q) {
   }
   const float inv = rsqrtf(n2);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) q[i] *= inv;
+  for (int i = 0; i < 4; ++i) {
+    q[i] *= inv;
+  }
 }
 
 /** R (row-major 3x3) = rotation about the unit axis a by angle t. */
@@ -104,7 +108,9 @@ __device__ __forceinline__ void Mul33(const float *A, const float *B, float *C) 
 /** y = R v for row-major 3x3 R. */
 __device__ __forceinline__ void Rot(const float *R, const float *v, float *y) {
 #pragma unroll
-  for (int r = 0; r < 3; ++r) y[r] = R[3 * r] * v[0] + R[3 * r + 1] * v[1] + R[3 * r + 2] * v[2];
+  for (int r = 0; r < 3; ++r) {
+    y[r] = R[3 * r] * v[0] + R[3 * r + 1] * v[1] + R[3 * r + 2] * v[2];
+  }
 }
 
 /** Writes the 3x4 transform [R | t] (R row-major 3x3) into M. */
@@ -223,7 +229,9 @@ __device__ void JointKinematics(const ArticulationTopology::DeviceView &v, int j
         AxisAngleMatrix(a, q[lin + i], Rk);
         Mul33(Rk, Rj, Rn);
 #pragma unroll
-        for (int e = 0; e < 9; ++e) Rj[e] = Rn[e];
+        for (int e = 0; e < 9; ++e) {
+          Rj[e] = Rn[e];
+        }
         float w[3];
         Rot(RA, a, w);
         WriteAngularColumn(w, pivot, cols + 6 * (lin + i));
@@ -252,31 +260,45 @@ __device__ void JointCoordinates(const ArticulationTopology::DeviceView &v, int 
   switch (v.type[j]) {
     case kBall: {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) q[i] = xs[q0 + i];
+      for (int i = 0; i < 4; ++i) {
+        q[i] = xs[q0 + i];
+      }
       NormalizeQuat(q);
-      if (ds != nullptr) QuatLeftExp(ds + d0, q);
+      if (ds != nullptr) {
+        QuatLeftExp(ds + d0, q);
+      }
       break;
     }
     case kFree: {
 #pragma unroll
-      for (int i = 0; i < 3; ++i) q[i] = xs[q0 + i] + (ds != nullptr ? ds[d0 + i] : 0.f);
+      for (int i = 0; i < 3; ++i) {
+        q[i] = xs[q0 + i] + (ds != nullptr ? ds[d0 + i] : 0.f);
+      }
 #pragma unroll
-      for (int i = 0; i < 4; ++i) q[3 + i] = xs[q0 + 3 + i];
+      for (int i = 0; i < 4; ++i) {
+        q[3 + i] = xs[q0 + 3 + i];
+      }
       NormalizeQuat(q + 3);
-      if (ds != nullptr) QuatLeftExp(ds + d0 + 3, q + 3);
+      if (ds != nullptr) {
+        QuatLeftExp(ds + d0 + 3, q + 3);
+      }
       break;
     }
     case kFixed:
       break;
     default: {  // scalar coordinates
       if (ds == nullptr) {
-        for (int i = 0; i < nc; ++i) q[i] = xs[q0 + i];
+        for (int i = 0; i < nc; ++i) {
+          q[i] = xs[q0 + i];
+        }
         break;
       }
       for (int i = 0; i < nc; ++i) {
         const float d = ds[d0 + i];
         float value = xs[q0 + i] + d;
-        if (lo != nullptr && d != 0.f) value = fminf(fmaxf(value, lo[d0 + i]), hi[d0 + i]);
+        if (lo != nullptr && d != 0.f) {
+          value = fminf(fmaxf(value, lo[d0 + i]), hi[d0 + i]);
+        }
         q[i] = value;
       }
       break;
@@ -335,7 +357,9 @@ __global__ void ArticulationPlusKernel(ArticulationTopology::DeviceView v, const
   const int J = v.num_joints, T = v.num_dofs, A = v.ambient;
   if constexpr (!kStaged) {
     const size_t s = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-    if (s < num_states) BuildInstance(v, x, delta, lower, upper, bound_states, s, out + s * A);
+    if (s < num_states) {
+      BuildInstance(v, x, delta, lower, upper, bound_states, s, out + s * A);
+    }
     return;
   }
   extern __shared__ float shared[];
@@ -369,8 +393,12 @@ __global__ void ArticulationPlusKernel(ArticulationTopology::DeviceView v, const
     floats[i] = v.X_p[i];
     floats[12 * J + i] = v.X_c_inv[i];
   }
-  for (int i = threadIdx.x; i < 3 * T; i += blockDim.x) floats[24 * J + i] = v.axis[i];
-  for (int i = threadIdx.x; i < 12; i += blockDim.x) floats[24 * J + 3 * T + i] = v.root[i];
+  for (int i = threadIdx.x; i < 3 * T; i += blockDim.x) {
+    floats[24 * J + i] = v.axis[i];
+  }
+  for (int i = threadIdx.x; i < 12; i += blockDim.x) {
+    floats[24 * J + 3 * T + i] = v.root[i];
+  }
   __syncthreads();
   float *staged = floats + TopologyFloatCount(J, T);
 
@@ -393,12 +421,20 @@ __global__ void ArticulationPlusKernel(ArticulationTopology::DeviceView v, const
 __global__ void ZeroConfigurationKernel(ArticulationTopology::DeviceView v, float *x,
                                         size_t num_states) {
   const size_t s = blockIdx.x * static_cast<size_t>(kBlockSize) + threadIdx.x;
-  if (s >= num_states) return;
+  if (s >= num_states) {
+    return;
+  }
   float *xs = x + s * v.ambient;
-  for (int i = 0; i < v.num_coords; ++i) xs[i] = 0.f;
+  for (int i = 0; i < v.num_coords; ++i) {
+    xs[i] = 0.f;
+  }
   for (int j = 0; j < v.num_joints; ++j) {
-    if (v.type[j] == kBall) xs[v.q_start[j] + 3] = 1.f;
-    if (v.type[j] == kFree) xs[v.q_start[j] + 6] = 1.f;
+    if (v.type[j] == kBall) {
+      xs[v.q_start[j] + 3] = 1.f;
+    }
+    if (v.type[j] == kFree) {
+      xs[v.q_start[j] + 6] = 1.f;
+    }
   }
 }
 
@@ -409,7 +445,9 @@ unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kBlockSize - 1) / 
 void LaunchPlus(const ArticulationTopology::DeviceView &v, const float *x, const float *delta,
                 float *out, size_t num_states, const float *lower, const float *upper,
                 size_t bound_states, cudaStream_t stream) {
-  if (num_states == 0) return;
+  if (num_states == 0) {
+    return;
+  }
   const int stride = v.ambient | 1;  // odd: per-thread rows on distinct banks
   const size_t topology_bytes = sizeof(float) * (TopologyIntCount(v.num_joints) +
                                                  TopologyFloatCount(v.num_joints, v.num_dofs));
@@ -469,7 +507,9 @@ void ArticulationStateBatch::Initialize(bool apply_joint_limits) {
     limit_upper_ = dvector<float>(hi);
   }
   THROW_ON_CUDA_ERROR(cudaDeviceSynchronize());  // default-stream initialization done
-  if (apply_joint_limits) UseJointLimits();
+  if (apply_joint_limits) {
+    UseJointLimits();
+  }
 }
 
 void ArticulationStateBatch::UseJointLimits() {
@@ -510,20 +550,26 @@ const float *ArticulationStateBatch::StateDevicePtr(size_t state_idx) const {
 void ArticulationStateBatch::Plus(const float *x, const float *delta, float *x_plus_delta,
                                   cudaStream_t stream, size_t num_replicas) {
   const size_t n = num_active_states_ * num_replicas;
-  if (n == 0) return;
+  if (n == 0) {
+    return;
+  }
   LaunchPlus(topology_.View(), x, delta, x_plus_delta, n, lower_, upper_,
              num_active_states_ > 0 ? num_active_states_ : 1, stream);
 }
 
 void ArticulationStateBatch::PlusIgnoringBounds(const float *x, const float *delta,
                                                 float *x_plus_delta, cudaStream_t stream) {
-  if (num_active_states_ == 0) return;
+  if (num_active_states_ == 0) {
+    return;
+  }
   LaunchPlus(topology_.View(), x, delta, x_plus_delta, num_active_states_, nullptr, nullptr, 1,
              stream);
 }
 
 void ArticulationStateBatch::RefreshDerivedData(cudaStream_t stream) {
-  if (num_active_states_ == 0) return;
+  if (num_active_states_ == 0) {
+    return;
+  }
   LaunchPlus(topology_.View(), storage_.data(), nullptr, storage_.data(), num_active_states_,
              nullptr, nullptr, 1, stream);
 }
@@ -578,7 +624,9 @@ __global__ void __launch_bounds__(kBlockSize)
                          int num_links, long long num_items, float *__restrict__ out,
                          long long stride) {
   const long long t = blockIdx.x * static_cast<long long>(kBlockSize) + threadIdx.x;
-  if (t >= num_items) return;
+  if (t >= num_items) {
+    return;
+  }
   const long long instance = t / num_links;
   const int link = static_cast<int>(t % num_links);
   const float *M = storage + instance * ambient + pose_offset + 12 * link;
@@ -593,7 +641,9 @@ void ArticulationStateBatch::SetJointQ(const float *joint_q, size_t num_states, 
                                        size_t stride) {
   const size_t C = topology_.CoordCount(), A = AmbientSize();
   stride = CheckedStride("SetJointQ", num_states, capacity_, stride, C, "CoordCount()");
-  if (num_states == 0) return;
+  if (num_states == 0) {
+    return;
+  }
   if (C > 0) {
     THROW_ON_CUDA_ERROR(cudaMemcpy2DAsync(storage_.data(), A * sizeof(float), joint_q,
                                           stride * sizeof(float), C * sizeof(float), num_states,
@@ -607,7 +657,9 @@ void ArticulationStateBatch::GetJointQ(float *joint_q, size_t num_states, cudaSt
                                        size_t stride) const {
   const size_t C = topology_.CoordCount(), A = AmbientSize();
   stride = CheckedStride("GetJointQ", num_states, capacity_, stride, C, "CoordCount()");
-  if (num_states == 0 || C == 0) return;
+  if (num_states == 0 || C == 0) {
+    return;
+  }
   THROW_ON_CUDA_ERROR(cudaMemcpy2DAsync(joint_q, stride * sizeof(float), storage_.data(),
                                         A * sizeof(float), C * sizeof(float), num_states,
                                         cudaMemcpyDeviceToDevice, stream));
@@ -619,7 +671,9 @@ void ArticulationStateBatch::GetLinkTransforms(float *transforms, size_t num_sta
   stride =
       CheckedStride("GetLinkTransforms", num_states, capacity_, stride, 7 * L, "7 x LinkCount()");
   const long long items = static_cast<long long>(num_states * L);
-  if (items == 0) return;
+  if (items == 0) {
+    return;
+  }
   LinkTransformsKernel<<<static_cast<unsigned>((items + kBlockSize - 1) / kBlockSize), kBlockSize,
                          0, stream>>>(storage_.data(), static_cast<int>(AmbientSize()),
                                       topology_.LinkPoseOffset(0), static_cast<int>(L), items,

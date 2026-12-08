@@ -39,8 +39,9 @@ constexpr int kReduceBlockSize = 256;
 constexpr int kWarpSize = 32;
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
-  for (int offset = kWarpSize / 2; offset > 0; offset >>= 1)
+  for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
     val += __shfl_down_sync(0xFFFFFFFF, val, offset);
+  }
   return val;
 }
 
@@ -77,7 +78,9 @@ __global__ void reduce_pass1_kernel(const float *__restrict__ a, const float *__
 
   int lane = tid & (kWarpSize - 1);
   int warp_id = tid / kWarpSize;
-  if (lane == 0) smem[warp_id] = sum;
+  if (lane == 0) {
+    smem[warp_id] = sum;
+  }
   __syncthreads();
 
   // The whole of warp 0 reduces the per-warp sums: warp_reduce_sum shuffles with a full mask, so
@@ -87,7 +90,9 @@ __global__ void reduce_pass1_kernel(const float *__restrict__ a, const float *__
   if (warp_id == 0) {
     sum = lane < num_warps ? smem[lane] : 0.0f;
     sum = warp_reduce_sum(sum);
-    if (lane == 0) partials[blockIdx.x] = sum;
+    if (lane == 0) {
+      partials[blockIdx.x] = sum;
+    }
   }
 }
 
@@ -102,13 +107,17 @@ __global__ void reduce_pass2_kernel(const float *__restrict__ partials, int num_
 
   int tid = threadIdx.x;
   float sum = 0.0f;
-  for (int i = tid; i < num_partials; i += kReduceBlockSize) sum += partials[i];
+  for (int i = tid; i < num_partials; i += kReduceBlockSize) {
+    sum += partials[i];
+  }
 
   sum = warp_reduce_sum(sum);
 
   int lane = tid & (kWarpSize - 1);
   int warp_id = tid / kWarpSize;
-  if (lane == 0) smem[warp_id] = sum;
+  if (lane == 0) {
+    smem[warp_id] = sum;
+  }
   __syncthreads();
 
   // The whole of warp 0 reduces the per-warp sums: warp_reduce_sum shuffles with a full mask, so
@@ -118,7 +127,9 @@ __global__ void reduce_pass2_kernel(const float *__restrict__ partials, int num_
   if (warp_id == 0) {
     sum = lane < num_warps ? smem[lane] : 0.0f;
     sum = warp_reduce_sum(sum);
-    if (lane == 0) *output = sum;
+    if (lane == 0) {
+      *output = sum;
+    }
   }
 }
 

@@ -66,9 +66,13 @@ SE3Transform ExpSE3(const Vector<6> &twist) {
 
 SE3Transform MatMul4x4(const SE3Transform &a, const SE3Transform &b) {
   SE3Transform c{};
-  for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++)
-      for (int k = 0; k < 4; k++) c[i * 4 + j] += a[i * 4 + k] * b[k * 4 + j];
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      for (int k = 0; k < 4; k++) {
+        c[i * 4 + j] += a[i * 4 + k] * b[k * 4 + j];
+      }
+    }
+  }
   return c;
 }
 
@@ -82,7 +86,9 @@ Point3D TransformPoint(const SE3Transform &pose, const Point3D &point) {
   Point3D result;
   for (int i = 0; i < 3; i++) {
     result[i] = pose[i * 4 + 3];
-    for (int j = 0; j < 3; j++) result[i] += pose[i * 4 + j] * point[j];
+    for (int j = 0; j < 3; j++) {
+      result[i] += pose[i * 4 + j] * point[j];
+    }
   }
   return result;
 }
@@ -91,7 +97,9 @@ float Dot3(const Point3D &a, const Point3D &b) { return a[0] * b[0] + a[1] * b[1
 
 float FrobeniusSq(const SE3Transform &a, const SE3Transform &b) {
   float sum = 0.0f;
-  for (int i = 0; i < 16; i++) sum += (a[i] - b[i]) * (a[i] - b[i]);
+  for (int i = 0; i < 16; i++) {
+    sum += (a[i] - b[i]) * (a[i] - b[i]);
+  }
   return sum;
 }
 
@@ -113,7 +121,9 @@ class RegistrationFactorTest : public ::testing::Test {
     auto unit_normal = [&] {
       Point3D n{normal_dist(rng), normal_dist(rng), normal_dist(rng)};
       const float len = std::sqrt(Dot3(n, n));
-      if (len < 1e-6f) return Point3D{0.0f, 0.0f, 1.0f};
+      if (len < 1e-6f) {
+        return Point3D{0.0f, 0.0f, 1.0f};
+      }
       return Point3D{n[0] / len, n[1] / len, n[2] / len};
     };
 
@@ -124,7 +134,9 @@ class RegistrationFactorTest : public ::testing::Test {
     }
     gt_pose_ = ExpSE3({rotation_dist(rng), rotation_dist(rng), rotation_dist(rng),
                        translation_dist(rng), translation_dist(rng), translation_dist(rng)});
-    for (const Point3D &q : source_) transformed_.push_back(TransformPoint(gt_pose_, q));
+    for (const Point3D &q : source_) {
+      transformed_.push_back(TransformPoint(gt_pose_, q));
+    }
   }
 
   struct Evaluation {
@@ -147,7 +159,9 @@ class RegistrationFactorTest : public ::testing::Test {
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     Evaluation e{std::vector<float>(n * m), std::vector<float>(jacobians.size())};
     residuals.CopyToHost(e.residuals.data(), e.residuals.size());
-    if (with_jacobians) jacobians.CopyToHost(e.jacobians.data(), e.jacobians.size());
+    if (with_jacobians) {
+      jacobians.CopyToHost(e.jacobians.data(), e.jacobians.size());
+    }
     return e;
   }
 
@@ -160,7 +174,9 @@ class RegistrationFactorTest : public ::testing::Test {
   void ExpectZeroResidualsAtGroundTruth(const FactorBatch &factor, float tolerance) const {
     const auto e = EvaluateAt(factor, gt_pose_, false);
     float max_residual = 0.0f;
-    for (float r : e.residuals) max_residual = std::max(max_residual, std::abs(r));
+    for (float r : e.residuals) {
+      max_residual = std::max(max_residual, std::abs(r));
+    }
     EXPECT_LT(max_residual, tolerance)
         << "Residuals should be near zero for ground truth transform";
   }
@@ -341,7 +357,9 @@ class SymmetricPointToPlaneFactorBatchTest : public RegistrationFactorTest {
   void SetUp() override {
     RegistrationFactorTest::SetUp();
     const SE3Transform gt_squared = MatMul4x4(gt_pose_, gt_pose_);
-    for (const Point3D &q : source_) p_host_.push_back(TransformPoint(gt_squared, q));
+    for (const Point3D &q : source_) {
+      p_host_.push_back(TransformPoint(gt_squared, q));
+    }
     p_ = dvector<Point3D>(p_host_);
     q_ = dvector<Point3D>(source_);
     np_ = dvector<Point3D>(normals_a_);

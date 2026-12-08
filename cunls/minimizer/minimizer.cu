@@ -50,7 +50,9 @@ void InitializeResiduals(const Problem &problem, dvector<float> &residuals) {
     const auto &factor_batch = rb.GetFactorBatch();
     residuals_size += factor_batch->NumActiveFactors() * factor_batch->ResidualsSize();
   }
-  if (residuals.size() != residuals_size) residuals.resize(residuals_size);
+  if (residuals.size() != residuals_size) {
+    residuals.resize(residuals_size);
+  }
 }
 
 /**
@@ -64,17 +66,25 @@ void ComputeCostAsync(cudaStream_t stream, const Problem &problem, const Minimiz
   const size_t num_costs = EvaluateFactorCosts(
       stream, problem.GetResidualBatches(), [&](size_t i) { return state_pointers[i].data(); },
       scratch.buffer);
-  if (d_total == nullptr) return;
+  if (d_total == nullptr) {
+    return;
+  }
   const size_t partials_needed = ReducePartialCount(num_costs);
-  if (scratch.d_partials.size() < partials_needed) scratch.d_partials.resize(partials_needed);
+  if (scratch.d_partials.size() < partials_needed) {
+    scratch.d_partials.resize(partials_needed);
+  }
   ReduceSumToDevice(stream, scratch.buffer.data(), num_costs, d_total, scratch.d_partials.data());
 }
 
 /** The total cost at `state`, read back (synchronizes the stream). */
 float ComputeCost(cudaStream_t stream, const Problem &problem, const MinimizerState &state,
                   MinimizerScratch &scratch) {
-  if (scratch.d_scalars.size() < 1) scratch.d_scalars.resize(1);
-  if (scratch.h_scalars.size() < 1) scratch.h_scalars.resize(1);
+  if (scratch.d_scalars.size() < 1) {
+    scratch.d_scalars.resize(1);
+  }
+  if (scratch.h_scalars.size() < 1) {
+    scratch.h_scalars.resize(1);
+  }
   ComputeCostAsync(stream, problem, state, scratch, scratch.d_scalars.data());
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(scratch.h_scalars.data(), scratch.d_scalars.data(),
                                       sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -86,7 +96,9 @@ float ComputeCost(cudaStream_t stream, const Problem &problem, const MinimizerSt
 __global__ void GatherStatePointersKernel(size_t num_items, int num_slots, const int *order,
                                           float *const *src, float **dst) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= num_items * num_slots) return;
+  if (i >= num_items * num_slots) {
+    return;
+  }
   const size_t t = i / num_slots;
   dst[i] = src[static_cast<size_t>(order[t]) * num_slots + (i - t * num_slots)];
 }
@@ -100,7 +112,9 @@ float const *const *GatherItemStatePointers(cudaStream_t stream, const int *orde
                                             int num_slots, dvector<float *> &buffer) {
   constexpr int kThreads = 256;
   const size_t count = num_factors * num_slots;
-  if (buffer.size() < count) buffer.resize(count);
+  if (buffer.size() < count) {
+    buffer.resize(count);
+  }
   GatherStatePointersKernel<<<static_cast<unsigned>((count + kThreads - 1) / kThreads), kThreads, 0,
                               stream>>>(num_factors, num_slots, order, state_pointers,
                                         buffer.data());
@@ -125,7 +139,9 @@ void ComputeResidualAndJacobian(cudaStream_t stream, const Problem &problem,
     max_n = std::max(max_n, rb.GetFactorBatch()->NumActiveFactors());
   }
   const size_t ws_floats = ResidualBatchWorkspaceNumFloats(max_n);
-  if (scratch.buffer.size() < ws_floats) scratch.buffer.resize(ws_floats);
+  if (scratch.buffer.size() < ws_floats) {
+    scratch.buffer.resize(ws_floats);
+  }
   float *workspace_ptr = scratch.buffer.data();
   float *residuals_ptr = system.residuals.data();
   float *jacobian_ptr = system.factor_jacobians.data();
@@ -176,7 +192,9 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
   // damping), becomes a NaN step: its trial cost is non-finite, so step
   // control rejects it like any other bad step.
   auto solve = [&]() {
-    if (system.linear_system->Solve(stream, system.rhs, system.step)) return true;
+    if (system.linear_system->Solve(stream, system.rhs, system.step)) {
+      return true;
+    }
     if (!reject_failed_solve) {
       std::string str =
           "GaussNewtonMinimizer: failed to solve the linear system (the normal equations are "
@@ -194,10 +212,14 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
         cudaMemsetAsync(system.step.data(), 0xff, system.step.size() * sizeof(float), stream));
     return false;
   };
-  if (!solve()) return;
+  if (!solve()) {
+    return;
+  }
   while (inner.restrict_system &&
          inner.restrict_system(stream, state, *system.linear_system, system.rhs, &system.step)) {
-    if (!solve()) return;
+    if (!solve()) {
+      return;
+    }
   }
   if (options.column_scaling != ColumnScaling::None && !system.step.empty()) {
     ElementwiseMultiplyInPlace(stream, system.step.data(), system.column_scale.data(),
@@ -209,9 +231,13 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
 void UpdateStates(cudaStream_t stream, StateBatchOps &state_ops, const MinimizerState &current,
                   const dvector<float> &step, MinimizerState &updated) {
   std::vector<const float *> x_ptrs;
-  for (const auto &params : current.GetStates()) x_ptrs.push_back(params.data());
+  for (const auto &params : current.GetStates()) {
+    x_ptrs.push_back(params.data());
+  }
   std::vector<float *> x_plus_delta_ptrs;
-  for (auto &params : updated.GetStates()) x_plus_delta_ptrs.push_back(params.data());
+  for (auto &params : updated.GetStates()) {
+    x_plus_delta_ptrs.push_back(params.data());
+  }
   state_ops.Plus(stream, x_ptrs, step, x_plus_delta_ptrs);
 }
 
@@ -279,7 +305,9 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
   const auto create_solver = [&](SparseLinearSolverType type) {
     SparseLinearSolverPtr solver =
         CreateSparseLinearSolver(type, options.sparse_linear_solver_config);
-    if (options.disable_safety_checks) solver->DisableSafetyChecks();
+    if (options.disable_safety_checks) {
+      solver->DisableSafetyChecks();
+    }
     return solver;
   };
   switch (options.linear_system) {
@@ -325,7 +353,9 @@ namespace {
 
 /** Relative cost decrease of the last iteration, or NaN without one. */
 float LastRelativeDecrease(const MinimizerSummary &summary) {
-  if (summary.iteration_costs.empty()) return std::numeric_limits<float>::quiet_NaN();
+  if (summary.iteration_costs.empty()) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
   const float before = summary.iteration_costs.back();
   return (before - summary.final_cost) / std::max(std::abs(before), 1e-30f);
 }
@@ -408,9 +438,13 @@ std::string DescribeReason(TerminationReason reason, const MinimizerSummary &sum
 std::string DescribeTermination(const MinimizerSummary &summary, const MinimizerOptions &options,
                                 size_t iteration_cap) {
   size_t total = 0;
-  for (size_t c : summary.num_problems_by_reason) total += c;
+  for (size_t c : summary.num_problems_by_reason) {
+    total += c;
+  }
   std::string text = DescribeReason(summary.termination_reason, summary, options, iteration_cap);
-  if (total <= 1) return text;
+  if (total <= 1) {
+    return text;
+  }
   std::ostringstream out;
   out.precision(4);
   std::ostringstream counts;
@@ -418,9 +452,13 @@ std::string DescribeTermination(const MinimizerSummary &summary, const Minimizer
   size_t converged = 0;
   for (int r = 0; r < kNumTerminationReasons; ++r) {
     const size_t count = summary.num_problems_by_reason[r];
-    if (count == 0) continue;
+    if (count == 0) {
+      continue;
+    }
     const auto reason = static_cast<TerminationReason>(r);
-    if (IsConvergence(reason) || reason == TerminationReason::NoFreeStates) converged += count;
+    if (IsConvergence(reason) || reason == TerminationReason::NoFreeStates) {
+      converged += count;
+    }
     counts << separator << count << " " << ToString(reason);
     separator = ", ";
   }
@@ -508,7 +546,9 @@ void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
     internal::SetUpStructure(stream, problem, options_, state_ops_, system_);
   }
   // The state snapshots of every call (also when nothing is free).
-  for (StateBatch *batch : problem.GetStateBatches()) RefreshDerivedStateData(batch, stream);
+  for (StateBatch *batch : problem.GetStateBatches()) {
+    RefreshDerivedStateData(batch, stream);
+  }
   current_state_.Recreate(stream, problem);
   updated_state_.Recreate(stream, problem);
   const size_t num_free = state_ops_.NumReducedStates();
@@ -520,7 +560,9 @@ void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
     // The subproblem maps, then the linear solver's analysis of the system at
     // the current states (some solvers read its values, not only its pattern).
     partition_.Build(stream, problem, current_state_, num_free);
-    if (partition_.NumProblems() > 1) system_.row_active.resize(partition_.NumRows());
+    if (partition_.NumProblems() > 1) {
+      system_.row_active.resize(partition_.NumRows());
+    }
     // The read-back slots: the partition's (total cost, active count, and with
     // one subproblem whether its step was taken), and the subproblems per
     // TerminationReason.
@@ -569,7 +611,9 @@ MinimizerSummary Minimizer::Minimize(cudaStream_t stream, Problem &problem) {
  */
 MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Problem &problem,
                                          const InnerSolve &inner) {
-  if (!inner.constraints_managed) RejectConstrained(problem);
+  if (!inner.constraints_managed) {
+    RejectConstrained(problem);
+  }
   // Structure setup is skipped when the caller vouches for an unchanged
   // structure and the sizes agree.
   const internal::MinimizerStructure &structure = m.structure_;
@@ -610,7 +654,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
     summary.message = DescribeTermination(summary, options, inner.max_num_iterations);
     summary.solve_time_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    if (!fixed) LogMessage("{}", summary.message);
+    if (!fixed) {
+      LogMessage("{}", summary.message);
+    }
     return summary;
   };
   if (inner.problem_at_cap != nullptr) {
@@ -618,14 +664,18 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
         cudaMemsetAsync(inner.problem_at_cap, 0, problem.NumProblems() * sizeof(int), stream));
   }
 
-  if (!set_up) m.Initialize(stream, problem);
+  if (!set_up) {
+    m.Initialize(stream, problem);
+  }
   // Initialize() just evaluated the costs and built the system at these states;
   // reused unless the caller (the AL) changes states, penalties or masks in between.
   const bool initialized_here = !set_up && !inner.constraints_managed;
 
   // Derived state data (articulation link poses) must match the coordinates
   // the caller or the bound projection wrote, before the states are copied.
-  for (StateBatch *batch : problem.GetStateBatches()) RefreshDerivedStateData(batch, stream);
+  for (StateBatch *batch : problem.GetStateBatches()) {
+    RefreshDerivedStateData(batch, stream);
+  }
   current.Recreate(stream, problem);
   updated.Recreate(stream, problem);
 
@@ -655,14 +705,18 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
   // Why each subproblem stopped: counts per reason, read back with the final
   // synchronization (none in real time).
   auto finish_termination = [&]() {
-    if (fixed) return;
+    if (fixed) {
+      return;
+    }
     partition.FinishTermination(stream, scratch.d_termination_counts.data());
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(
         scratch.h_termination_counts.data(), scratch.d_termination_counts.data(),
         kNumTerminationReasons * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
   };
   auto read_termination = [&]() {
-    if (fixed) return;
+    if (fixed) {
+      return;
+    }
     summary.num_problems_by_reason.assign(kNumTerminationReasons, 0);
     for (int r = 0; r < kNumTerminationReasons; ++r) {
       summary.num_problems_by_reason[r] = scratch.h_termination_counts[r];
@@ -677,7 +731,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
     partition.SumFactorCosts(stream, scratch.buffer.data(), costs);
   };
 
-  if (!initialized_here) evaluate(current, partition.Cost());
+  if (!initialized_here) {
+    evaluate(current, partition.Cost());
+  }
   partition.InitStepControl(stream, options.cost_tolerance, inner.problem_frozen, d_out);
   float cost = std::numeric_limits<float>::quiet_NaN();
   size_t active = partition.NumProblems();
@@ -708,7 +764,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
     BuildSystem(stream, problem, current, options, system, scratch);
     update(iteration);
   };
-  if (!initialized_here) build(0);
+  if (!initialized_here) {
+    build(0);
+  }
 
   StepControlParams params;
   params.max_consecutive_rejected_steps = static_cast<int>(options.max_consecutive_rejected_steps);
@@ -733,7 +791,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
       SolveStep(stream, options, current, inner, m.RejectsFailedSolves(), system);
     }
     UpdateStates(stream, m.state_ops_, current, system.step, updated);
-    if (params.line_search) partition.ResetLineSearch(stream);
+    if (params.line_search) {
+      partition.ResetLineSearch(stream);
+    }
     evaluate(updated, partition.NewCost());
     // Line search per subproblem: halve the steps that do not decrease their
     // subproblem's cost, re-evaluate, until none is left or the budget is
@@ -746,7 +806,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
         THROW_ON_CUDA_ERROR(
             cudaMemcpyAsync(&num_shortened, d_out, sizeof(float), cudaMemcpyDeviceToHost, stream));
         THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-        if (num_shortened == 0.f) break;
+        if (num_shortened == 0.f) {
+          break;
+        }
       }
       partition.ScaleRows(stream, partition.StepScale(), system.step.data(), system.step.data());
       UpdateStates(stream, m.state_ops_, current, system.step, updated);
@@ -758,7 +820,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
     // One subproblem, with a read-back anyway: a taken step swaps the trial
     // states in instead of copying them.
     const bool swap_taken = !fixed && partition.NumProblems() == 1;
-    if (!swap_taken) partition.CopyAccepted(stream, problem, updated, current);
+    if (!swap_taken) {
+      partition.CopyAccepted(stream, problem, updated, current);
+    }
     summary.num_iterations++;
     // A rejected step leaves the states, so the linearization stands: only
     // the update (new damping) is redone. Not with restrict_system, which
@@ -767,13 +831,17 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
     if (!fixed) {
       std::tie(cost, active) = read_back(swap_taken ? 3 : 2);
       const bool step_taken = swap_taken && scratch.h_scalars[2] != 0.f;
-      if (step_taken) std::swap(current, updated);
+      if (step_taken) {
+        std::swap(current, updated);
+      }
       relinearize = !swap_taken || step_taken || inner.restrict_system;
       summary.final_cost = cost;
       LogMessage("Iteration {}: cost {}, relative decrease {}, {} of {} subproblems active",
                  summary.num_iterations, cost, LastRelativeDecrease(summary), active,
                  partition.NumProblems());
-      if (active == 0) break;
+      if (active == 0) {
+        break;
+      }
     }
     if (summary.num_iterations < inner.max_num_iterations) {
       if (relinearize) {
@@ -784,10 +852,14 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
     }
   }
 
-  if (inner.problem_at_cap != nullptr) partition.AtCap(stream, inner.problem_at_cap);
+  if (inner.problem_at_cap != nullptr) {
+    partition.AtCap(stream, inner.problem_at_cap);
+  }
   Copy(stream, current, problem);
   finish_termination();
-  if (!fixed) THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  if (!fixed) {
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  }
   read_termination();
   return done();
 }

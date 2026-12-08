@@ -74,7 +74,9 @@ struct HostSystem {
 HostSystem MakeSystem(const BlockPattern &pattern, unsigned seed) {
   HostSystem s;
   std::vector<int> start{0};
-  for (int size : pattern.sizes) start.push_back(start.back() + size);
+  for (int size : pattern.sizes) {
+    start.push_back(start.back() + size);
+  }
   s.n = start.back();
   const int n = s.n;
   std::vector<double> off(n, 0.0);  // per row: sum of |off-diagonal entries|
@@ -83,7 +85,9 @@ HostSystem MakeSystem(const BlockPattern &pattern, unsigned seed) {
   auto fill = [&](int bi, int bj) {
     for (int i = start[bi]; i < start[bi + 1]; ++i) {
       for (int j = start[bj]; j < start[bj + 1]; ++j) {
-        if (bi == bj && j > i) continue;
+        if (bi == bj && j > i) {
+          continue;
+        }
         const double v = u(rng);
         s.At(i, j) = v;
         s.At(j, i) = v;
@@ -94,12 +98,20 @@ HostSystem MakeSystem(const BlockPattern &pattern, unsigned seed) {
       }
     }
   };
-  for (size_t b = 0; b < pattern.sizes.size(); ++b) fill(static_cast<int>(b), static_cast<int>(b));
-  for (const auto &[bi, bj] : pattern.pairs) fill(bi, bj);
-  for (int i = 0; i < n; ++i) s.At(i, i) = off[i] + 1.0 + std::fabs(u(rng));
+  for (size_t b = 0; b < pattern.sizes.size(); ++b) {
+    fill(static_cast<int>(b), static_cast<int>(b));
+  }
+  for (const auto &[bi, bj] : pattern.pairs) {
+    fill(bi, bj);
+  }
+  for (int i = 0; i < n; ++i) {
+    s.At(i, i) = off[i] + 1.0 + std::fabs(u(rng));
+  }
   // Pattern CSR: the blocks, not the values (explicit zeros allowed).
   std::vector<std::set<int>> coupled(pattern.sizes.size());
-  for (size_t b = 0; b < pattern.sizes.size(); ++b) coupled[b].insert(static_cast<int>(b));
+  for (size_t b = 0; b < pattern.sizes.size(); ++b) {
+    coupled[b].insert(static_cast<int>(b));
+  }
   for (const auto &[bi, bj] : pattern.pairs) {
     coupled[bi].insert(bj);
     coupled[bj].insert(bi);
@@ -108,7 +120,9 @@ HostSystem MakeSystem(const BlockPattern &pattern, unsigned seed) {
   for (size_t bi = 0; bi < pattern.sizes.size(); ++bi) {
     for (int i = start[bi]; i < start[bi + 1]; ++i) {
       for (int bj : coupled[bi]) {
-        for (int j = start[bj]; j < start[bj + 1]; ++j) s.col_ids.push_back(j);
+        for (int j = start[bj]; j < start[bj + 1]; ++j) {
+          s.col_ids.push_back(j);
+        }
       }
       s.row_offsets.push_back(static_cast<int>(s.col_ids.size()));
     }
@@ -130,13 +144,17 @@ std::vector<float> CsrValues(const HostSystem &s) {
 struct DeviceSystem {
   explicit DeviceSystem(const HostSystem &s) : rhs(s.n), result(s.n) {
     matrix.row_offsets = dvector<int>(s.row_offsets);
-    if (!s.col_ids.empty()) matrix.col_ids = dvector<int>(s.col_ids);
+    if (!s.col_ids.empty()) {
+      matrix.col_ids = dvector<int>(s.col_ids);
+    }
     SetValues(s);
   }
   void SetValues(const HostSystem &s) {
     const std::vector<float> values = CsrValues(s);
     matrix.values.resize(values.size());
-    if (!values.empty()) matrix.values.CopyFromHost(values.data(), values.size());
+    if (!values.empty()) {
+      matrix.values.CopyFromHost(values.data(), values.size());
+    }
   }
   CSRSparseMatrix matrix;
   dvector<float> rhs, result;
@@ -152,11 +170,17 @@ double SolveError(BlockSparseCholeskySolver &solver, cudaStream_t stream, const 
   std::uniform_real_distribution<double> u(-1.0, 1.0);
   std::vector<double> b(s.n);
   std::vector<float> bf(s.n);
-  for (int i = 0; i < s.n; ++i) bf[i] = static_cast<float>(b[i] = u(rng));
-  if (s.n > 0) d.rhs.CopyFromHost(bf.data(), bf.size());
+  for (int i = 0; i < s.n; ++i) {
+    bf[i] = static_cast<float>(b[i] = u(rng));
+  }
+  if (s.n > 0) {
+    d.rhs.CopyFromHost(bf.data(), bf.size());
+  }
   *ok = solver.Solve(stream, d.matrix, d.rhs, d.result);
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-  if (s.n == 0) return 0.0;
+  if (s.n == 0) {
+    return 0.0;
+  }
   std::vector<float> x(s.n);
   d.result.CopyToHost(x.data(), x.size());
   double num = 0.0, den = 0.0;
@@ -175,15 +199,21 @@ double SolveError(BlockSparseCholeskySolver &solver, cudaStream_t stream, const 
 BlockPattern Chain(int keyframes, int band) {
   BlockPattern p;
   for (int k = 0; k < keyframes; ++k) {
-    for (int size : {6, 3, 6}) p.sizes.push_back(size);
+    for (int size : {6, 3, 6}) {
+      p.sizes.push_back(size);
+    }
   }
   for (int k = 0; k < keyframes; ++k) {
     for (int a = 0; a < 3; ++a) {
-      for (int b = a + 1; b < 3; ++b) p.pairs.insert({3 * k + a, 3 * k + b});
+      for (int b = a + 1; b < 3; ++b) {
+        p.pairs.insert({3 * k + a, 3 * k + b});
+      }
     }
     for (int d = 1; d <= band && k + d < keyframes; ++d) {
       for (int a = 0; a < 3; ++a) {
-        for (int b = 0; b < 3; ++b) p.pairs.insert({3 * k + a, 3 * (k + d) + b});
+        for (int b = 0; b < 3; ++b) {
+          p.pairs.insert({3 * k + a, 3 * (k + d) + b});
+        }
       }
     }
   }
@@ -199,7 +229,9 @@ BlockPattern Covisibility(int poses, double fill, unsigned seed) {
   std::uniform_real_distribution<double> u(0.0, 1.0);
   for (int i = 0; i < poses; ++i) {
     for (int j = i + 1; j < poses; ++j) {
-      if (j - i <= 3 || u(rng) < fill) p.pairs.insert({i, j});
+      if (j - i <= 3 || u(rng) < fill) {
+        p.pairs.insert({i, j});
+      }
     }
   }
   return p;
@@ -209,7 +241,9 @@ BlockPattern Dense(int blocks, int size) {
   BlockPattern p;
   p.sizes.assign(blocks, size);
   for (int i = 0; i < blocks; ++i) {
-    for (int j = i + 1; j < blocks; ++j) p.pairs.insert({i, j});
+    for (int j = i + 1; j < blocks; ++j) {
+      p.pairs.insert({i, j});
+    }
   }
   return p;
 }
@@ -219,8 +253,12 @@ BlockPattern Grid(int w, int h, int size) {
   BlockPattern p;
   p.sizes.assign(w * h, size);
   for (int i = 0; i < w * h; ++i) {
-    if (i % w + 1 < w) p.pairs.insert({i, i + 1});
-    if (i + w < w * h) p.pairs.insert({i, i + w});
+    if (i % w + 1 < w) {
+      p.pairs.insert({i, i + 1});
+    }
+    if (i + w < w * h) {
+      p.pairs.insert({i, i + w});
+    }
   }
   return p;
 }
@@ -234,11 +272,15 @@ BlockPattern BundleAdjustment(int poses, int landmarks, unsigned seed) {
   BlockPattern p;
   p.sizes.assign(poses, 6);
   p.sizes.insert(p.sizes.end(), landmarks, 3);
-  for (int i = 0; i + 1 < poses; ++i) p.pairs.insert({i, i + 1});
+  for (int i = 0; i + 1 < poses; ++i) {
+    p.pairs.insert({i, i + 1});
+  }
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> pose(0, poses - 1), views(3, 5);
   for (int l = 0; l < landmarks; ++l) {
-    for (int v = views(rng); v > 0; --v) p.pairs.insert({pose(rng), poses + l});
+    for (int v = views(rng); v > 0; --v) {
+      p.pairs.insert({pose(rng), poses + l});
+    }
   }
   return p;
 }
@@ -247,7 +289,9 @@ BlockPattern BundleAdjustment(int poses, int landmarks, unsigned seed) {
 BlockPattern BlockChain(int blocks, int size) {
   BlockPattern p;
   p.sizes.assign(blocks, size);
-  for (int i = 0; i + 1 < blocks; ++i) p.pairs.insert({i, i + 1});
+  for (int i = 0; i + 1 < blocks; ++i) {
+    p.pairs.insert({i, i + 1});
+  }
   return p;
 }
 
@@ -257,7 +301,9 @@ BlockPattern Replicate(const BlockPattern &one, int copies) {
   const int blocks = static_cast<int>(one.sizes.size());
   for (int c = 0; c < copies; ++c) {
     p.sizes.insert(p.sizes.end(), one.sizes.begin(), one.sizes.end());
-    for (const auto &[i, j] : one.pairs) p.pairs.insert({c * blocks + i, c * blocks + j});
+    for (const auto &[i, j] : one.pairs) {
+      p.pairs.insert({c * blocks + i, c * blocks + j});
+    }
   }
   return p;
 }
@@ -284,7 +330,9 @@ std::vector<Case> Cases() {
   const BlockPattern other = Covisibility(40, 0.1, 3);
   const int offset = static_cast<int>(two.sizes.size());
   two.sizes.insert(two.sizes.end(), other.sizes.begin(), other.sizes.end());
-  for (const auto &[i, j] : other.pairs) two.pairs.insert({i + offset, j + offset});
+  for (const auto &[i, j] : other.pairs) {
+    two.pairs.insert({i + offset, j + offset});
+  }
   cases.push_back({"Disconnected", two});
   // Batches: at least kCholeskyMinSmallPanelsPerLevel small panels per level take the warp
   // kernels (a single dense block, panels of exactly 32 rows, chains and grids with updates
@@ -352,11 +400,15 @@ std::vector<int> Started(const cunls::kernels::detail::CholeskyPlan &plan,
   using Phase = cunls::kernels::detail::CholeskyPlan::Phase;
   std::vector<int> started(phase == Phase::kUpdate ? plan.runs.size() : plan.panels.size(), 0);
   for (const auto &launch : plan.program) {
-    if (launch.phase != phase) continue;
+    if (launch.phase != phase) {
+      continue;
+    }
     for (int k = 0; k < launch.num_tasks; ++k) {
       const auto &task = plan.tasks[launch.first_task + k];
       const int first = phase == Phase::kUpdate ? plan.runs[task.index].begin : 0;
-      if (launch.warp_width != 0 || task.row_begin == first) ++started[task.index];
+      if (launch.warp_width != 0 || task.row_begin == first) {
+        ++started[task.index];
+      }
     }
   }
   return started;
@@ -398,7 +450,9 @@ TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
       EXPECT_EQ(factored[p], 1) << "panel " << p;
       EXPECT_EQ(backward[p], plan.panels[p].height > plan.panels[p].width ? 1 : 0) << "panel " << p;
     }
-    for (size_t r = 0; r < updated.size(); ++r) EXPECT_EQ(updated[r], 1) << "run " << r;
+    for (size_t r = 0; r < updated.size(); ++r) {
+      EXPECT_EQ(updated[r], 1) << "run " << r;
+    }
   }
 }
 
@@ -420,7 +474,9 @@ TEST_P(BlockSparseCholeskyBatchTest, SkipsIdleComponents) {
   BlockPattern pattern;
   for (int b = 0; b < kChains * kBlocks; ++b) {
     pattern.sizes.push_back(kSize);
-    if ((b + 1) % kBlocks != 0) pattern.pairs.insert({b, b + 1});
+    if ((b + 1) % kBlocks != 0) {
+      pattern.pairs.insert({b, b + 1});
+    }
   }
   const HostSystem healthy = MakeSystem(pattern, 3);
   const int n = healthy.n, chain = kBlocks * kSize;
@@ -439,7 +495,9 @@ TEST_P(BlockSparseCholeskyBatchTest, SkipsIdleComponents) {
   d.result.CopyToHost(full.data(), n);
 
   std::vector<int> active(n, 1);
-  for (int i = chain; i < 2 * chain; ++i) active[i] = 0;  // the second chain
+  for (int i = chain; i < 2 * chain; ++i) {
+    active[i] = 0;  // the second chain
+  }
   dvector<int> row_active(active);
   d.SetValues(broken);
   SolveError(solver, stream.GetStream(), broken, d, 7, &ok);
@@ -482,14 +540,18 @@ TEST_P(BlockSparseCholeskyBatchTest, ReportsNonPositiveDefinite) {
     DeviceSystem d(s);
     CudaStream stream;
     BlockSparseCholeskySolver solver;
-    if (!checks) solver.DisableSafetyChecks();
+    if (!checks) {
+      solver.DisableSafetyChecks();
+    }
     ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
     bool ok = true;
     SolveError(solver, stream.GetStream(), s, d, 2, &ok);
     std::vector<float> x(s.n);
     d.result.CopyToHost(x.data(), x.size());
     bool finite = true;
-    for (float v : x) finite = finite && std::isfinite(v);
+    for (float v : x) {
+      finite = finite && std::isfinite(v);
+    }
     if (checks) {
       EXPECT_FALSE(ok);
     } else {
@@ -538,11 +600,15 @@ TEST_P(BlockSparseCholeskyBatchTest, SolvesConsistentSemidefiniteSystems) {
     // Residual R (x_i - x_j): blocks RᵀR on the diagonal, -RᵀR off it.
     double r[6][6], rtr[6][6] = {};
     for (auto &row : r) {
-      for (double &v : row) v = u(rng);
+      for (double &v : row) {
+        v = u(rng);
+      }
     }
     for (int i = 0; i < 6; ++i) {
       for (int j = 0; j < 6; ++j) {
-        for (int k = 0; k < 6; ++k) rtr[i][j] += r[k][i] * r[k][j];
+        for (int k = 0; k < 6; ++k) {
+          rtr[i][j] += r[k][i] * r[k][j];
+        }
       }
     }
     for (int i = 0; i < 6; ++i) {
@@ -556,7 +622,9 @@ TEST_P(BlockSparseCholeskyBatchTest, SolvesConsistentSemidefiniteSystems) {
   }
   // b = A y: consistent (orthogonal to the null space, a common 6-vector).
   std::vector<double> y(n), b(n, 0.0);
-  for (double &v : y) v = u(rng);
+  for (double &v : y) {
+    v = u(rng);
+  }
   for (int i = 0; i < n; ++i) {
     for (int e = s.row_offsets[i]; e < s.row_offsets[i + 1]; ++e) {
       b[i] += s.Get(i, s.col_ids[e]) * y[s.col_ids[e]];
@@ -659,10 +727,14 @@ TEST(BlockSparseCholeskyBenchmark, DISABLED_SolveTime) {
       THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
       float ms = 0.f;
       THROW_ON_CUDA_ERROR(cudaEventElapsedTime(&ms, start, stop));
-      if (rep < kWarmUp) continue;
+      if (rep < kWarmUp) {
+        continue;
+      }
       times.push_back(1e3f * ms);
       // About 0.3 s per structure, 20 to 300 solves.
-      if (rep == kWarmUp) reps += std::clamp(static_cast<int>(3e5f / times[0]), 20, 300);
+      if (rep == kWarmUp) {
+        reps += std::clamp(static_cast<int>(3e5f / times[0]), 20, 300);
+      }
     }
     std::sort(times.begin(), times.end());
     std::printf("BENCH chol_solve %-28s min_us=%10.1f median_us=%10.1f n=%d levels=%d\n", c.name,

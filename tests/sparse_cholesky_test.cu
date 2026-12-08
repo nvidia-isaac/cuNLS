@@ -47,7 +47,9 @@ int g_failures = 0;
 void Run(const char *name, const std::function<bool()> &test) {
   const bool ok = test();
   std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
-  if (!ok) ++g_failures;
+  if (!ok) {
+    ++g_failures;
+  }
 }
 
 /** Everything one solve needs: the matrix on the device, the plan, the workspace. */
@@ -67,11 +69,15 @@ struct Solver {
       DeviceBuffer<char> scratch(cunls::kernels::AnalysisScratchBytes(pattern));
       s = cunls::kernels::AnalyzeSparseCholesky(pattern, scratch.ptr, scratch.count, stream, &plan);
     }
-    if (s != Status::kSuccess) std::printf("    analysis: %s\n", cunls::kernels::StatusString(s));
+    if (s != Status::kSuccess) {
+      std::printf("    analysis: %s\n", cunls::kernels::StatusString(s));
+    }
     workspace = DeviceBuffer<char>(plan.WorkspaceBytes(a.nnz));
     s = cunls::kernels::SparseCholesky::Create(plan, pattern, workspace.ptr, workspace.count,
                                                stream, &chol);
-    if (s != Status::kSuccess) std::printf("    create: %s\n", cunls::kernels::StatusString(s));
+    if (s != Status::kSuccess) {
+      std::printf("    create: %s\n", cunls::kernels::StatusString(s));
+    }
   }
 };
 
@@ -79,7 +85,9 @@ std::vector<float> Ones(int n) { return std::vector<float>(n, 1.f); }
 
 std::vector<float> Ramp(int n) {
   std::vector<float> b(n);
-  for (int i = 0; i < n; ++i) b[i] = 1.f + 0.01f * static_cast<float>(i % 97);
+  for (int i = 0; i < n; ++i) {
+    b[i] = 1.f + 0.01f * static_cast<float>(i % 97);
+  }
   return b;
 }
 
@@ -104,7 +112,9 @@ int Failure(const Solver &s) {
 __global__ void WriteThroughEntryMap(int64_t nnz, const int *map, const float *values,
                                      float *factor) {
   const int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (e < nnz && map[e] >= 0) factor[map[e]] = values[e];
+  if (e < nnz && map[e] >= 0) {
+    factor[map[e]] = values[e];
+  }
 }
 
 int RunAllCases() {
@@ -134,7 +144,9 @@ int RunAllCases() {
       const double residual = RelativeResidual(a, Solve(s, b, stream), b);
       EXPECT(residual < 1e-4);
       EXPECT(Failure(s) == 0);
-      if (!ok) std::printf("    residual %.3g\n", residual);
+      if (!ok) {
+        std::printf("    residual %.3g\n", residual);
+      }
       return ok;
     });
   }
@@ -185,7 +197,9 @@ int RunAllCases() {
     const HostCsr a = MakeSystem(Replicate(Chain(3, kSize), kCopies));
     Solver s(a, stream);
     std::vector<int> active(a.n);
-    for (int r = 0; r < a.n; ++r) active[r] = (r / (3 * kSize)) % 2;  // odd subproblems
+    for (int r = 0; r < a.n; ++r) {
+      active[r] = (r / (3 * kSize)) % 2;  // odd subproblems
+    }
     DeviceBuffer<int> d_active(active);
     const std::vector<float> b = Ramp(a.n);
     const std::vector<float> x = Solve(s, b, stream, d_active.ptr);
@@ -204,7 +218,9 @@ int RunAllCases() {
     bool ok = true;
     HostCsr a = MakeSystem(Chain(50, 6));
     for (int e = a.row_offsets[17]; e < a.row_offsets[18]; ++e) {
-      if (a.col_ids[e] == 17) a.values[e] = -a.values[e];
+      if (a.col_ids[e] == 17) {
+        a.values[e] = -a.values[e];
+      }
     }
     Solver s(a, stream);
     Solve(s, Ones(a.n), stream);
@@ -229,7 +245,9 @@ int RunAllCases() {
     s.chol.FactorAndSolve(d_b.ptr, d_x.ptr, stream);
     CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
     CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
-    for (int rep = 0; rep < 3; ++rep) CHECK_CUDA(cudaGraphLaunch(exec, stream));
+    for (int rep = 0; rep < 3; ++rep) {
+      CHECK_CUDA(cudaGraphLaunch(exec, stream));
+    }
     CHECK_CUDA(cudaStreamSynchronize(stream));
     EXPECT(RelativeResidual(a, d_x.ToHost(), b) < 1e-4);
     CHECK_CUDA(cudaGraphExecDestroy(exec));

@@ -64,7 +64,9 @@ float Uniform(float a) { return std::uniform_real_distribution<float>(-a, a)(Rng
 
 std::vector<float> Randoms(size_t count, float a) {
   std::vector<float> v(count);
-  for (float &x : v) x = Uniform(a);
+  for (float &x : v) {
+    x = Uniform(a);
+  }
   return v;
 }
 
@@ -90,7 +92,9 @@ std::vector<float> Spatial() {
 std::array<float, 4> Quaternion() {
   std::array<float, 4> q = {Uniform(0.5f), Uniform(0.5f), Uniform(0.5f), 1.f};
   const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-  for (float &x : q) x /= n;
+  for (float &x : q) {
+    x /= n;
+  }
   return q;
 }
 
@@ -98,7 +102,9 @@ std::array<float, 4> Quaternion() {
 std::vector<const float *> PoolPointers(const dvector<float> &pool, int ambient, int per_item,
                                         int items) {
   std::vector<const float *> host(static_cast<size_t>(items) * per_item);
-  for (size_t i = 0; i < host.size(); ++i) host[i] = pool.data() + i * ambient;
+  for (size_t i = 0; i < host.size(); ++i) {
+    host[i] = pool.data() + i * ambient;
+  }
   return host;
 }
 
@@ -107,7 +113,9 @@ void Bench(const std::string &name, const FactorBatch &batch, const dvector<cons
            int items = kItems) {
   CudaStream stream;
   size_t cols = 0;
-  for (size_t s : batch.StateSizes()) cols += s;
+  for (size_t s : batch.StateSizes()) {
+    cols += s;
+  }
   const size_t m = batch.ResidualsSize();
   dvector<float> residuals(static_cast<size_t>(items) * m), jacobians(items * m * cols);
   cudaEvent_t start, stop;
@@ -122,7 +130,9 @@ void Bench(const std::string &name, const FactorBatch &batch, const dvector<cons
     THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
     float ms = 0.f;
     THROW_ON_CUDA_ERROR(cudaEventElapsedTime(&ms, start, stop));
-    if (rep >= 3) times.push_back(1e3f * ms);
+    if (rep >= 3) {
+      times.push_back(1e3f * ms);
+    }
   }
   std::sort(times.begin(), times.end());
   std::printf("BENCH factor_eval %-28s min_us=%9.1f median_us=%9.1f items=%d%s\n", name.c_str(),
@@ -193,7 +203,9 @@ using JT = ArticulationJointType;
 /** Appends a revolute joint (frames as position + quaternion xyzw) to `d`. */
 void AddRevolute(ArticulationDescription &d, int parent, float z, std::array<float, 3> axis) {
   const int j = static_cast<int>(d.joint_type.size());
-  if (d.joint_q_start.empty()) d.joint_q_start = d.joint_qd_start = {0};
+  if (d.joint_q_start.empty()) {
+    d.joint_q_start = d.joint_qd_start = {0};
+  }
   d.joint_type.push_back(static_cast<int>(JT::kRevolute));
   d.joint_parent.push_back(parent);
   d.joint_child.push_back(j);
@@ -234,7 +246,9 @@ struct ArmInstances {
     states.SetJointQ(q.data(), kItems, stream.GetStream());
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     std::vector<const float *> host(kItems);
-    for (int t = 0; t < kItems; ++t) host[t] = states.StateDevicePtr(t);
+    for (int t = 0; t < kItems; ++t) {
+      host[t] = states.StateDevicePtr(t);
+    }
     pointers = dvector<const float *>(host);
   }
 
@@ -345,7 +359,9 @@ TEST(FactorBenchmarkC, DISABLED_Wrappers) {
   uniform.SetNumActiveFactors(kItems);
   Bench("weighted_uniform_vector6", uniform, ptrs);
   std::vector<float> w(kItems);
-  for (float &x : w) x = 1.f + Uniform(0.5f);
+  for (float &x : w) {
+    x = 1.f + Uniform(0.5f);
+  }
   const dvector<float> weights(w);
   WeightedFactorBatch<PriorVectorFactorBatch<6>> per_factor(weights.data(), kItems, obs, kItems);
   per_factor.SetNumActiveFactors(kItems);

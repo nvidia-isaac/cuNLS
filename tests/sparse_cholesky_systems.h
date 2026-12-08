@@ -48,14 +48,18 @@ struct BlockGraph {
   std::vector<int> sizes;
   std::set<std::pair<int, int>> edges;  ///< (i, j) with i < j.
   void Add(int i, int j) {
-    if (i != j) edges.insert({std::min(i, j), std::max(i, j)});
+    if (i != j) {
+      edges.insert({std::min(i, j), std::max(i, j)});
+    }
   }
 };
 
 inline BlockGraph Chain(int blocks, int size) {
   BlockGraph g;
   g.sizes.assign(blocks, size);
-  for (int i = 0; i + 1 < blocks; ++i) g.Add(i, i + 1);
+  for (int i = 0; i + 1 < blocks; ++i) {
+    g.Add(i, i + 1);
+  }
   return g;
 }
 
@@ -64,8 +68,12 @@ inline BlockGraph Grid(int rows, int cols, int size) {
   g.sizes.assign(rows * cols, size);
   for (int r = 0; r < rows; ++r) {
     for (int c = 0; c < cols; ++c) {
-      if (c + 1 < cols) g.Add(r * cols + c, r * cols + c + 1);
-      if (r + 1 < rows) g.Add(r * cols + c, (r + 1) * cols + c);
+      if (c + 1 < cols) {
+        g.Add(r * cols + c, r * cols + c + 1);
+      }
+      if (r + 1 < rows) {
+        g.Add(r * cols + c, (r + 1) * cols + c);
+      }
     }
   }
   return g;
@@ -78,7 +86,9 @@ inline BlockGraph Random(int blocks, double p, int size, unsigned seed = 1) {
   std::uniform_real_distribution<double> u(0.0, 1.0);
   for (int i = 0; i < blocks; ++i) {
     for (int j = i + 2; j < blocks; ++j) {
-      if (u(rng) < p) g.Add(i, j);
+      if (u(rng) < p) {
+        g.Add(i, j);
+      }
     }
   }
   return g;
@@ -90,7 +100,9 @@ inline BlockGraph Replicate(const BlockGraph &one, int copies) {
   const int nb = static_cast<int>(one.sizes.size());
   for (int c = 0; c < copies; ++c) {
     g.sizes.insert(g.sizes.end(), one.sizes.begin(), one.sizes.end());
-    for (const auto &[i, j] : one.edges) g.Add(c * nb + i, c * nb + j);
+    for (const auto &[i, j] : one.edges) {
+      g.Add(c * nb + i, c * nb + j);
+    }
   }
   return g;
 }
@@ -112,7 +124,9 @@ struct HostCsr {
 inline HostCsr MakeSystem(const BlockGraph &g, unsigned seed = 7) {
   HostCsr a;
   const int nb = static_cast<int>(g.sizes.size());
-  for (int b = 0; b < nb; ++b) a.block_start.push_back(a.block_start.back() + g.sizes[b]);
+  for (int b = 0; b < nb; ++b) {
+    a.block_start.push_back(a.block_start.back() + g.sizes[b]);
+  }
   a.n = a.block_start.back();
   std::vector<std::vector<int>> adj(nb);
   for (const auto &[i, j] : g.edges) {
@@ -153,7 +167,9 @@ inline HostCsr MakeSystem(const BlockGraph &g, unsigned seed = 7) {
   }
   for (int r = 0; r < a.n; ++r) {
     for (int e = a.row_offsets[r]; e < a.row_offsets[r + 1]; ++e) {
-      if (a.col_ids[e] == r) a.values[e] = static_cast<float>(row_sum[r] + 1.0);
+      if (a.col_ids[e] == r) {
+        a.values[e] = static_cast<float>(row_sum[r] + 1.0);
+      }
     }
   }
   return a;
@@ -181,7 +197,9 @@ struct DeviceBuffer {
   size_t count = 0;
   DeviceBuffer() = default;
   explicit DeviceBuffer(size_t n) : count(n) {
-    if (n > 0) CHECK_CUDA(cudaMalloc(&ptr, n * sizeof(T)));
+    if (n > 0) {
+      CHECK_CUDA(cudaMalloc(&ptr, n * sizeof(T)));
+    }
   }
   explicit DeviceBuffer(const std::vector<T> &host) : DeviceBuffer(host.size()) {
     if (count > 0) {
@@ -200,7 +218,9 @@ struct DeviceBuffer {
     return *this;
   }
   ~DeviceBuffer() {
-    if (ptr != nullptr) cudaFree(ptr);
+    if (ptr != nullptr) {
+      cudaFree(ptr);
+    }
   }
   std::vector<T> ToHost() const {
     std::vector<T> host(count);

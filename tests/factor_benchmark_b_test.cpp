@@ -116,7 +116,9 @@ dvector<float> Elements(int count, const std::function<std::vector<float>()> &ma
 void Bench(const std::string &name, const FactorBatch &batch, const dvector<const float *> &ptrs) {
   CudaStream stream;
   size_t cols = 0;
-  for (size_t s : batch.StateSizes()) cols += s;
+  for (size_t s : batch.StateSizes()) {
+    cols += s;
+  }
   const size_t m = batch.ResidualsSize();
   dvector<float> residuals(static_cast<size_t>(kItems) * m), jacobians(kItems * m * cols);
   cudaEvent_t start, stop;
@@ -131,7 +133,9 @@ void Bench(const std::string &name, const FactorBatch &batch, const dvector<cons
     THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
     float ms = 0.f;
     THROW_ON_CUDA_ERROR(cudaEventElapsedTime(&ms, start, stop));
-    if (rep >= 3) times.push_back(1e3f * ms);
+    if (rep >= 3) {
+      times.push_back(1e3f * ms);
+    }
   }
   std::sort(times.begin(), times.end());
   std::printf("BENCH factor_eval %-28s min_us=%9.1f median_us=%9.1f items=%d%s\n", name.c_str(),
@@ -145,7 +149,9 @@ void Bench(const std::string &name, const FactorBatch &batch, const dvector<cons
 std::function<std::vector<float>()> Vec(int dim, float a = 1.f) {
   return [dim, a] {
     std::vector<float> v(dim);
-    for (float &x : v) x = Uniform(a);
+    for (float &x : v) {
+      x = Uniform(a);
+    }
     return v;
   };
 }
@@ -244,7 +250,9 @@ TEST(FactorBenchmarkB, DISABLED_Dynamics) {
                      F = Make(12, Vec(12, 30.f)), vn = Make(3, Vec(3)), wn = Make(3, Vec(3));
     const dvector<float> contacts = Elements(kItems, [] {
       std::vector<float> c(4);
-      for (float &x : c) x = Uniform(1.f) > 0.f ? 1.f : 0.f;
+      for (float &x : c) {
+        x = Uniform(1.f) > 0.f ? 1.f : 0.f;
+      }
       return c;
     });
     const dvector<float> feet = Elements(kItems, Vec(12));

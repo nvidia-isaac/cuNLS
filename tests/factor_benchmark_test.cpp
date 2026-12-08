@@ -91,7 +91,9 @@ std::vector<float> Spatial(float w) {
 /** A random 4 x 4 matrix of determinant 1 near a rigid transform. */
 std::vector<float> SL4() {
   std::vector<float> m = Spatial(1.f);
-  for (int i = 0; i < 12; ++i) m[i] += Uniform(0.05f);
+  for (int i = 0; i < 12; ++i) {
+    m[i] += Uniform(0.05f);
+  }
   // Scale the first row to make det = 1 (det is linear in a row).
   const auto det3 = [&](int r0, int r1, int r2, int c0, int c1, int c2) {
     return m[r0 * 4 + c0] * (m[r1 * 4 + c1] * m[r2 * 4 + c2] - m[r1 * 4 + c2] * m[r2 * 4 + c1]) -
@@ -102,11 +104,15 @@ std::vector<float> SL4() {
   for (int c = 0; c < 4; ++c) {
     int cols[3], k = 0;
     for (int j = 0; j < 4; ++j) {
-      if (j != c) cols[k++] = j;
+      if (j != c) {
+        cols[k++] = j;
+      }
     }
     det += ((c % 2) ? -1.f : 1.f) * m[c] * det3(1, 2, 3, cols[0], cols[1], cols[2]);
   }
-  for (int c = 0; c < 4; ++c) m[c] /= det;
+  for (int c = 0; c < 4; ++c) {
+    m[c] /= det;
+  }
   return m;
 }
 
@@ -123,7 +129,9 @@ dvector<float> Elements(int count, const std::function<std::vector<float>()> &ma
 /** Item t's state pointers: states + (t * states_per_item + b) * ambient. */
 dvector<const float *> Pointers(const dvector<float> &states, int ambient, int states_per_item) {
   std::vector<const float *> host(static_cast<size_t>(kItems) * states_per_item);
-  for (size_t i = 0; i < host.size(); ++i) host[i] = states.data() + i * ambient;
+  for (size_t i = 0; i < host.size(); ++i) {
+    host[i] = states.data() + i * ambient;
+  }
   return dvector<const float *>(host);
 }
 
@@ -131,7 +139,9 @@ dvector<const float *> Pointers(const dvector<float> &states, int ambient, int s
 void Bench(const std::string &name, const FactorBatch &batch, const dvector<const float *> &ptrs) {
   CudaStream stream;
   size_t cols = 0;
-  for (size_t s : batch.StateSizes()) cols += s;
+  for (size_t s : batch.StateSizes()) {
+    cols += s;
+  }
   const size_t m = batch.ResidualsSize();
   dvector<float> residuals(static_cast<size_t>(kItems) * m), jacobians(kItems * m * cols);
   cudaEvent_t start, stop;
@@ -146,7 +156,9 @@ void Bench(const std::string &name, const FactorBatch &batch, const dvector<cons
     THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
     float ms = 0.f;
     THROW_ON_CUDA_ERROR(cudaEventElapsedTime(&ms, start, stop));
-    if (rep >= 3) times.push_back(1e3f * ms);
+    if (rep >= 3) {
+      times.push_back(1e3f * ms);
+    }
   }
   std::sort(times.begin(), times.end());
   std::printf("BENCH factor_eval %-28s min_us=%9.1f median_us=%9.1f items=%d%s\n", name.c_str(),
@@ -191,7 +203,9 @@ void BenchPlus(const std::string &name, Batch &batch, const dvector<float> &stat
   CudaStream stream;
   batch.SetNumActiveStates(kItems);
   std::vector<float> host(static_cast<size_t>(kItems) * tangent);
-  for (float &v : host) v = Uniform(0.3f);
+  for (float &v : host) {
+    v = Uniform(0.3f);
+  }
   const dvector<float> delta(host);
   dvector<float> out(states.size());
   cudaEvent_t start, stop;
@@ -205,7 +219,9 @@ void BenchPlus(const std::string &name, Batch &batch, const dvector<float> &stat
     THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
     float ms = 0.f;
     THROW_ON_CUDA_ERROR(cudaEventElapsedTime(&ms, start, stop));
-    if (rep >= 3) times.push_back(1e3f * ms);
+    if (rep >= 3) {
+      times.push_back(1e3f * ms);
+    }
   }
   std::sort(times.begin(), times.end());
   std::printf("BENCH state_plus %-29s min_us=%9.1f median_us=%9.1f items=%d\n", name.c_str(),

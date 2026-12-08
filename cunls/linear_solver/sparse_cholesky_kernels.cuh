@@ -46,7 +46,9 @@ using Task = CholeskyTask;
 template <int kBlock = kThreads>
 __global__ void SupervariableKernel(int n, const int *row_offsets, const int *col_ids, int *flag) {
   const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-  if (i >= n) return;
+  if (i >= n) {
+    return;
+  }
   bool differs = i == 0;
   if (i > 0) {
     const int a = row_offsets[i - 1], b = row_offsets[i], c = row_offsets[i + 1];
@@ -54,11 +56,15 @@ __global__ void SupervariableKernel(int n, const int *row_offsets, const int *co
       differs = true;
     } else {
       bool d = false;
-      for (int k = lane; k < b - a; k += 32) d = d || col_ids[a + k] != col_ids[b + k];
+      for (int k = lane; k < b - a; k += 32) {
+        d = d || col_ids[a + k] != col_ids[b + k];
+      }
       differs = __any_sync(0xffffffffu, d);
     }
   }
-  if (lane == 0) flag[i] = differs;
+  if (lane == 0) {
+    flag[i] = differs;
+  }
 }
 
 /**
@@ -71,7 +77,9 @@ __global__ void AdjacencyKernel(int nb, const int *first_row, const int *row_off
                                 const int *col_ids, const int *supervariable, const int *offsets,
                                 int *count, int *adjacency) {
   const int v = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-  if (v >= nb) return;
+  if (v >= nb) {
+    return;
+  }
   const int r = first_row[v], begin = row_offsets[r], end = row_offsets[r + 1];
   int written = 0;
   for (int base = begin; base < end; base += 32) {
@@ -88,7 +96,9 @@ __global__ void AdjacencyKernel(int nb, const int *first_row, const int *row_off
     }
     written += __popc(mask);
   }
-  if (adjacency == nullptr && lane == 0) count[v] = written;
+  if (adjacency == nullptr && lane == 0) {
+    count[v] = written;
+  }
 }
 
 /**
@@ -102,7 +112,9 @@ __global__ void AssemblyMapKernel(int n, const int *row_offsets, const int *col_
                                   const int *iperm, const int *col_panel, const Panel *panels,
                                   const int *below_rows, Index *dst, int *diagonal_index) {
   const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-  if (i >= n) return;
+  if (i >= n) {
+    return;
+  }
   const int ip = iperm[i];
   for (int e = row_offsets[i] + lane; e < row_offsets[i + 1]; e += 32) {
     const int jp = iperm[col_ids[e]];
@@ -113,7 +125,9 @@ __global__ void AssemblyMapKernel(int n, const int *row_offsets, const int *col_
       const int pos = PanelRowPosition(panel, below_rows, ip);
       d = static_cast<Index>(panel.offset + static_cast<int64_t>(jp - panel.col) * panel.height +
                              pos);
-      if (ip == jp) diagonal_index[ip] = e;
+      if (ip == jp) {
+        diagonal_index[ip] = e;
+      }
     }
     dst[e] = d;
   }
@@ -127,7 +141,9 @@ template <int kBlock = kThreads>
 __global__ void RelmapKernel(int num_runs, const Run *runs, const Panel *panels,
                              const int *below_rows, int *relmap) {
   const int r = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-  if (r >= num_runs) return;
+  if (r >= num_runs) {
+    return;
+  }
   const Run run = runs[r];
   const Panel source = panels[run.source], target = panels[run.target];
   const int *rows = below_rows + source.rows_offset;
@@ -174,7 +190,9 @@ __global__ void DiagonalSlotKernel(int n, const int *diagonal_index, const Index
 template <int kBlock = kThreads>
 __global__ void UnpermuteKernel(int n, const int *perm, const float *in, float *out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[perm[i]] = in[i];
+  if (i < n) {
+    out[perm[i]] = in[i];
+  }
 }
 
 /** One CTA per task: FactorTaskByBlock. */
@@ -201,7 +219,9 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlock)
     FactorKernelByWarp(Args args, const Task *tasks, int count) {
   __shared__ float l_root[kWarpsPerBlock][W * (W + 1)];  // a root's columns of L, per warp
   const int item = blockIdx.x * kWarpsPerBlock + threadIdx.x / 32;
-  if (item >= count) return;  // the whole warp
+  if (item >= count) {
+    return;  // the whole warp
+  }
   cholesky::FactorTaskByWarp<W>(args, tasks[item], l_root[threadIdx.x / 32]);
 }
 
@@ -210,7 +230,9 @@ template <int W>
 __global__ void __launch_bounds__(32 * kWarpsPerBlock)
     UpdateKernelByWarp(Args args, const Task *tasks, int count) {
   const int item = blockIdx.x * kWarpsPerBlock + threadIdx.x / 32;
-  if (item >= count) return;  // the whole warp
+  if (item >= count) {
+    return;  // the whole warp
+  }
   cholesky::UpdateTaskByWarp<W>(args, tasks[item]);
 }
 
@@ -219,7 +241,9 @@ template <int W>
 __global__ void __launch_bounds__(32 * kWarpsPerBlock)
     BackwardKernelByWarp(Args args, const Task *tasks, int count) {
   const int item = blockIdx.x * kWarpsPerBlock + threadIdx.x / 32;
-  if (item >= count) return;  // the whole warp
+  if (item >= count) {
+    return;  // the whole warp
+  }
   cholesky::BackwardTaskByWarp<W>(args, tasks[item]);
 }
 
@@ -230,7 +254,9 @@ __global__ void ScatterKernel(int64_t nnz, const Index *dst, const float *csr_va
   const int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (e < nnz) {
     const Index d = dst[e];
-    if (d >= 0) factor[d] = csr_values[e];
+    if (d >= 0) {
+      factor[d] = csr_values[e];
+    }
   }
 }
 

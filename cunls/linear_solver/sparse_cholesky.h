@@ -251,7 +251,9 @@ inline CholeskyWorkspaceLayout CholeskyLayout(const CholeskyPlan &plan, int64_t 
   l.wide = plan.factor_size > INT32_MAX;
   const bool updated = [&plan] {
     for (const CholeskyPanel &panel : plan.panels) {
-      if (!panel.leaf) return true;
+      if (!panel.leaf) {
+        return true;
+      }
     }
     return false;
   }();

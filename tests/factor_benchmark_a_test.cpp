@@ -101,7 +101,9 @@ std::vector<float> Spatial(float w) {
 /** A random 4 x 4 matrix of determinant 1 near a rigid transform. */
 std::vector<float> SL4() {
   std::vector<float> m = Spatial(1.f);
-  for (int i = 0; i < 12; ++i) m[i] += Uniform(0.05f);
+  for (int i = 0; i < 12; ++i) {
+    m[i] += Uniform(0.05f);
+  }
   // Scale the first row to make det = 1 (det is linear in a row).
   const auto det3 = [&](int r0, int r1, int r2, int c0, int c1, int c2) {
     return m[r0 * 4 + c0] * (m[r1 * 4 + c1] * m[r2 * 4 + c2] - m[r1 * 4 + c2] * m[r2 * 4 + c1]) -
@@ -112,11 +114,15 @@ std::vector<float> SL4() {
   for (int c = 0; c < 4; ++c) {
     int cols[3], k = 0;
     for (int j = 0; j < 4; ++j) {
-      if (j != c) cols[k++] = j;
+      if (j != c) {
+        cols[k++] = j;
+      }
     }
     det += ((c % 2) ? -1.f : 1.f) * m[c] * det3(1, 2, 3, cols[0], cols[1], cols[2]);
   }
-  for (int c = 0; c < 4; ++c) m[c] /= det;
+  for (int c = 0; c < 4; ++c) {
+    m[c] /= det;
+  }
   return m;
 }
 
@@ -124,7 +130,9 @@ std::vector<float> SL4() {
 std::function<std::vector<float>()> RandomVector(int n, float a) {
   return [n, a] {
     std::vector<float> v(n);
-    for (float &x : v) x = Uniform(a);
+    for (float &x : v) {
+      x = Uniform(a);
+    }
     return v;
   };
 }
@@ -170,7 +178,9 @@ void Time(const std::string &name, int items, const std::function<void(cudaStrea
     THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
     float ms = 0.f;
     THROW_ON_CUDA_ERROR(cudaEventElapsedTime(&ms, start, stop));
-    if (rep >= 3) times.push_back(1e3f * ms);
+    if (rep >= 3) {
+      times.push_back(1e3f * ms);
+    }
   }
   std::sort(times.begin(), times.end());
   // m = 0: not a factor evaluation (no output bandwidth to report).
@@ -186,7 +196,9 @@ void Time(const std::string &name, int items, const std::function<void(cudaStrea
 void Bench(const std::string &name, const FactorBatch &batch, const dvector<const float *> &ptrs,
            int items = kItems) {
   size_t cols = 0;
-  for (size_t s : batch.StateSizes()) cols += s;
+  for (size_t s : batch.StateSizes()) {
+    cols += s;
+  }
   const size_t m = batch.ResidualsSize();
   dvector<float> residuals(static_cast<size_t>(items) * m), jacobians(items * m * cols);
   Time(
@@ -277,7 +289,9 @@ void BenchMotionInformation(const std::string &name, int order, int dim) {
       order, 16, dim, [] { return Spatial(1.f); }, &buffers);
   const dvector<float> dt = TimeSteps(kItems), qc = Elements(1, [dim] {
                                                  std::vector<float> q(dim);
-                                                 for (float &x : q) x = 0.5f + Uniform(0.4f);
+                                                 for (float &x : q) {
+                                                   x = 0.5f + Uniform(0.4f);
+                                                 }
                                                  return q;
                                                });
   CudaStream stream;

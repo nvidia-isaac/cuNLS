@@ -70,12 +70,16 @@ bool BlockSparseCholeskySolver::SolveStoredMatrix(cudaStream_t stream, const dve
                                                   dvector<float> &result) {
   if (plan_.Size() == 0) {
     // Empty system, or no successful Initialize (a failed one leaves no plan).
-    if (rhs.empty()) return true;
+    if (rhs.empty()) {
+      return true;
+    }
     LogError("BlockSparseCholeskySolver: Solve without a successful Initialize (rhs size {})",
              rhs.size());
     return false;
   }
-  if (safety_checks_) THROW_ON_KERNEL_ERROR(cholesky_.ResetFailure(stream));
+  if (safety_checks_) {
+    THROW_ON_KERNEL_ERROR(cholesky_.ResetFailure(stream));
+  }
   THROW_ON_KERNEL_ERROR(cholesky_.FactorAndSolve(rhs.data(), result.data(), stream, row_active_));
   if (safety_checks_) {
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(failure_host_.data(), cholesky_.Failure(), sizeof(int),

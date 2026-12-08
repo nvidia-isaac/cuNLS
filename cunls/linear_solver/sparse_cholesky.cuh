@@ -96,7 +96,9 @@ inline KernelFn KernelOf(const CholeskyLaunch &launch) {
 
 template <typename T>
 Status Upload(void *base, size_t offset, const std::vector<T> &host, cudaStream_t stream) {
-  if (host.empty()) return Status::kSuccess;
+  if (host.empty()) {
+    return Status::kSuccess;
+  }
   return Check(cudaMemcpyAsync(static_cast<char *>(base) + offset, host.data(),
                                host.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
@@ -110,7 +112,9 @@ inline size_t AnalysisScratchBytes(const CsrPattern &pattern) {
 inline Status AnalyzeSparseCholeskyBlocks(int n, int num_blocks, const int *block_start,
                                           const int *adjacency_offsets, const int *adjacency,
                                           SparseCholeskyPlan *plan) {
-  if (plan == nullptr || n < 0 || num_blocks < 0) return Status::kInvalidValue;
+  if (plan == nullptr || n < 0 || num_blocks < 0) {
+    return Status::kInvalidValue;
+  }
   if (n > 0 && (block_start == nullptr || adjacency_offsets == nullptr)) {
     return Status::kInvalidValue;
   }
@@ -118,7 +122,9 @@ inline Status AnalyzeSparseCholeskyBlocks(int n, int num_blocks, const int *bloc
     *plan = SparseCholeskyPlan(detail::AnalyzeCholesky(0, {0}, {0}, {}));
     return Status::kSuccess;
   }
-  if (block_start[0] != 0 || block_start[num_blocks] != n) return Status::kInvalidValue;
+  if (block_start[0] != 0 || block_start[num_blocks] != n) {
+    return Status::kInvalidValue;
+  }
   const std::vector<int> start(block_start, block_start + num_blocks + 1);
   const std::vector<int> offsets(adjacency_offsets, adjacency_offsets + num_blocks + 1);
   const std::vector<int> adj(adjacency, adjacency + offsets.back());
@@ -130,11 +136,19 @@ inline Status AnalyzeSparseCholesky(const CsrPattern &pattern, void *scratch, si
                                     cudaStream_t stream, SparseCholeskyPlan *plan) {
   using namespace detail::kernels;
   const int n = pattern.n;
-  if (plan == nullptr || n < 0) return Status::kInvalidValue;
-  if (n == 0) return AnalyzeSparseCholeskyBlocks(0, 0, nullptr, nullptr, nullptr, plan);
-  if (pattern.row_offsets == nullptr || pattern.col_ids == nullptr) return Status::kInvalidValue;
+  if (plan == nullptr || n < 0) {
+    return Status::kInvalidValue;
+  }
+  if (n == 0) {
+    return AnalyzeSparseCholeskyBlocks(0, 0, nullptr, nullptr, nullptr, plan);
+  }
+  if (pattern.row_offsets == nullptr || pattern.col_ids == nullptr) {
+    return Status::kInvalidValue;
+  }
   const detail::AnalysisScratch s = detail::AnalysisLayout(n, pattern.nnz);
-  if (scratch == nullptr || scratch_bytes < s.total) return Status::kWorkspaceTooSmall;
+  if (scratch == nullptr || scratch_bytes < s.total) {
+    return Status::kWorkspaceTooSmall;
+  }
   char *base = static_cast<char *>(scratch);
   int *flag = reinterpret_cast<int *>(base + s.flag);
   int *supervariable = reinterpret_cast<int *>(base + s.supervariable);
@@ -154,7 +168,9 @@ inline Status AnalyzeSparseCholesky(const CsrPattern &pattern, void *scratch, si
       cudaMemcpyAsync(h_flag.data(), flag, n * sizeof(int), cudaMemcpyDeviceToHost, stream));
   CUNLS_KERNELS_CUDA(cudaStreamSynchronize(stream));
   for (int i = 0; i < n; ++i) {
-    if (i > 0 && h_flag[i]) start.push_back(i);
+    if (i > 0 && h_flag[i]) {
+      start.push_back(i);
+    }
     h_supervariable[i] = static_cast<int>(start.size()) - 1;
   }
   const int nb = static_cast<int>(start.size());
@@ -173,7 +189,9 @@ inline Status AnalyzeSparseCholesky(const CsrPattern &pattern, void *scratch, si
   CUNLS_KERNELS_CUDA(
       cudaMemcpyAsync(h_count.data(), count, nb * sizeof(int), cudaMemcpyDeviceToHost, stream));
   CUNLS_KERNELS_CUDA(cudaStreamSynchronize(stream));
-  for (int v = 0; v < nb; ++v) h_offsets.push_back(h_offsets.back() + h_count[v]);
+  for (int v = 0; v < nb; ++v) {
+    h_offsets.push_back(h_offsets.back() + h_count[v]);
+  }
   std::vector<int> h_adjacency(h_offsets.back());
   if (!h_adjacency.empty()) {
     CUNLS_KERNELS_CUDA(cudaMemcpyAsync(offsets, h_offsets.data(), (nb + 1) * sizeof(int),
@@ -197,7 +215,9 @@ inline Status SparseCholesky::Create(const SparseCholeskyPlan &plan_wrapper,
   using namespace detail::kernels;
   using detail::CholeskyPanel;
   const detail::CholeskyPlan &plan = plan_wrapper.Detail();
-  if (out == nullptr || pattern.n != plan.n) return Status::kInvalidValue;
+  if (out == nullptr || pattern.n != plan.n) {
+    return Status::kInvalidValue;
+  }
   const int n = plan.n;
   if (n > 0 && (pattern.row_offsets == nullptr || pattern.col_ids == nullptr)) {
     return Status::kInvalidValue;
@@ -248,7 +268,9 @@ inline Status SparseCholesky::Create(const SparseCholeskyPlan &plan_wrapper,
     int *d_iperm = reinterpret_cast<int *>(a.solution);
     int *d_col_panel = reinterpret_cast<int *>(a.original);
     CUNLS_KERNELS_CUDA(cudaMemsetAsync(diagonal_index, 0xFF, n * sizeof(int), stream));
-    for (int c = 0; c < n; ++c) iperm[plan.perm[c]] = c;
+    for (int c = 0; c < n; ++c) {
+      iperm[plan.perm[c]] = c;
+    }
     for (size_t p = 0; p < np; ++p) {
       const CholeskyPanel &panel = plan.panels[p];
       std::fill(col_panel.begin() + panel.col, col_panel.begin() + panel.col + panel.width,
@@ -290,8 +312,12 @@ inline Status SparseCholesky::Create(const SparseCholeskyPlan &plan_wrapper,
         const_cast<int *>(a.relmap));
     CUNLS_KERNELS_CUDA(cudaPeekAtLastError());
   }
-  if (n > 0) CUNLS_KERNELS_CUDA(cudaMemsetAsync(a.accumulator, 0, n * sizeof(float), stream));
-  if (np > 0) CUNLS_KERNELS_CUDA(cudaMemsetAsync(a.counter, 0, np * sizeof(int), stream));
+  if (n > 0) {
+    CUNLS_KERNELS_CUDA(cudaMemsetAsync(a.accumulator, 0, n * sizeof(float), stream));
+  }
+  if (np > 0) {
+    CUNLS_KERNELS_CUDA(cudaMemsetAsync(a.counter, 0, np * sizeof(int), stream));
+  }
   CUNLS_KERNELS_CUDA(cudaMemsetAsync(a.failure, 0, sizeof(int), stream));
   CUNLS_KERNELS_CUDA(cudaStreamSynchronize(stream));  // the host temporaries go out of scope
   *out = s;
@@ -300,18 +326,26 @@ inline Status SparseCholesky::Create(const SparseCholeskyPlan &plan_wrapper,
 
 inline Status SparseCholesky::Clear(cudaStream_t stream) const {
   const int64_t size = FactorSize();
-  if (size == 0) return Status::kSuccess;
+  if (size == 0) {
+    return Status::kSuccess;
+  }
   return detail::Check(cudaMemsetAsync(arrays_.factor, 0, size * sizeof(float), stream));
 }
 
 inline Status SparseCholesky::ResetFailure(cudaStream_t stream) const {
-  if (arrays_.failure == nullptr) return Status::kInvalidValue;
+  if (arrays_.failure == nullptr) {
+    return Status::kInvalidValue;
+  }
   return detail::Check(cudaMemsetAsync(arrays_.failure, 0, sizeof(int), stream));
 }
 
 inline Status SparseCholesky::Assemble(const float *csr_values, cudaStream_t stream) const {
-  if (nnz_ == 0) return Status::kSuccess;
-  if (csr_values == nullptr) return Status::kInvalidValue;
+  if (nnz_ == 0) {
+    return Status::kSuccess;
+  }
+  if (csr_values == nullptr) {
+    return Status::kInvalidValue;
+  }
   const unsigned grid = detail::GridSize(static_cast<size_t>(nnz_), cholesky::kThreads);
   if (arrays_.entry_map64 != nullptr) {
     detail::kernels::ScatterKernel<<<grid, cholesky::kThreads, 0, stream>>>(
@@ -326,11 +360,17 @@ inline Status SparseCholesky::Assemble(const float *csr_values, cudaStream_t str
 inline Status SparseCholesky::FactorAndSolve(const float *rhs, float *x, cudaStream_t stream,
                                              const int *row_active) const {
   using namespace detail::kernels;
-  if (plan_ == nullptr) return Status::kInvalidValue;
+  if (plan_ == nullptr) {
+    return Status::kInvalidValue;
+  }
   const detail::CholeskyPlan &plan = plan_->Detail();
   const int n = plan.n;
-  if (n == 0) return Status::kSuccess;
-  if (rhs == nullptr || x == nullptr) return Status::kInvalidValue;
+  if (n == 0) {
+    return Status::kSuccess;
+  }
+  if (rhs == nullptr || x == nullptr) {
+    return Status::kInvalidValue;
+  }
   const SparseCholeskyArrays &a = arrays_;
   // The permuted right-hand side, and A's diagonal (zero-pivot test) before any update.
   PermuteKernel<><<<detail::GridSize(n, kThreads), kThreads, 0, stream>>>(

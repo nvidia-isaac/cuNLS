@@ -52,7 +52,9 @@ inline double CopyBandwidthGBs() {
       THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
       float t = 0.f;
       THROW_ON_CUDA_ERROR(cudaEventElapsedTime(&t, start, stop));
-      if (r >= 3) ms.push_back(t);
+      if (r >= 3) {
+        ms.push_back(t);
+      }
     }
     std::sort(ms.begin(), ms.end());
     THROW_ON_CUDA_ERROR(cudaEventDestroy(start));

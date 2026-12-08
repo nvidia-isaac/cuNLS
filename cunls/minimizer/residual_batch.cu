@@ -119,7 +119,9 @@ bool ResidualBatch::ApplyLossToItems(cudaStream_t stream, float *workspace, floa
 
   if (jacobians != nullptr) {
     int num_cols = 0;
-    for (const auto &d : factor_batch_->StateSizes()) num_cols += d;
+    for (const auto &d : factor_batch_->StateSizes()) {
+      num_cols += d;
+    }
     THROW_ON_KERNEL_ERROR(cunls::kernels::loss::WeightJacobians(
         residuals, jacobians, sq_err_ptr, rho, num_residuals, residual_dim, num_cols, stream));
   }
@@ -139,7 +141,9 @@ size_t EvaluateFactorCosts(cudaStream_t stream, const std::vector<ResidualBatch>
                            dvector<float> &buffer) {
   size_t num_costs = 0, max_residuals = 0, max_workspace = 0;
   for (size_t i = 0; i < residual_batches.size(); ++i) {
-    if (state_pointers(i) == nullptr) continue;
+    if (state_pointers(i) == nullptr) {
+      continue;
+    }
     const FactorBatch *factor_batch = residual_batches[i].GetFactorBatch();
     const size_t n = factor_batch->NumActiveFactors();
     num_costs += n;
@@ -154,7 +158,9 @@ size_t EvaluateFactorCosts(cudaStream_t stream, const std::vector<ResidualBatch>
   float *workspace = residuals + max_residuals;
   for (size_t i = 0; i < residual_batches.size(); ++i) {
     float const *const *pointers = state_pointers(i);
-    if (pointers == nullptr) continue;
+    if (pointers == nullptr) {
+      continue;
+    }
     const ResidualBatch &rb = residual_batches[i];
     CheckEvaluate(rb.Evaluate(stream, workspace, residuals, pointers, cost, nullptr), i);
     cost += rb.GetFactorBatch()->NumActiveFactors();

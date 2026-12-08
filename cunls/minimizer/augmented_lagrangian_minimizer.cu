@@ -73,9 +73,15 @@ __device__ inline bool IsIterating(int s) { return s == kRunning || s == kPolish
  */
 __device__ inline int NextStatus(int status, float violation, float tolerance, bool solved_fully,
                                  bool at_cap, bool stalled, bool polish) {
-  if (violation <= tolerance && solved_fully && !at_cap) return kDone;
-  if (stalled) return kStalled;
-  if (polish) return violation <= tolerance ? kPolishing : kRunning;
+  if (violation <= tolerance && solved_fully && !at_cap) {
+    return kDone;
+  }
+  if (stalled) {
+    return kStalled;
+  }
+  if (polish) {
+    return violation <= tolerance ? kPolishing : kRunning;
+  }
   return status;
 }
 
@@ -134,7 +140,9 @@ __global__ void row_kernel(bool inequality, const float *values, size_t num_rows
                            const int *factor_problem, const int *status, const int *inner_reason,
                            const float *penalty, float *multipliers, float *violation) {
   const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (idx >= num_rows_total) return;
+  if (idx >= num_rows_total) {
+    return;
+  }
   const int f = static_cast<int>(idx / rows);
   const int p = factor_problem != nullptr ? factor_problem[f] : 0;
   const bool update = IsIterating(status[p]) && !InnerSolveFailed(inner_reason, p);
@@ -160,9 +168,13 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
                                const int *inner_reason, const float *violation,
                                float *prev_violation, float *penalty, int *status, float *out) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems) return;
+  if (p >= num_problems) {
+    return;
+  }
   float vp = 0.f;
-  for (int c = 0; c < num_constraints; ++c) vp = fmaxf(vp, violation[c * num_problems + p]);
+  for (int c = 0; c < num_constraints; ++c) {
+    vp = fmaxf(vp, violation[c * num_problems + p]);
+  }
   AtomicMaxNonNegative(out + kMaxViolation, vp);
   if (IsIterating(status[p]) && InnerSolveFailed(inner_reason, static_cast<int>(p))) {
     status[p] = kFailed;
@@ -182,7 +194,9 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
   }
   if (IsIterating(status[p])) {
     atomicAdd(out + kNumRunning, 1.f);
-    if (status[p] == kPolishing) atomicAdd(out + kNumPolishing, 1.f);
+    if (status[p] == kPolishing) {
+      atomicAdd(out + kNumPolishing, 1.f);
+    }
   } else if (status[p] == kDone) {
     atomicAdd(out + kNumDone, 1.f);
   } else if (status[p] == kFailed) {
@@ -208,14 +222,18 @@ __global__ void cap_kernel(size_t num_problems, const int *status, int running_c
 __global__ void scatter_penalty_kernel(const float *penalty, const int *factor_problem,
                                        size_t num_factors, float *factor_penalties) {
   const size_t f = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (f >= num_factors) return;
+  if (f >= num_factors) {
+    return;
+  }
   factor_penalties[f] = penalty[factor_problem != nullptr ? factor_problem[f] : 0];
 }
 
 __global__ void decay_penalty_kernel(float *penalty, size_t n, float factor, float floor,
                                      float ceiling) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) penalty[i] = DecayedPenalty(penalty[i], factor, floor, ceiling);
+  if (i < n) {
+    penalty[i] = DecayedPenalty(penalty[i], factor, floor, ceiling);
+  }
 }
 
 void Fill(cudaStream_t stream, dvector<float> &v, float value) {
@@ -234,7 +252,9 @@ using internal::ConstraintBatchState;
  */
 __device__ __forceinline__ long long BoundedIndex(size_t i, int dim, int ambient,
                                                   const int *offsets) {
-  if (offsets == nullptr) return static_cast<long long>(i);
+  if (offsets == nullptr) {
+    return static_cast<long long>(i);
+  }
   const int offset = offsets[i % dim];
   return offset < 0 ? -1 : static_cast<long long>((i / dim) * ambient + offset);
 }
@@ -244,9 +264,13 @@ __global__ void project_kernel(float *x, const int *column_offsets, const float 
                                const float *upper, size_t n, int dim, int ambient,
                                const int *offsets) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= n || column_offsets[i / dim] < 0) return;
+  if (i >= n || column_offsets[i / dim] < 0) {
+    return;
+  }
   const long long k = BoundedIndex(i, dim, ambient, offsets);
-  if (k >= 0) x[k] = ::cunlsdx::manifold::ProjectToBox(x[k], lower[i], upper[i]);
+  if (k >= 0) {
+    x[k] = ::cunlsdx::manifold::ProjectToBox(x[k], lower[i], upper[i]);
+  }
 }
 
 /**
@@ -259,11 +283,17 @@ __global__ void hold_kernel(const float *x, const int *column_offsets, const flo
                             const float *upper, const float *direction, size_t n, int dim,
                             int ambient, const int *offsets, float *mask) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= n) return;
+  if (i >= n) {
+    return;
+  }
   const int column = column_offsets[i / dim];
-  if (column < 0) return;
+  if (column < 0) {
+    return;
+  }
   const long long k = BoundedIndex(i, dim, ambient, offsets);
-  if (k < 0) return;
+  if (k < 0) {
+    return;
+  }
   const int row = column + static_cast<int>(i % dim);
   if (::cunlsdx::manifold::HeldAtBound(x[k], lower[i], upper[i], direction[row])) {
     mask[row] = 0.f;
@@ -279,7 +309,9 @@ __global__ void hold_kernel(const float *x, const int *column_offsets, const flo
 __global__ void hold_outward_kernel(const float *step_mask, float *held, float *extra, int *count,
                                     size_t n) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= n) return;
+  if (i >= n) {
+    return;
+  }
   const bool newly_held = held[i] != 0.f && step_mask[i] == 0.f;
   extra[i] = newly_held ? 0.f : 1.f;
   if (newly_held) {
@@ -309,10 +341,16 @@ float ComputeObjective(cudaStream_t stream, const Problem &problem, dvector<floa
         return constraint ? nullptr : problem.DeviceStatePointers(i);
       },
       scratch);
-  if (d_out.size() < kNumOut) d_out.resize(kNumOut);
-  if (num_costs == 0) return 0.f;
+  if (d_out.size() < kNumOut) {
+    d_out.resize(kNumOut);
+  }
+  if (num_costs == 0) {
+    return 0.f;
+  }
   const size_t num_partials = ReducePartialCount(num_costs);
-  if (partials.size() < num_partials) partials.resize(num_partials);
+  if (partials.size() < num_partials) {
+    partials.resize(num_partials);
+  }
   ReduceSumToDevice(stream, scratch.data(), num_costs, d_out.data(), partials.data());
   float result = 0.f;
   THROW_ON_CUDA_ERROR(
@@ -326,7 +364,9 @@ void ScatterPenalties(cudaStream_t stream, const std::vector<ConstraintBatchStat
                       const dvector<float> &penalty, size_t num_problems) {
   for (size_t c = 0; c < constraints.size(); ++c) {
     const ConstraintBatchState &con = constraints[c];
-    if (con.num_factors == 0) continue;
+    if (con.num_factors == 0) {
+      continue;
+    }
     scatter_penalty_kernel<<<Blocks(con.num_factors), kThreads, 0, stream>>>(
         penalty.data() + c * num_problems,
         con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr, con.num_factors,
@@ -419,7 +459,9 @@ std::vector<ConstraintBatchState> CollectConstraints(
   signature->clear();
   for (size_t i = 0; i < residual_batches.size(); ++i) {
     auto *batch = dynamic_cast<ConstraintFactorBatchBase *>(residual_batches[i].GetFactorBatch());
-    if (batch == nullptr) continue;
+    if (batch == nullptr) {
+      continue;
+    }
     constraints.push_back({i, batch, batch->NumActiveFactors(), {}});
     signature->emplace_back(batch, batch->NumActiveFactors());
   }
@@ -483,7 +525,9 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
                                                     const MinimizerState &state,
                                                     LinearSystem &system, dvector<float> &rhs,
                                                     const dvector<float> *step) {
-  if (rhs.empty()) return false;
+  if (rhs.empty()) {
+    return false;
+  }
   // mask[column] = 0 for the components at a bound that `direction` pushes outward.
   auto mark = [&](const float *direction, dvector<float> &mask) {
     mask.resize(rhs.size());
@@ -492,7 +536,9 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
     for (size_t b : bounded_) {
       const StateBatch *batch = state_batches[b];
       const size_t n = batch->NumActiveStates() * batch->TangentSize();
-      if (n == 0) continue;
+      if (n == 0) {
+        continue;
+      }
       hold_kernel<<<Blocks(n), kThreads, 0, stream>>>(
           state.GetStates()[b].data(), column_offsets_[b].data(), Bounds(batch).LowerBounds(),
           Bounds(batch).UpperBounds(), direction, n, static_cast<int>(batch->TangentSize()),
@@ -510,7 +556,9 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
     // captured into a CUDA graph).
     bound_step_mask_.resize(rhs.size());
     bound_extra_.resize(rhs.size());
-    if (bound_count_.size() < 1) bound_count_.resize(1);
+    if (bound_count_.size() < 1) {
+      bound_count_.resize(1);
+    }
     system.SetMask(&bound_mask_);
     ElementwiseMultiplyInPlace(stream, rhs.data(), bound_mask_.data(), rhs.size());
     return false;
@@ -520,7 +568,9 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
   // projecting that step away would spoil the descent direction. Hold such
   // components too and solve again. In real time exactly
   // max_bound_refinements passes, without the read-back of the count.
-  if (refinements_ >= options_.max_bound_refinements) return false;
+  if (refinements_ >= options_.max_bound_refinements) {
+    return false;
+  }
   ++refinements_;
   mark(step->data(), bound_step_mask_);
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(bound_count_.data(), 0, sizeof(int), stream));
@@ -533,7 +583,9 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
     THROW_ON_CUDA_ERROR(
         cudaMemcpyAsync(&count, bound_count_.data(), sizeof(int), cudaMemcpyDeviceToHost, stream));
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-    if (count == 0) return false;
+    if (count == 0) {
+      return false;
+    }
     LogMessage("Bounds: {} more components held", count);
   }
   // hold_outward_kernel added the newly held components to bound_mask_: the
@@ -548,11 +600,15 @@ void AugmentedLagrangianMinimizer::UpdateBoundedStates(cudaStream_t stream, cons
   const auto &state_batches = problem.GetStateBatches();
   bounded_.clear();
   for (size_t b = 0; b < state_batches.size(); ++b) {
-    if (HasBoxBounds(state_batches[b])) bounded_.push_back(b);
+    if (HasBoxBounds(state_batches[b])) {
+      bounded_.push_back(b);
+    }
   }
   // The setup computes the columns of the current layout, also without bounds (a later call
   // with reuse_structure may bound a state); a reuse call keeps them.
-  if (!recompute && (bounded_.empty() || column_offsets_.size() == state_batches.size())) return;
+  if (!recompute && (bounded_.empty() || column_offsets_.size() == state_batches.size())) {
+    return;
+  }
   problem.CheckSizes();
   column_offsets_.resize(state_batches.size());
   int first_column = 0;
@@ -563,8 +619,12 @@ void AugmentedLagrangianMinimizer::UpdateBoundedStates(cudaStream_t stream, cons
                                      batch->TangentSize());
   }
   // HoldActiveBounds' masks, one entry per free column: a call allocates nothing.
-  for (auto *mask : {&bound_mask_, &bound_step_mask_, &bound_extra_}) mask->resize(first_column);
-  if (bound_count_.size() < 1) bound_count_.resize(1);
+  for (auto *mask : {&bound_mask_, &bound_step_mask_, &bound_extra_}) {
+    mask->resize(first_column);
+  }
+  if (bound_count_.size() < 1) {
+    bound_count_.resize(1);
+  }
 }
 
 void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &problem) {
@@ -575,7 +635,9 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   problem_ = nullptr;  // not set up until the setup below completes
   UpdateBoundedStates(stream, problem, true);
   // The pointer tables of the constraint evaluations (the inner solver prepares its own).
-  if (!constraints_.empty()) problem.PrepareStatePointers(stream);
+  if (!constraints_.empty()) {
+    problem.PrepareStatePointers(stream);
+  }
   num_problems_ = problem.NumProblems();
   for (ConstraintBatchState &con : constraints_) {
     if (num_problems_ > 1 && con.num_factors > 0) {
@@ -595,7 +657,9 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   if (!same_constraints || penalty_.size() != num_slots) {
     penalty_.resize(num_slots);
     Fill(stream, penalty_, options_.initial_penalty);
-    for (ConstraintBatchState &con : constraints_) con.batch->ResetMultipliers(stream);
+    for (ConstraintBatchState &con : constraints_) {
+      con.batch->ResetMultipliers(stream);
+    }
     prev_violation_.resize(num_slots);
     Fill(stream, prev_violation_, INFINITY);
   }
@@ -603,7 +667,9 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   problem_status_.resize(num_problems_);
   at_cap_.resize(num_problems_);
   iteration_cap_.resize(num_problems_);
-  if (d_out_.size() < kNumOut) d_out_.resize(kNumOut);
+  if (d_out_.size() < kNumOut) {
+    d_out_.resize(kNumOut);
+  }
   minimizer_.Initialize(stream, problem);
   signature_ = std::move(signature);
   structure_signature_ = SizeSignature(problem);
@@ -693,7 +759,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     for (size_t b : bounded_) {
       StateBatch *batch = state_batches[b];
       const size_t n = batch->NumActiveStates() * batch->TangentSize();
-      if (n == 0) continue;
+      if (n == 0) {
+        continue;
+      }
       project_kernel<<<Blocks(n), kThreads, 0, stream>>>(
           batch->StateDevicePtr(0), column_offsets_[b].data(), Bounds(batch).LowerBounds(),
           Bounds(batch).UpperBounds(), n, static_cast<int>(batch->TangentSize()),
@@ -726,9 +794,13 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   } else if (!keep_state) {
     Fill(stream, penalty_, options_.initial_penalty);
-    for (ConstraintBatchState &con : constraints_) con.batch->ResetMultipliers(stream);
+    for (ConstraintBatchState &con : constraints_) {
+      con.batch->ResetMultipliers(stream);
+    }
   }
-  if (!(keep_state && options_.base_options.real_time)) Fill(stream, prev_violation_, INFINITY);
+  if (!(keep_state && options_.base_options.real_time)) {
+    Fill(stream, prev_violation_, INFINITY);
+  }
   // Without constraint batches every subproblem is feasible: it starts polishing
   // (its first inner solve is its full solve). A real-time call then has
   // nothing to track (nothing is read back): only its inner solves run.
@@ -748,7 +820,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   if (evaluate_objective) {
     // The objective reads derived data (articulation link poses): match it to the coordinates
     // the caller or the bound projection above wrote (the inner solves refresh on their own).
-    for (StateBatch *batch : state_batches) RefreshDerivedStateData(batch, stream);
+    for (StateBatch *batch : state_batches) {
+      RefreshDerivedStateData(batch, stream);
+    }
   }
   summary.initial_cost = evaluate_objective
                              ? ComputeObjective(stream, problem, scratch_, partials_, d_out_)
@@ -765,7 +839,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   bool any_polishing = feasible;
   for (size_t k = 0; k < options_.max_outer_iterations; ++k) {
     const bool last = k + 1 == options_.max_outer_iterations;
-    if (last) full_solve = true;
+    if (last) {
+      full_solve = true;
+    }
     const size_t running_cap = last ? final_cap : options_.inner_iterations;
     // The call runs as long as its longest per-subproblem cap.
     const size_t cap = any_polishing && !real_time ? std::max(running_cap, final_cap) : running_cap;
@@ -785,7 +861,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     // for the others' sake could move it off the point that was accepted.
     inner_solve.problem_frozen = track ? problem_status_.data() : nullptr;
     inner_solve.constraints_managed = true;
-    if (!bounded_.empty()) inner_solve.restrict_system = restrict_system;
+    if (!bounded_.empty()) {
+      inner_solve.restrict_system = restrict_system;
+    }
     // SetUp() (this call or an earlier one) set the inner solver up.
     inner_solve.reuse_structure = true;
     const MinimizerSummary inner =
@@ -793,12 +871,16 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     summary.inner_iterations += inner.num_iterations;
     summary.outer_iterations = k + 1;
     if (feasible && !real_time) {
-      if (k == 0) summary.initial_cost = inner.initial_cost;
+      if (k == 0) {
+        summary.initial_cost = inner.initial_cost;
+      }
       summary.final_cost = inner.final_cost;
     }
     LogMessage("Outer iteration #{}: {} inner iterations (cap {}), cost {}", k,
                inner.num_iterations, cap, inner.final_cost);
-    if (!track) continue;
+    if (!track) {
+      continue;
+    }
 
     // Constraint values at the new states; then per row the violation and the multiplier, with
     // the penalties the inner solve used (al::UpdateRow); the control step grows them after.
@@ -810,7 +892,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     for (size_t c = 0; c < constraints_.size(); ++c) {
       const ConstraintBatchState &con = constraints_[c];
       const size_t rows = con.num_factors * con.batch->ResidualsSize();
-      if (rows == 0) continue;
+      if (rows == 0) {
+        continue;
+      }
       if (!con.batch->EvaluateConstraint(values_.data() + offset, nullptr,
                                          problem.DeviceStatePointers(con.residual_batch), stream)) {
         throw std::runtime_error("AugmentedLagrangianMinimizer: constraint evaluation failed");
@@ -833,7 +917,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     if (real_time) {
       // No read-back: the budget is fixed; penalties go back to the batches on the device.
-      if (!last) ScatterPenalties(stream, constraints_, penalty_, num_problems_);
+      if (!last) {
+        ScatterPenalties(stream, constraints_, penalty_, num_problems_);
+      }
       continue;
     }
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(out.data(), d_out_.data(), kNumOut * sizeof(float),
@@ -841,7 +927,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
     LogMessage("Outer iteration #{}: max violation {}, {} of {} subproblems running ({} polishing)",
                k, out[kMaxViolation], out[kNumRunning], num_problems_, out[kNumPolishing]);
-    if (out[kNumRunning] == 0.f) break;
+    if (out[kNumRunning] == 0.f) {
+      break;
+    }
     // A feasible subproblem's next inner solve runs to convergence
     // (kPolishing): feasibility after it means stationarity too.
     any_polishing = out[kNumPolishing] > 0.f;
@@ -867,7 +955,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   }
   summary.message = Describe(summary, options_);
   summary.solve_time_ms = elapsed_ms();
-  if (!real_time) LogMessage("{}", summary.message);
+  if (!real_time) {
+    LogMessage("{}", summary.message);
+  }
   return summary;
 }
 

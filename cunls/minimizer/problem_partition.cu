@@ -68,7 +68,9 @@ enum ErrorBits : int { kMixedFactor = 1, kIdOutOfRange = 2, kUnknownPointer = 4 
  * after Problem::SetProblemPartition).
  */
 bool HasPartition(const Problem &problem) {
-  if (problem.NumProblems() <= 1) return false;
+  if (problem.NumProblems() <= 1) {
+    return false;
+  }
   const size_t expected = problem.GetStateBatches().size();
   const size_t actual = problem.StateProblemIds().size();
   if (actual != expected) {
@@ -90,8 +92,12 @@ __device__ void SegmentedAdd(float *out, int key, float v) {
   const int lane = threadIdx.x & 31;
   const int key0 = __shfl_sync(kFull, key, 0);
   if (__all_sync(kFull, key == key0) && key0 >= 0) {
-    for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down_sync(kFull, v, offset);
-    if (lane == 0) atomicAdd(out + key0, v);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v += __shfl_down_sync(kFull, v, offset);
+    }
+    if (lane == 0) {
+      atomicAdd(out + key0, v);
+    }
   } else if (key >= 0) {
     atomicAdd(out + key, v);
   }
@@ -101,7 +107,9 @@ __global__ void factor_problem_kernel(float *const *pointers, size_t num_items, 
                                       const BatchView *batches, int num_batches, int num_problems,
                                       int *factor_problem, int *error) {
   const size_t f = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (f >= num_items) return;
+  if (f >= num_items) {
+    return;
+  }
   int problem = -1;
   for (size_t k = 0; k < slots; ++k) {
     const float *p = pointers[f * slots + k];
@@ -117,7 +125,9 @@ __global__ void factor_problem_kernel(float *const *pointers, size_t num_items, 
       atomicOr(error, kUnknownPointer);
       continue;
     }
-    if (id < 0 || id >= num_problems) atomicOr(error, kIdOutOfRange);
+    if (id < 0 || id >= num_problems) {
+      atomicOr(error, kIdOutOfRange);
+    }
     if (problem == -1) {
       problem = id;
     } else if (id != problem) {
@@ -130,12 +140,20 @@ __global__ void factor_problem_kernel(float *const *pointers, size_t num_items, 
 __global__ void row_problem_kernel(const int *column_offsets, const int *ids, size_t num_states,
                                    int tangent, int num_problems, int *row_problem, int *error) {
   const size_t s = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (s >= num_states) return;
+  if (s >= num_states) {
+    return;
+  }
   const int column = column_offsets[s];
-  if (column < 0) return;  // constant state: no rows
+  if (column < 0) {
+    return;  // constant state: no rows
+  }
   const int id = ids != nullptr ? ids[s] : 0;
-  if (id < 0 || id >= num_problems) atomicOr(error, kIdOutOfRange);
-  for (int t = 0; t < tangent; ++t) row_problem[column + t] = id;
+  if (id < 0 || id >= num_problems) {
+    atomicOr(error, kIdOutOfRange);
+  }
+  for (int t = 0; t < tangent; ++t) {
+    row_problem[column + t] = id;
+  }
 }
 
 __global__ void accumulate_by_key_kernel(const int *keys, const float *x, const float *y,
@@ -146,7 +164,9 @@ __global__ void accumulate_by_key_kernel(const int *keys, const float *x, const 
   if (i < n) {
     key = keys[i];
     v = x[i] * (y != nullptr ? y[i] : x[i]);
-    if (w != nullptr) v *= w[i];
+    if (w != nullptr) {
+      v *= w[i];
+    }
   }
   SegmentedAdd(out, key, v);
 }
@@ -165,19 +185,25 @@ __global__ void accumulate_costs_kernel(const int *keys, const float *costs, siz
 __global__ void scale_rows_single_kernel(const float *per_problem, const float *in, size_t n,
                                          float *out) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) out[i] = per_problem[0] * in[i];
+  if (i < n) {
+    out[i] = per_problem[0] * in[i];
+  }
 }
 
 __global__ void scale_rows_kernel(const int *keys, const float *per_problem, const float *in,
                                   size_t n, float *out) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) out[i] = per_problem[keys[i]] * in[i];
+  if (i < n) {
+    out[i] = per_problem[keys[i]] * in[i];
+  }
 }
 
 __global__ void copy_accepted_kernel(const float *from, float *to, const int *ids,
                                      const int *accept, size_t ambient, size_t n) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n && accept[ids != nullptr ? ids[i / ambient] : 0]) to[i] = from[i];
+  if (i < n && accept[ids != nullptr ? ids[i / ambient] : 0]) {
+    to[i] = from[i];
+  }
 }
 
 /**
@@ -192,7 +218,9 @@ __device__ void AddToTotals(size_t num_problems, float cost, int active, float *
     return;
   }
   atomicAdd(out, cost);
-  if (active) atomicAdd(out + 1, 1.f);
+  if (active) {
+    atomicAdd(out + 1, 1.f);
+  }
 }
 
 /**
@@ -207,7 +235,9 @@ __device__ void AddBlockToTotals(size_t num_problems, bool counted, float cost, 
                                  float *out) {
   if (num_problems <= kThreads) {
     // One block: per-subproblem atomics are cheaper than the block sum.
-    if (counted) AddToTotals(num_problems, cost, active, out);
+    if (counted) {
+      AddToTotals(num_problems, cost, active, out);
+    }
     return;
   }
   __shared__ float costs[kThreads / 32], counts[kThreads / 32];
@@ -230,7 +260,9 @@ __device__ void AddBlockToTotals(size_t num_problems, bool counted, float cost, 
       total_active += counts[w];
     }
     atomicAdd(out, total);
-    if (total_active > 0.f) atomicAdd(out + 1, total_active);
+    if (total_active > 0.f) {
+      atomicAdd(out + 1, total_active);
+    }
   }
 }
 
@@ -276,7 +308,9 @@ __global__ void line_search_kernel(size_t num_problems, const float *cost, const
                                    const int *active, float *step_scale, int *shortened,
                                    float *count) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems) return;
+  if (p >= num_problems) {
+    return;
+  }
   // Written so that a NaN new cost is shortened too.
   if (active[p] && !(new_cost[p] < cost[p])) {
     step_scale[p] = 0.5f;
@@ -313,7 +347,9 @@ __global__ void step_control_kernel(StepControlParams params, size_t num_problem
     accept[p] = take;
     my_cost = s.cost;
     my_active = s.active;
-    if (num_problems == 1) out[2] = static_cast<float>(take);
+    if (num_problems == 1) {
+      out[2] = static_cast<float>(take);
+    }
   }
   AddBlockToTotals(num_problems, p < num_problems, my_cost, my_active, out);
 }
@@ -322,7 +358,9 @@ __global__ void step_control_kernel(StepControlParams params, size_t num_problem
 __global__ void at_cap_kernel(size_t num_problems, const int *active, const int *termination,
                               int *out) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems) return;
+  if (p >= num_problems) {
+    return;
+  }
   out[p] = active[p] != 0 || termination[p] == static_cast<int>(TerminationReason::MaxIterations);
 }
 
@@ -330,14 +368,18 @@ __global__ void at_cap_kernel(size_t num_problems, const int *active, const int 
 __global__ void active_rows_kernel(size_t num_rows, const int *row_problem, const int *active,
                                    int *row_active) {
   const size_t r = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (r < num_rows) row_active[r] = active[row_problem[r]];
+  if (r < num_rows) {
+    row_active[r] = active[row_problem[r]];
+  }
 }
 
 /** Still-active subproblems hit the iteration cap; counts per reason. */
 __global__ void finish_termination_kernel(size_t num_problems, StateArrays states,
                                           unsigned int *counts) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p >= num_problems) return;
+  if (p >= num_problems) {
+    return;
+  }
   cunlsdx::step::State s = states.Load(p);
   cunlsdx::step::Finish(s);
   states.Store(p, s);
@@ -368,7 +410,9 @@ void LaunchFactorProblem(cudaStream_t stream, const Problem &problem, size_t i,
                          float *const *pointers, const BatchView *views, int num_views,
                          int *factor_problem, int *error) {
   const size_t n = problem.GetResidualBatches()[i].GetFactorBatch()->NumActiveFactors();
-  if (n == 0) return;
+  if (n == 0) {
+    return;
+  }
   factor_problem_kernel<<<Blocks(n), kThreads, 0, stream>>>(
       pointers, n, problem.NumStatePointers(i) / n, views, num_views,
       static_cast<int>(problem.NumProblems()), factor_problem, error);
@@ -381,7 +425,9 @@ void ComputeFactorProblemIds(cudaStream_t stream, const Problem &problem,
                              size_t residual_batch_index, int *factor_problem) {
   const size_t n =
       problem.GetResidualBatches()[residual_batch_index].GetFactorBatch()->NumActiveFactors();
-  if (n == 0) return;
+  if (n == 0) {
+    return;
+  }
   if (!HasPartition(problem)) {
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(factor_problem, 0, n * sizeof(int), stream));
     return;
@@ -419,10 +465,13 @@ void ProblemPartition::Build(cudaStream_t stream, const Problem &problem,
 
   const auto &residual_batches = problem.GetResidualBatches();
   num_factor_items_ = 0;
-  for (const auto &rb : residual_batches)
+  for (const auto &rb : residual_batches) {
     num_factor_items_ += rb.GetFactorBatch()->NumActiveFactors();
+  }
   num_rows_ = num_rows;
-  for (auto *v : {&cost_, &new_cost_, &step_squared_, &step_scale_}) v->resize(num_problems_);
+  for (auto *v : {&cost_, &new_cost_, &step_squared_, &step_scale_}) {
+    v->resize(num_problems_);
+  }
   for (auto *v : {&active_, &rejected_, &reject_, &converged_, &outcome_, &accept_, &shortened_,
                   &termination_, &iterations_}) {
     v->resize(num_problems_);
@@ -431,12 +480,16 @@ void ProblemPartition::Build(cudaStream_t stream, const Problem &problem,
   if (num_problems_ == 1) {
     const size_t partials =
         std::max(ReducePartialCount(num_factor_items_), ReducePartialCount(num_rows_));
-    if (partials_.size() < partials) partials_.resize(partials);
+    if (partials_.size() < partials) {
+      partials_.resize(partials);
+    }
   }
   // Without a partition (one subproblem) every state belongs to subproblem 0,
   // and every per-subproblem operation has a direct path: no maps to build or
   // validate. A partition must have one id array per state batch.
-  if (!HasPartition(problem)) return;
+  if (!HasPartition(problem)) {
+    return;
+  }
 
   error_.resize(1);
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(error_.data(), 0, sizeof(int), stream));
@@ -463,7 +516,9 @@ void ProblemPartition::Build(cudaStream_t stream, const Problem &problem,
   for (size_t b = 0; b < state_batches.size(); ++b) {
     const StateBatch *batch = state_batches[b];
     const size_t count = batch->NumActiveStates();
-    if (count == 0) continue;
+    if (count == 0) {
+      continue;
+    }
     ComputeStateColumnOffsets(stream, first_column, batch, column_offsets_);
     row_problem_kernel<<<Blocks(count), kThreads, 0, stream>>>(
         column_offsets_.data(), ids[b], count, static_cast<int>(batch->TangentSize()), num_problems,
@@ -516,12 +571,16 @@ void ProblemPartition::SumFactorCosts(cudaStream_t stream, const float *factor_c
       return;
     }
     const size_t partials = ReducePartialCount(num_factor_items_);
-    if (partials_.size() < partials) partials_.resize(partials);
+    if (partials_.size() < partials) {
+      partials_.resize(partials);
+    }
     ReduceSumToDevice(stream, factor_costs, num_factor_items_, costs, partials_.data());
     return;
   }
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(costs, 0, num_problems_ * sizeof(float), stream));
-  if (num_factor_items_ == 0) return;
+  if (num_factor_items_ == 0) {
+    return;
+  }
   accumulate_costs_kernel<<<Blocks(num_factor_items_), kThreads, 0, stream>>>(
       factor_problem_.data(), factor_costs, num_factor_items_, costs);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
@@ -536,7 +595,9 @@ void ProblemPartition::SumRows(cudaStream_t stream, const float *x, const float 
   if (num_problems_ == 1) {
     // One subproblem: the deterministic reductions of a plain dot product.
     const size_t partials = ReducePartialCount(num_rows_);
-    if (partials_.size() < partials) partials_.resize(partials);
+    if (partials_.size() < partials) {
+      partials_.resize(partials);
+    }
     if (w != nullptr) {
       WeightedDotProductToDevice(stream, x, w, y != nullptr ? y : x, num_rows_, out,
                                  partials_.data());
@@ -553,7 +614,9 @@ void ProblemPartition::SumRows(cudaStream_t stream, const float *x, const float 
 
 void ProblemPartition::ScaleRows(cudaStream_t stream, const float *per_problem, const float *in,
                                  float *out) const {
-  if (num_rows_ == 0) return;
+  if (num_rows_ == 0) {
+    return;
+  }
   if (num_problems_ == 1) {
     scale_rows_single_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(per_problem, in, num_rows_,
                                                                          out);
@@ -571,7 +634,9 @@ void ProblemPartition::CopyAccepted(cudaStream_t stream, const Problem &problem,
   const auto &ids = problem.StateProblemIds();
   for (size_t b = 0; b < state_batches.size(); ++b) {
     const size_t n = from.GetStates()[b].size();
-    if (n == 0) continue;
+    if (n == 0) {
+      continue;
+    }
     copy_accepted_kernel<<<Blocks(n), kThreads, 0, stream>>>(
         from.GetStates()[b].data(), to.GetStates()[b].data(),
         ids.size() == state_batches.size() ? ids[b] : nullptr, accept_.data(),
@@ -582,7 +647,9 @@ void ProblemPartition::CopyAccepted(cudaStream_t stream, const Problem &problem,
 
 void ProblemPartition::InitStepControl(cudaStream_t stream, float cost_tolerance, const int *frozen,
                                        float *d_out) {
-  if (num_problems_ > 1) THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out, 0, 2 * sizeof(float), stream));
+  if (num_problems_ > 1) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out, 0, 2 * sizeof(float), stream));
+  }
   init_control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
       {cost_.data(), active_.data(), rejected_.data(), outcome_.data(), termination_.data(),
        iterations_.data()},
@@ -592,7 +659,9 @@ void ProblemPartition::InitStepControl(cudaStream_t stream, float cost_tolerance
 
 void ProblemPartition::StepControl(cudaStream_t stream, const StepControlParams &params,
                                    float *d_out) {
-  if (num_problems_ > 1) THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out, 0, 2 * sizeof(float), stream));
+  if (num_problems_ > 1) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_out, 0, 2 * sizeof(float), stream));
+  }
   step_control_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
       params, num_problems_,
       {cost_.data(), active_.data(), rejected_.data(), outcome_.data(), termination_.data(),
@@ -605,7 +674,9 @@ void ProblemPartition::StepControl(cudaStream_t stream, const StepControlParams 
 namespace {
 __global__ void fill_int_kernel(size_t n, int value, int *out) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) out[i] = value;
+  if (i < n) {
+    out[i] = value;
+  }
 }
 }  // namespace
 
@@ -635,7 +706,9 @@ void ProblemPartition::AtCap(cudaStream_t stream, int *out) const {
 }
 
 void ProblemPartition::ActiveRows(cudaStream_t stream, int *row_active) const {
-  if (num_rows_ == 0) return;
+  if (num_rows_ == 0) {
+    return;
+  }
   active_rows_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(num_rows_, row_problem_.data(),
                                                                  active_.data(), row_active);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
