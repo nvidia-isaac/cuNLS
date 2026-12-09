@@ -24,14 +24,15 @@ import numpy as np
 import torch
 
 from .. import _pycunls_core as _core
-from ._lie import mm, se3_hat, so3_hat
+from ._lie import mm, se2_hat, se3_hat, sim2_hat, sim3_hat, so2_hat, so3_hat
 
 
 class StateType:
     """A built-in state manifold: ambient storage ``shape`` per state, ``tangent`` size, and
     the operations the PyTorch front end needs (first-order ``x ⊞ δ`` for Jacobians, the
     projection of ambient cotangents to the tangent space and the lift of tangent gradients
-    back, the identity element). Use :data:`SE3`, :data:`SO3` or :func:`Vector`."""
+    back, the identity element). Use :data:`SO2`, :data:`SE2`, :data:`Sim2`, :data:`SO3`,
+    :data:`SE3`, :data:`Sim3` or :func:`Vector`."""
 
     name: str = ""
     shape: Tuple[int, ...] = ()
@@ -153,6 +154,41 @@ class _SE3Type(StateType):
         return _core.SE3StateBatch, {}
 
 
+class _MatrixGroupType(StateType):
+    """A matrix Lie group stored as its ``n x n`` matrix, right perturbation ``x Exp(δ)``:
+    ``x ⊞ δ = x + x hat(δ)`` to first order."""
+
+    def __init__(self, name: str, n: int, tangent: int, hat, core_class):
+        self.name, self.shape, self.tangent = name, (n, n), tangent
+        self._hat, self._core = hat, core_class
+
+    def identity(self, count, device):
+        return torch.eye(self.shape[0], device=device).repeat(count, 1, 1)
+
+    def plus(self, x, d):
+        return x + mm(x, self._hat(d))
+
+    def to_tangent(self, x, g):
+        return _vee(mm(x.transpose(-1, -2), g), self._hat, self.tangent)
+
+    def to_ambient(self, x, g):
+        """P (PᵀP)⁻¹ g with P δ = x hat(δ): the Gram matrix of the generators at x."""
+        basis = torch.eye(self.tangent, dtype=x.dtype, device=x.device)
+        columns = [mm(x, self._hat(e.expand(x.shape[0], -1))) for e in basis]    # P e_i
+        gram = torch.stack([self.to_tangent(x, c) for c in columns], -1)         # PᵀP
+        coeffs = torch.linalg.solve(gram, g)
+        return mm(x, self._hat(coeffs))
+
+    def _core_class(self):
+        return self._core, {}
+
+
+def _vee(M: torch.Tensor, hat, tangent: int) -> torch.Tensor:
+    """⟨M, hat(e_i)⟩ for every tangent direction i (the transpose of δ -> hat(δ))."""
+    basis = torch.eye(tangent, dtype=M.dtype, device=M.device)
+    return torch.stack([(M * hat(e)).sum((-1, -2)) for e in basis], -1)
+
+
 def quaternion_multiply(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Hamilton product of quaternions (x, y, z, w), batched."""
     ax, ay, az, aw = a.unbind(-1)
@@ -246,6 +282,16 @@ class Articulation(StateType):
 SE3: StateType = _SE3Type()
 #: SO(3) rotations, ``[3, 3]``, tangent ω (right perturbation).
 SO3: StateType = _SO3Type()
+#: SO(2) rotations, ``[2, 2]``, tangent θ (right perturbation).
+SO2: StateType = _MatrixGroupType("SO2", 2, 1, so2_hat, _core.SO2StateBatch)
+#: SE(2) poses, ``[3, 3]`` [R t; 0 0 1], tangent [v_x, v_y, θ] (translation first; right
+#: perturbation).
+SE2: StateType = _MatrixGroupType("SE2", 3, 3, se2_hat, _core.SE2StateBatch)
+#: Sim(2) similarities, ``[3, 3]`` [R t; 0 0 1/s], tangent [u_x, u_y, θ, λ = log s] (right
+#: perturbation).
+Sim2: StateType = _MatrixGroupType("Sim2", 3, 4, sim2_hat, _core.Similarity2StateBatch)
+#: Sim(3) similarities, ``[4, 4]`` [R t; 0 1/s], tangent [ω, u, λ = log s] (right perturbation).
+Sim3: StateType = _MatrixGroupType("Sim3", 4, 7, sim3_hat, _core.Similarity3StateBatch)
 
 
 def Vector(dim: int) -> StateType:

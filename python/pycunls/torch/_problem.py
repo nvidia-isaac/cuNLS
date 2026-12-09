@@ -30,6 +30,7 @@ segments of its problems.
 from __future__ import annotations
 
 import dataclasses
+import difflib
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -199,7 +200,8 @@ class Problem:
     def add_state(self, kind: StateType, count: Any, *, init: Any = None, fixed: Any = None,
                   bounds: Optional[Tuple[Any, Any]] = None, name: Optional[str] = None
                   ) -> States:
-        """Adds ``count`` states of ``kind`` (:data:`SE3`, :data:`SO3`, :func:`Vector`) per
+        """Adds ``count`` states of ``kind`` (:func:`Vector`, :data:`SO2`, :data:`SE2`,
+        :data:`Sim2`, :data:`SO3`, :data:`SE3`, :data:`Sim3`, :class:`Articulation`) per
         instance and returns them, to connect factors to (``x[:-1]``, ``x[1:]``, ``x[0]``, ...)
         and to read the solution (``sol[x]``).
 
@@ -604,6 +606,14 @@ def _data_names(factor, data: Dict[str, Any], method: str) -> Tuple[str, ...]:
     unknown = [k for k in data if k not in expected]
     if missing or unknown:
         owner = type(factor).__name__
+        base = getattr(factor, "base", None)
+        names = list(base.slots) + list(base.data) if base is not None else []
+        hints = [f"{k!r} -> {close[0]!r}" for k in missing
+                 for close in [difflib.get_close_matches(k, names, n=1)] if close]
+        if hints:              # a hybrid's misspelled state or data argument
+            raise TypeError(f"{owner}.residual: arguments {missing} are not states or data of "
+                            f"{base!r} (states {list(base.slots)}, data {list(base.data)}). "
+                            f"Fix: rename them ({', '.join(hints)}).")
         raise TypeError(f"Problem.{method}: {owner} takes the data {list(expected)}"
                         + (f"; missing {missing}" if missing else "")
                         + (f"; unknown {unknown}" if unknown else "")

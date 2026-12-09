@@ -68,15 +68,18 @@ class Linearizer:
         reverse = spec.mode == "reverse"
 
         def residual(states: List[torch.Tensor], data: List[torch.Tensor]) -> torch.Tensor:
-            return factor.residual(*states, *data)
+            return factor.forward(*states, *data)
 
         def linearize(states: List[torch.Tensor], data: List[torch.Tensor],
                       basis: List[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
             """(r [n, m], J [n, m, read columns]): J by AD of r(x ⊞ δ) at δ = 0."""
             def f(*deltas):
                 moved = [s.plus(x, d) for s, x, d in zip(slots, states, deltas)]
-                return factor.residual(*moved, *data)
+                return factor.forward(*moved, *data)
 
+            if not slots:                         # reads data only: no Jacobian columns
+                r = f()
+                return r, r.new_zeros(r.shape + (0,))
             zeros = [x.new_zeros(x.shape[0], s.tangent) for s, x in zip(slots, states)]
             if reverse:                           # one VJP per row (items are independent)
                 r, vjp = torch.func.vjp(f, *zeros)
@@ -148,7 +151,7 @@ class _CallSite:
         self.pad = torch.arange(self.m, device=device) % n if self.m > n else None
         if self.pad is not None:
             self.ids = self.ids[self.pad]
-        self.columns = torch.as_tensor(spec.read_columns, device=device)
+        self.columns = torch.as_tensor(spec.read_columns, dtype=torch.long, device=device)
 
     def run(self, batch: "TorchFactorBatch") -> None:
         """Evaluates on the current stream: the built-in base (if any), then the PyTorch part."""
@@ -166,22 +169,23 @@ class _CallSite:
             if m > n:
                 out[n:] = out[:m - n]
         data = [batch.data[i].index_select(0, self.ids) for i in spec.data]
-        r0, r1 = spec.rows
         if self.jac is None:
-            r = batch.linearizer.residual(self.states, data)[:n]
-            if batch.base is None:
-                self.res.copy_(r)
-            else:
-                self.res[:, r0:r1] += r
-            return
-        r, J = batch.linearizer.linearize(self.states, data, batch.linearizer.basis(m, batch.device))
-        r, J = r[:n], J[:n]
+            r, J = batch.linearizer.residual(self.states, data)[:n], None
+        else:
+            r, J = batch.linearizer.linearize(self.states, data,
+                                              batch.linearizer.basis(m, batch.device))
+            r, J = r[:n], J[:n]
         if batch.base is None:
             self.res.copy_(r)
-            self.jac.copy_(J)
-        else:
-            self.res[:, r0:r1] += r
-            self.jac[:, r0:r1, :].index_add_(2, self.columns, J)
+            if J is not None:
+                self.jac.copy_(J)
+            return
+        c = 0                     # a hybrid: add the correction to the parts it corrects
+        for r0, r1 in spec.ranges:
+            self.res[:, r0:r1] += r[:, c:c + r1 - r0]
+            if J is not None:
+                self.jac[:, r0:r1, :].index_add_(2, self.columns, J[:, c:c + r1 - r0])
+            c += r1 - r0
 
 
 class TorchFactorBatch(_core.CustomFactorBatch):

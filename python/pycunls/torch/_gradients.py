@@ -26,7 +26,7 @@ dL/dθ = -λᵀ ∂(∇F)/∂θ, the derivative of one scalar per factor:
 It covers the residuals' values, their Jacobians (a JVP along λ), the weights and the robust
 loss (ρ' varies through ρ''): exact up to the Gauss-Newton H of λ. PyTorch evaluates r and Jλ
 for PyTorch factors and built-ins with a reference residual; the C++ factor evaluates them for
-the rest (a hybrid's base rows, built-ins whose weights only are differentiated)."""
+the rest (a hybrid's built-in residual parts, built-ins whose weights only are differentiated)."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from ._evaluation import bucket, compiled
+from ._factors import add_parts, take_parts
 from ._structure import FactorBlock, Structure
 
 _GradFn = Callable[..., Tuple[torch.Tensor, ...]]
@@ -188,9 +189,9 @@ class GradientMap:
 
     def _constraint(self, structure: Structure, block: FactorBlock, bp: _BlockPlan,
                     rbar: torch.Tensor, lambdas: List[torch.Tensor]):
-        r0, r1 = block.spec.rows if block.module is not None else (0, rbar.shape[1])
+        ranges = block.spec.ranges if block.module is not None else [(0, rbar.shape[1])]
         states, _ = _residual_inputs(structure, block, lambdas)
-        rbar = rbar[:, r0:r1].contiguous()
+        rbar = take_parts(rbar, ranges).contiguous()
         fn = self._function((block.set.ident(), bp.needed, "constraint"),
                             lambda: _values_fn(block, bp))
         g_params, *g_data = fn(bp.named, states, block.data, rbar)
@@ -247,12 +248,12 @@ def _objective_fn(block: FactorBlock, structure: Structure, bp: _BlockPlan, robu
     residual = _residual_fn(block) if bp.torch_residual else None
     if block.module is not None:
         kinds = [block.spec.slots[k] for k in block.spec.reads]
-        r0, r1 = block.spec.rows
+        ranges = block.spec.ranges
     else:
         kinds = block.set.factor.reference_kinds(
             [structure.states[structure.slot_index(block, k)].kind
              for k in range(len(block.set.slots))])
-        r0 = r1 = None
+        ranges = None
     hybrid = bp.cpp_jacobians and residual is not None      # C++ rows + PyTorch rows
 
     def fn(params, states, data, w, lam, r_cpp, jl_cpp, rho, valid):
@@ -267,12 +268,14 @@ def _objective_fn(block: FactorBlock, structure: Structure, bp: _BlockPlan, robu
                                     args)
 
                 zeros = tuple(x.new_zeros(x.shape[0], kd.tangent) for kd, x in zip(kinds, states))
-                c, jl = torch.func.jvp(moved, zeros, tuple(lam))
-                if hybrid:      # the C++ values at θ₀ plus what PyTorch changes in its rows
-                    R = torch.cat([r_cpp[:, :r0], r_cpp[:, r0:r1] + (c - c.detach()),
-                                   r_cpp[:, r1:]], -1)
-                    JL = torch.cat([jl_cpp[:, :r0], jl_cpp[:, r0:r1] + (jl - jl.detach()),
-                                    jl_cpp[:, r1:]], -1)
+                if zeros:
+                    c, jl = torch.func.jvp(moved, zeros, tuple(lam))
+                else:                             # reads data only: J λ = 0
+                    c = moved()
+                    jl = torch.zeros_like(c)
+                if hybrid:      # the C++ values at θ₀ plus what PyTorch changes in its parts
+                    R = add_parts(r_cpp, c - c.detach(), ranges)
+                    JL = add_parts(jl_cpp, jl - jl.detach(), ranges)
                 else:
                     R, JL = c, jl
             else:

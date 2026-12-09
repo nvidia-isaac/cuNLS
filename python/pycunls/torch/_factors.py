@@ -15,8 +15,9 @@
 
 """Factors written in PyTorch (:class:`Factor`), built-in factors (:class:`Builtin` and the
 common ones by name: :class:`SE3Prior`, :class:`SE3Between`, :class:`VectorPrior`,
-:class:`VectorBetween`), and what the rest of the front end reads about a factor
-(:class:`FactorSpec`)."""
+:class:`VectorBetween`, :class:`Quadrotor`, ...), the corrections a hybrid factor adds to a
+built-in's residual parts (:class:`Correction`), and what the rest of the front end reads about
+a factor (:class:`FactorSpec`)."""
 
 from __future__ import annotations
 
@@ -27,7 +28,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from .. import _pycunls_core as _core
-from ._lie import mm, se3_hat, se3_inverse, se3_log, so3_log
+from ._lie import (mm, se2_inverse, se2_log, se3_hat, se3_inverse, se3_log, sim2_inverse, sim2_log,
+                   sim3_inverse, sim3_log, so2_log, so3_log)
 from ._states import StateType
 
 
@@ -44,6 +46,84 @@ class Data:
 
     def __repr__(self) -> str:
         return f"pt.Data{self.shape}"
+
+
+class Correction:
+    """What a hybrid :class:`Factor` adds to its built-in base's residual, by residual part.
+
+    Every built-in names the parts of its residual; its ``Correction`` (a frozen dataclass, e.g.
+    :class:`QuadrotorCorrection` = ``pt.Quadrotor.Correction``) has one field per part, ``None``
+    by default. A hybrid's ``residual`` returns one, setting the parts it corrects to ``[n, size]``
+    tensors::
+
+        return pt.Quadrotor.Correction(velocity=-dt[:, None] * acceleration)
+
+    A misspelled part is an unknown keyword (``TypeError``; type checkers flag it in the
+    editor); the type and the shapes are checked when the factor is first set up."""
+
+    @classmethod
+    def parts(cls) -> List[Tuple[str, Optional[int]]]:
+        """(name, size) of every residual part, in residual order (size None: the whole
+        residual)."""
+        return [(f.name, f.metadata["size"]) for f in dataclasses.fields(cls)]
+
+    def given(self) -> List[str]:
+        """The names of the parts this correction sets."""
+        return [name for name, _ in self.parts() if getattr(self, name) is not None]
+
+    def flat(self) -> torch.Tensor:
+        """The parts it sets, concatenated in residual order: ``[n, total size]``."""
+        return torch.cat([getattr(self, name) for name in self.given()], -1)
+
+
+def part(size: Optional[int] = None):
+    """A residual part of ``size`` rows (None: the whole residual) in a :class:`Correction`."""
+    return dataclasses.field(default=None, metadata={"size": size})
+
+
+@dataclasses.dataclass(frozen=True)
+class ResidualCorrection(Correction):
+    """The correction of a built-in whose residual is one part: ``residual`` ``[n, m]``."""
+    residual: Optional[torch.Tensor] = part()
+
+
+@dataclasses.dataclass(frozen=True)
+class SE3Correction(Correction):
+    """The correction of an SE(3) prior or between residual, Log(...) = [ω, v]."""
+    rotation: Optional[torch.Tensor] = part(3)
+    translation: Optional[torch.Tensor] = part(3)
+
+
+@dataclasses.dataclass(frozen=True)
+class SE2Correction(Correction):
+    """The correction of an SE(2) prior or between residual, Log(...) = [v_x, v_y, θ]."""
+    translation: Optional[torch.Tensor] = part(2)
+    rotation: Optional[torch.Tensor] = part(1)
+
+
+@dataclasses.dataclass(frozen=True)
+class Sim2Correction(Correction):
+    """The correction of a Sim(2) prior or between residual, Log(...) = [u_x, u_y, θ, λ]."""
+    translation: Optional[torch.Tensor] = part(2)
+    rotation: Optional[torch.Tensor] = part(1)
+    scale: Optional[torch.Tensor] = part(1)
+
+
+@dataclasses.dataclass(frozen=True)
+class Sim3Correction(Correction):
+    """The correction of a Sim(3) prior or between residual, Log(...) = [ω, u, λ]."""
+    rotation: Optional[torch.Tensor] = part(3)
+    translation: Optional[torch.Tensor] = part(3)
+    scale: Optional[torch.Tensor] = part(1)
+
+
+@dataclasses.dataclass(frozen=True)
+class QuadrotorCorrection(Correction):
+    """The correction of the quadrotor dynamics residual: ``pose`` (Log of the pose error,
+    [ω, v]), ``velocity`` (world velocity), ``rate`` (body rates)."""
+    pose: Optional[torch.Tensor] = part(6)
+    velocity: Optional[torch.Tensor] = part(3)
+    rate: Optional[torch.Tensor] = part(3)
 
 
 class Factor(torch.nn.Module):
@@ -65,22 +145,28 @@ class Factor(torch.nn.Module):
     Write per-item matrix products with :func:`mm` / :func:`mv`, not ``@``.
 
     **Hybrid factors.** With ``base`` (a :class:`Builtin`), the factor's residual is the built-in
-    batch's (evaluated by its C++ kernel) plus this module's ``residual`` added to the rows
-    ``rows`` (a slice). The correction's state parameters are named after ``base.slots`` and read
-    only those slots; only the correction is differentiated by PyTorch::
+    one (its C++ kernel, analytic Jacobians) plus what ``residual`` returns: the base's
+    :class:`Correction`, by residual part. ``residual`` reads the base's states and data by
+    name (any subset, in the base's order); only the correction is differentiated by
+    PyTorch::
 
-        class LearnedDrag(pt.Factor):
-            base = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=("T0", "v0", "w0", "f", "T1",
-                              "v1", "w1"), data=("dt",), parameters=quad)
-            rows = slice(6, 9)                      # the velocity rows
+        class LearnedQuadrotor(pt.Factor):
+            def __init__(self, params):
+                super().__init__(base=pt.Quadrotor(params))
+                self.net = mlp()
 
-            def residual(self, v0, w0, f, dt):      # reads v0, w0, f
-                return -dt[:, None] * self.net(torch.cat([v0, w0, f], -1))
+            def residual(self, v0, w0, f, dt):              # pt.Quadrotor's names
+                a = self.net(torch.cat([v0, w0, f], -1))
+                return pt.Quadrotor.Correction(velocity=-dt[:, None] * a)
     """
 
     jacobian: str = "auto"
     base: Optional["Builtin"] = None
-    rows: Optional[slice] = None
+
+    def __init__(self, base: Optional["Builtin"] = None):
+        super().__init__()
+        if base is not None:
+            self.base = base
 
     def residual(self, *args) -> torch.Tensor:  # pragma: no cover - abstract
         raise NotImplementedError(f"{type(self).__name__}: implement residual().")
@@ -101,8 +187,10 @@ class Factor(torch.nn.Module):
         return {name: hint.shape for name, hint in hints.items() if isinstance(hint, Data)}
 
     def forward(self, *args) -> torch.Tensor:
-        """Same as :meth:`residual` (so ``torch.func.functional_call`` can call it)."""
-        return self.residual(*args)
+        """:meth:`residual` as one tensor (a hybrid's correction: its parts concatenated in
+        residual order); what the solver and ``torch.func.functional_call`` call."""
+        out = self.residual(*args)
+        return out if self.base is None else out.flat()
 
 
 class Builtin:
@@ -119,6 +207,8 @@ class Builtin:
         cls: The ``pycunls`` factor batch class.
         slots: A name for each of its state slots (a hybrid's correction reads them by name).
         data: Names for the data arrays its constructor takes, in order.
+        correction: The :class:`Correction` naming its residual parts, for hybrids (default:
+            :class:`ResidualCorrection`, one part ``residual``).
         **kwargs: Other constructor arguments (e.g. ``parameters``). Two built-ins are the same
             factor (one factor set in a batch, one setup) when their class, names and these
             objects are: create a built-in with such arguments once, not per forward pass.
@@ -126,9 +216,14 @@ class Builtin:
 
     #: Data arrays of integers (indices, e.g. a link per factor): int32, never differentiated.
     int_data: Tuple[str, ...] = ()
+    #: What a hybrid factor on this built-in returns: its residual parts (see :class:`Factor`).
+    Correction: type = ResidualCorrection
 
-    def __init__(self, cls, slots: Sequence[str], data: Sequence[str] = (), **kwargs):
+    def __init__(self, cls, slots: Sequence[str], data: Sequence[str] = (),
+                 correction: Optional[type] = None, **kwargs):
         self.cls, self.slots, self.data, self.kwargs = cls, tuple(slots), tuple(data), kwargs
+        if correction is not None:
+            self.Correction = correction
 
     def data_names(self) -> Tuple[str, ...]:
         return self.data
@@ -174,6 +269,8 @@ class Builtin:
 class SE3Prior(Builtin):
     """Pulls an SE(3) pose to ``target`` (``[4, 4]``): r = Log(target⁻¹ pose), [ω, v]."""
 
+    Correction = SE3Correction
+
     def __init__(self):
         super().__init__(_core.SE3PriorFactorBatch, slots=("pose",), data=("target",))
 
@@ -185,11 +282,81 @@ class SE3Between(Builtin):
     """Relates SE(3) poses a and b by ``delta`` (``[4, 4]``, the inverse relative pose
     b⁻¹ a): r = Log(delta a⁻¹ b)."""
 
+    Correction = SE3Correction
+
     def __init__(self):
         super().__init__(_core.SE3BetweenFactorBatch, slots=("a", "b"), data=("delta",))
 
     def item_shapes(self, slots):
         return {"delta": (4, 4)}
+
+
+class _GroupPrior(Builtin):
+    """Pulls a group state to ``target`` (its matrix): r = Log(target⁻¹ x)."""
+    core: Any = None
+    matrix: Tuple[int, ...] = ()
+
+    def __init__(self):
+        super().__init__(self.core, slots=("x",), data=("target",))
+
+    def item_shapes(self, slots):
+        return {"target": self.matrix}
+
+
+class _GroupBetween(Builtin):
+    """Relates group states a and b by ``delta`` (the inverse relative transform b⁻¹ a):
+    r = Log(delta a⁻¹ b)."""
+    core: Any = None
+    matrix: Tuple[int, ...] = ()
+
+    def __init__(self):
+        super().__init__(self.core, slots=("a", "b"), data=("delta",))
+
+    def item_shapes(self, slots):
+        return {"delta": self.matrix}
+
+
+class SO2Prior(_GroupPrior):
+    """Pulls an SO(2) rotation to ``target`` (``[2, 2]``): r = Log(targetᵀ R) (an angle)."""
+    core, matrix = _core.SO2PriorFactorBatch, (2, 2)
+
+
+class SO2Between(_GroupBetween):
+    """Relates SO(2) rotations a and b by ``delta`` (``[2, 2]``, bᵀ a): r = Log(aᵀ b delta)."""
+    core, matrix = _core.SO2BetweenFactorBatch, (2, 2)
+
+
+class SE2Prior(_GroupPrior):
+    """Pulls an SE(2) pose to ``target`` (``[3, 3]``): r = Log(target⁻¹ T), [v_x, v_y, θ]."""
+    core, matrix, Correction = _core.SE2PriorFactorBatch, (3, 3), SE2Correction
+
+
+class SE2Between(_GroupBetween):
+    """Relates SE(2) poses a and b by ``delta`` (``[3, 3]``, b⁻¹ a): r = Log(delta a⁻¹ b)."""
+    core, matrix, Correction = _core.SE2BetweenFactorBatch, (3, 3), SE2Correction
+
+
+class Sim2Prior(_GroupPrior):
+    """Pulls a Sim(2) state to ``target`` (``[3, 3]``): r = Log(target⁻¹ S), [u_x, u_y, θ,
+    λ]."""
+    core, matrix, Correction = _core.Similarity2PriorFactorBatch, (3, 3), Sim2Correction
+
+
+class Sim2Between(_GroupBetween):
+    """Relates Sim(2) states a and b by ``delta`` (``[3, 3]``, b⁻¹ a):
+    r = Log(delta a⁻¹ b)."""
+    core, matrix, Correction = _core.Similarity2BetweenFactorBatch, (3, 3), Sim2Correction
+
+
+class Sim3Prior(_GroupPrior):
+    """Pulls a Sim(3) state to ``target`` (``[4, 4]``): r = Log(target⁻¹ S), [ω, u, λ]."""
+    core, matrix, Correction = _core.Similarity3PriorFactorBatch, (4, 4), Sim3Correction
+
+
+class Sim3Between(_GroupBetween):
+    """Relates Sim(3) states a and b by ``delta`` (``[4, 4]``, b⁻¹ a):
+    r = Log(delta a⁻¹ b)."""
+    core, matrix, Correction = _core.Similarity3BetweenFactorBatch, (4, 4), Sim3Correction
 
 
 class VectorPrior(Builtin):
@@ -435,14 +602,35 @@ class VectorBetween(Builtin):
         return {"delta": slots[0].shape}
 
 
+class Quadrotor(Builtin):
+    """Quadrotor rigid-body dynamics (``pycunls.QuadrotorFactorBatch``, one Euler step of
+    ``dt``): states ``T0, v0, w0, f, T1, v1, w1`` (pose, world velocity, body rates, the four
+    rotor thrusts, then the next pose, velocity and rates); residual parts ``pose`` (6),
+    ``velocity`` (3), ``rate`` (3).
+
+    Args:
+        parameters: ``pycunls.QuadrotorParameters`` (create it once: built-ins with the same
+            parameters object share one setup)."""
+
+    Correction = QuadrotorCorrection
+
+    def __init__(self, parameters):
+        super().__init__(_core.QuadrotorFactorBatch, slots=("T0", "v0", "w0", "f", "T1", "v1",
+                                                            "w1"),
+                         data=("dt",), parameters=parameters)
+
+    def item_shapes(self, slots):
+        return {"dt": ()}
+
+
 @dataclasses.dataclass
 class FactorSpec:
     """What the front end needs to know about one factor batch: its slots, which slots and data
-    arrays its PyTorch residual reads, which rows it writes, and its AD mode."""
+    arrays its PyTorch residual reads, which parts of the residual it writes, and its AD mode."""
     slots: List[StateType]          # the state type of every slot
     reads: List[int]                # slots the PyTorch residual reads (all, without a base)
     data: List[int]                 # data arrays the PyTorch residual reads, in its order
-    rows: Tuple[int, int]           # rows [r0, r1) the PyTorch residual writes
+    ranges: List[Tuple[int, int]]   # residual ranges [r0, r1) the PyTorch residual writes, in order
     residual_size: int
     mode: str                       # "forward" or "reverse"
 
@@ -453,6 +641,26 @@ class FactorSpec:
         for s in self.slots:
             offsets.append(offsets[-1] + s.tangent)
         return [c for k in self.reads for c in range(offsets[k], offsets[k + 1])]
+
+    @property
+    def width(self) -> int:
+        """The number of residual entries the PyTorch residual writes."""
+        return sum(r1 - r0 for r0, r1 in self.ranges)
+
+
+def add_parts(full: torch.Tensor, part: torch.Tensor, ranges: List[Tuple[int, int]]):
+    """``full`` [n, size] (or [n, size, ...]) plus ``part`` [n, width] placed at ``ranges``
+    (out of place)."""
+    pieces, at, c = [], 0, 0
+    for r0, r1 in ranges:
+        pieces += [full[:, at:r0], full[:, r0:r1] + part[:, c:c + r1 - r0]]
+        at, c = r1, c + r1 - r0
+    return torch.cat(pieces + [full[:, at:]], 1)
+
+
+def take_parts(full: torch.Tensor, ranges: List[Tuple[int, int]]) -> torch.Tensor:
+    """The entries of ``full`` [n, size] at ``ranges``: [n, width]."""
+    return torch.cat([full[:, r0:r1] for r0, r1 in ranges], 1)
 
 
 def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequence[str],
@@ -488,28 +696,58 @@ def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequen
         args = ([slot_types[k].identity(1, device) for k in read_slots]
                 + [data[i][:1] for i in data_read])
         out = factor.residual(*args)
-    if out.dim() != 2 or out.shape[0] != 1:
-        raise TypeError(f"{owner}.residual must return [n, m] (got shape {tuple(out.shape)} for "
-                        "n = 1).")
-    m = int(out.shape[1])
     if factor.base is not None:
-        rows = factor.rows if factor.rows is not None else slice(0, base_residual_size)
-        r0, r1, _ = rows.indices(base_residual_size)
-        if r1 - r0 != m:
-            raise TypeError(f"{owner}: the correction returns {m} rows but rows={rows} selects "
-                            f"{r1 - r0} of the base's {base_residual_size}.")
-        size = base_residual_size
+        ranges, size = _correction_ranges(owner, factor.base, out, base_residual_size)
     else:
-        r0, r1, size = 0, m, m
-    spec = FactorSpec(list(slot_types), read_slots, data_read, (r0, r1), size, "forward")
+        if not isinstance(out, torch.Tensor) or out.dim() != 2 or out.shape[0] != 1:
+            got = tuple(out.shape) if isinstance(out, torch.Tensor) else type(out).__name__
+            raise TypeError(f"{owner}.residual must return [n, m] (got {got} for n = 1).")
+        size = int(out.shape[1])
+        ranges = [(0, size)]
+    spec = FactorSpec(list(slot_types), read_slots, data_read, ranges, size, "forward")
     mode = factor.jacobian
     if mode == "auto":
-        mode = "reverse" if (r1 - r0) < len(spec.read_columns) else "forward"
+        mode = "reverse" if spec.width < len(spec.read_columns) else "forward"
     if mode not in ("forward", "reverse"):
         raise ValueError(f"{owner}.jacobian must be 'auto', 'forward' or 'reverse' (got "
                          f"{mode!r}).")
     spec.mode = mode
     return spec
+
+
+def _correction_ranges(owner: str, base: Builtin, out: Any, size: int):
+    """(residual ranges the correction ``out`` (one item) writes, merged where adjacent; the
+    base's residual size), after checking its type and shapes."""
+    expected = base.Correction
+    if not isinstance(out, expected):
+        raise TypeError(f"{owner}.residual: returned {type(out).__name__}, expected "
+                        f"{expected.__name__} (the parts of {base!r}: "
+                        f"{[n for n, _ in expected.parts()]}). Fix: return "
+                        f"{expected.__name__}(<part>=<[n, size] tensor>, ...).")
+    parts = expected.parts()
+    sizes = [size if s is None else s for _, s in parts]
+    if sum(sizes) != size:
+        raise TypeError(f"{owner}: {expected.__name__} has parts {parts} ({sum(sizes)} entries) "
+                        f"but {base!r} has {size} residual entries. Fix: give the built-in the "
+                        "correction that names its residual parts.")
+    given = out.given()
+    if not given:
+        raise TypeError(f"{owner}.residual: the {expected.__name__} sets no part. Fix: set at "
+                        f"least one of {[n for n, _ in parts]}.")
+    ranges, at = [], 0
+    for (name, _), n in zip(parts, sizes):
+        value = getattr(out, name)
+        if value is not None:
+            if not isinstance(value, torch.Tensor) or tuple(value.shape) != (1, n):
+                got = tuple(value.shape) if isinstance(value, torch.Tensor) else type(value)
+                raise TypeError(f"{owner}.residual: {expected.__name__}.{name} must be [n, {n}] "
+                                f"(got {got} for n = 1).")
+            if ranges and ranges[-1][1] == at:
+                ranges[-1] = (ranges[-1][0], at + n)
+            else:
+                ranges.append((at, at + n))
+        at += n
+    return ranges, size
 
 
 def _annotations(fn: Callable) -> Dict[str, Any]:
@@ -530,6 +768,14 @@ REFERENCE_RESIDUALS: Dict[str, Callable[..., torch.Tensor]] = {
     "SE3BetweenFactorBatch": lambda A, B, D: se3_log(mm(D, mm(se3_inverse(A), B))),
     "SO3PriorFactorBatch": lambda R, Z: so3_log(mm(Z.transpose(-1, -2), R)),
     "SO3BetweenFactorBatch": lambda A, B, D: so3_log(mm(mm(A.transpose(-1, -2), B), D)),
+    "SO2PriorFactorBatch": lambda R, Z: so2_log(mm(Z.transpose(-1, -2), R)),
+    "SO2BetweenFactorBatch": lambda A, B, D: so2_log(mm(mm(A.transpose(-1, -2), B), D)),
+    "SE2PriorFactorBatch": lambda X, Z: se2_log(mm(se2_inverse(Z), X)),
+    "SE2BetweenFactorBatch": lambda A, B, D: se2_log(mm(D, mm(se2_inverse(A), B))),
+    "Similarity2PriorFactorBatch": lambda X, Z: sim2_log(mm(sim2_inverse(Z), X)),
+    "Similarity2BetweenFactorBatch": lambda A, B, D: sim2_log(mm(D, mm(sim2_inverse(A), B))),
+    "Similarity3PriorFactorBatch": lambda X, Z: sim3_log(mm(sim3_inverse(Z), X)),
+    "Similarity3BetweenFactorBatch": lambda A, B, D: sim3_log(mm(D, mm(sim3_inverse(A), B))),
     "PointToPointFactorBatch": lambda T, p, q: p - _transform(T, q),
     "PointToPlaneFactorBatch": lambda T, p, q, n: (n * (p - _transform(T, q))).sum(-1, True),
     "ReprojectionFactorBatch": lambda T, P, z: _project(T, P) - z,

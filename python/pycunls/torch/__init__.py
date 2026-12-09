@@ -50,18 +50,35 @@ problem was built from (factor data, fixed states' values) and the factors' para
 implicit differentiation at the solution (one extra linear solve).
 """
 
-from ._factors import (Builtin, Data, Factor, LinkOrientation, LinkPose, LinkPosition, PnP,
-                       PointToPlane, PointToPoint, Posture, Reprojection, SE3Between, SE3Prior,
-                       SO3Between, SO3Prior, VectorBetween, VectorPrior)
-from ._lie import mm, mv, se3_exp, se3_hat, se3_inverse, se3_log, so3_exp, so3_hat, so3_log
+from ._factors import (Builtin, Correction, Data, Factor, LinkOrientation, LinkPose,
+                       LinkPosition, PnP, PointToPlane, PointToPoint, Posture, Quadrotor,
+                       QuadrotorCorrection, Reprojection, ResidualCorrection, SE2Between,
+                       SE2Correction, SE2Prior, SE3Between, SE3Correction, SE3Prior,
+                       Sim2Between, Sim2Correction, Sim2Prior, Sim3Between, Sim3Correction,
+                       Sim3Prior, SO2Between, SO2Prior, SO3Between, SO3Prior, VectorBetween,
+                       VectorPrior, part)
+from ._lie import (mm, mv, se2_exp, se2_hat, se2_inverse, se2_log, se3_exp, se3_hat, se3_inverse,
+                   se3_log, sim2_exp, sim2_hat, sim2_inverse, sim2_log, sim3_exp, sim3_hat,
+                   sim3_inverse, sim3_log, so2_exp, so2_hat, so2_log, so3_exp, so3_hat, so3_log)
 from ._problem import Problem
 from ._solver import Solution, Solver
-from ._states import SE3, SO3, Articulation, States, StateType, Vector
+from ._states import SE2, SE3, SO2, SO3, Articulation, Sim2, Sim3, States, StateType, Vector
 
 __all__ = [
-    "Problem", "Solver", "Solution", "Factor", "Data", "Builtin", "SE3Prior", "SE3Between",
-    "SO3Prior", "SO3Between", "VectorPrior", "VectorBetween", "PointToPoint", "PointToPlane", "Reprojection", "PnP",
-    "LinkPosition", "LinkOrientation", "LinkPose", "Posture", "States", "StateType", "SE3",
-    "SO3", "Vector", "Articulation", "mm", "mv", "so3_hat", "so3_exp", "so3_log",
-    "se3_hat", "se3_exp", "se3_log", "se3_inverse",
+    "Problem", "Solver", "Solution", "Factor", "Data", "Builtin",
+    # states
+    "States", "StateType", "Vector", "SO2", "SE2", "Sim2", "SO3", "SE3", "Sim3", "Articulation",
+    # built-in factors
+    "VectorPrior", "VectorBetween", "SO2Prior", "SO2Between", "SE2Prior", "SE2Between",
+    "Sim2Prior", "Sim2Between", "SO3Prior", "SO3Between", "SE3Prior", "SE3Between", "Sim3Prior",
+    "Sim3Between", "PointToPoint", "PointToPlane", "Reprojection", "PnP", "Quadrotor",
+    "LinkPosition", "LinkOrientation", "LinkPose", "Posture",
+    # hybrid corrections
+    "Correction", "part", "ResidualCorrection", "SE2Correction", "Sim2Correction",
+    "SE3Correction", "Sim3Correction", "QuadrotorCorrection",
+    # Lie maps
+    "mm", "mv", "so2_hat", "so2_exp", "so2_log", "se2_hat", "se2_exp", "se2_log", "se2_inverse",
+    "sim2_hat", "sim2_exp", "sim2_log", "sim2_inverse", "so3_hat", "so3_exp", "so3_log",
+    "se3_hat", "se3_exp", "se3_log", "se3_inverse", "sim3_hat", "sim3_exp", "sim3_log",
+    "sim3_inverse",
 ]

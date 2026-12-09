@@ -6,8 +6,8 @@ learning the inputs of factors see learned_registration.py).
 Every drone of a batch plans N thrust commands to reach its goal with cuNLS (one subproblem per
 drone). The planner's dynamics have no air drag and a small learned MLP correction of the
 acceleration, as one of two factors (--dynamics):
-  hybrid   cuNLS's QuadrotorFactorBatch (C++, analytic) plus the MLP in PyTorch on its velocity
-           rows: only the MLP is differentiated by PyTorch;
+  hybrid   pt.Quadrotor (cuNLS's C++ dynamics, analytic Jacobians) plus the MLP in PyTorch as a
+           correction of its velocity part: only the MLP is differentiated by PyTorch;
   torch    the whole model written as a pycunls.torch.Factor (a user-defined factor).
 The "real" drones (a differentiable PyTorch simulator) have drag. Training minimizes the real
 distance to the goal after executing the plan: gradients flow from the simulator through the MPC
@@ -31,7 +31,6 @@ import pycunls.torch as pt
 MASS, INERTIA, ARM, TORQUE, G = 1.0, (0.01, 0.01, 0.02), 0.17, 0.016, 9.81
 DRAG_LINEAR, DRAG_QUADRATIC = 0.8, 0.5        # the real drones' drag (the planner has none)
 DT, HOVER = 0.05, MASS * G / 4
-SLOTS = ("T0", "v0", "w0", "f", "T1", "v1", "w1")
 
 
 def parameters() -> pycunls.QuadrotorParameters:
@@ -51,19 +50,20 @@ def mlp(hidden: int) -> torch.nn.Module:
     return net
 
 
+QUADROTOR = pt.Quadrotor(parameters())     # one parameters object: one setup for all solves
+
+
 class HybridQuadrotor(pt.Factor):
-    """QuadrotorFactorBatch (C++, analytic) + a learned acceleration on the velocity rows:
-    r_v = v1 - v0 - dt (a_nominal + a_learned)."""
-    base = pt.Builtin(pycunls.QuadrotorFactorBatch, slots=SLOTS, data=("dt",),
-                      parameters=parameters())
-    rows = slice(6, 9)
+    """The quadrotor dynamics (C++, analytic Jacobians) plus a learned acceleration on its
+    velocity part: r_v = v1 - v0 - dt (a_nominal + a_learned)."""
 
     def __init__(self, hidden: int = 64):
-        super().__init__()
+        super().__init__(base=QUADROTOR)
         self.net = mlp(hidden)
 
-    def residual(self, v0, w0, f, dt):
-        return -dt[:, None] * self.net(torch.cat([v0, w0, f / (MASS * G)], -1))
+    def residual(self, v0, w0, f, dt):                 # pt.Quadrotor's states and data
+        a = self.net(torch.cat([v0, w0, f / (MASS * G)], -1))
+        return pt.Quadrotor.Correction(velocity=-dt[:, None] * a)
 
 
 class TorchQuadrotor(pt.Factor):

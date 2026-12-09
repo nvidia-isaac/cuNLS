@@ -3,6 +3,10 @@
 """pycunls.torch: problems built from tensors, PyTorch factors, and the differentiable Solver
 (batches of one structure and of different structures)."""
 
+import dataclasses
+import inspect
+from typing import Optional
+
 import numpy as np
 import pytest
 
@@ -12,6 +16,8 @@ if not torch.cuda.is_available():  # pragma: no cover
 
 import pycunls  # noqa: E402
 import pycunls.torch as pt  # noqa: E402
+from pycunls.torch import part  # noqa: E402
+
 
 @pytest.fixture(autouse=True)
 def _seeded():
@@ -376,17 +382,29 @@ def test_se3_target_gradient_matches_finite_differences():
 # ------------------------------------------------------------------------------------------------
 
 
+@dataclasses.dataclass(frozen=True)
+class XYZCorrection(pt.Correction):
+    """VectorBetween3's residual a - b - delta, one part per axis."""
+    x: Optional[torch.Tensor] = part(1)
+    y: Optional[torch.Tensor] = part(1)
+    z: Optional[torch.Tensor] = part(1)
+
+
+BETWEEN3 = pt.Builtin(pycunls.VectorBetweenFactorBatch, slots=("a", "b"), data=("delta",),
+                      correction=XYZCorrection)
+
+
 class Spring(pt.Factor):
-    """VectorBetween (built-in) + (b·w)² on row 0, read from slot b only."""
-    base = pt.Builtin(pycunls.VectorBetweenFactorBatch, slots=("a", "b"), data=("delta",))
-    rows = slice(0, 1)
+    """VectorBetween (built-in) + (b·w)² on x and its square on z (two separate parts), read
+    from slot b only."""
 
     def __init__(self):
-        super().__init__()
-        self.w = torch.nn.Parameter(torch.tensor([0.3, -0.2]))
+        super().__init__(base=BETWEEN3)
+        self.w = torch.nn.Parameter(torch.tensor([0.3, -0.2, 0.1]))
 
     def residual(self, b):
-        return (b * self.w).sum(-1, keepdim=True) ** 2
+        s = (b * self.w).sum(-1, keepdim=True) ** 2
+        return XYZCorrection(x=s, z=s * s)
 
 
 class SpringTorch(pt.Factor):
@@ -396,20 +414,22 @@ class SpringTorch(pt.Factor):
         super().__init__()
         self.w = w
 
-    def residual(self, a: pt.Vector(2), b: pt.Vector(2), delta):
+    def residual(self, a: pt.Vector(3), b: pt.Vector(3), delta):
         r = a - b - delta
-        return torch.cat([r[:, :1] + (b * self.w).sum(-1, keepdim=True) ** 2, r[:, 1:]], -1)
+        s = (b * self.w).sum(-1, keepdim=True) ** 2
+        return torch.cat([r[:, :1] + s, r[:, 1:2], r[:, 2:] + s * s], -1)
 
 
 def spring_loss(factor, record=True):
-    """Zero residual at the solution (2 equations, 2 unknowns): exact gradients."""
+    """Zero residual at the solution (3 equations, 3 unknowns): exact gradients."""
     solver = pt.Solver(record=record, **CONVERGED)
-    W = torch.tensor([0.8, -1.3], device="cuda")
+    W = torch.tensor([0.8, -1.3, 0.4], device="cuda")
 
     def loss():
         p = pt.Problem()
-        x = p.add_state(pt.Vector(2), 2, init=torch.tensor([[0.5, 1.0], [0.0, 0.0]]), fixed=0)
-        p.add_factor(factor, x[0], x[1], delta=torch.tensor([[1.0, -0.5]]))
+        x = p.add_state(pt.Vector(3), 2, init=torch.tensor([[0.5, 1.0, -0.5], [0.0, 0.0, 0.0]]),
+                        fixed=0)
+        p.add_factor(factor, x[0], x[1], delta=torch.tensor([[1.0, -0.5, 0.3]]))
         return (solver(p)[x][1] * W).sum()
 
     return loss
@@ -421,7 +441,7 @@ def test_hybrid_factor_gradients_match_finite_differences(record):
     loss = spring_loss(factor, record)
     loss().backward()
     g = factor.w.grad.clone()
-    for k in range(2):
+    for k in range(3):
         with torch.no_grad():
             factor.w[k] += 1e-2
         lp = loss().item()
@@ -439,6 +459,48 @@ def test_hybrid_factor_equals_the_same_factor_in_pytorch():
     spring_loss(hybrid)().backward()
     spring_loss(full)().backward()
     assert torch.allclose(hybrid.w.grad, full.w.grad, atol=1e-5)
+
+
+class _Wrong(pt.Factor):
+    def __init__(self, returns):
+        super().__init__(base=BETWEEN3)
+        self.returns = returns
+
+    def residual(self, b):
+        return self.returns(b)
+
+
+@pytest.mark.parametrize("returns, message", [
+    (lambda b: b[:, :1], "returned Tensor, expected XYZCorrection"),
+    (lambda b: pt.ResidualCorrection(residual=b), "returned ResidualCorrection"),
+    (lambda b: XYZCorrection(x=b), r"XYZCorrection.x must be \[n, 1\]"),
+    (lambda b: XYZCorrection(), "sets no part"),
+])
+def test_hybrid_correction_errors_name_the_parts(returns, message):
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(3), 2)
+    p.add_factor(_Wrong(returns).cuda(), x[0], x[1], delta=torch.zeros(1, 3))
+    with pytest.raises(TypeError, match=message):
+        pt.Solver(iterations=1)(p)
+
+
+def test_hybrid_correction_misspelled_part_is_a_type_error():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'velocty'"):
+        pt.Quadrotor.Correction(velocty=torch.zeros(1, 3))
+
+
+def test_hybrid_misspelled_argument_suggests_the_name():
+    class Typo(pt.Factor):
+        def __init__(self):
+            super().__init__(base=BETWEEN3)
+
+        def residual(self, bb):
+            return XYZCorrection(x=bb[:, :1])
+
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(3), 2)
+    with pytest.raises(TypeError, match=r"'bb' -> 'b'"):
+        p.add_factor(Typo(), x[0], x[1], delta=torch.zeros(1, 3))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -509,6 +571,152 @@ def test_equality_constraint_matches_kkt():
 
 
 # ------------------------------------------------------------------------------------------------
+# Lie groups: SO(2), SE(2), Sim(2), Sim(3) states and their priors / betweens
+# ------------------------------------------------------------------------------------------------
+
+#: name -> (state type, exp, log, inverse, hat, tangent size, prior, between)
+GROUPS = {
+    "SO2": (pt.SO2, pt.so2_exp, 1, pt.so2_log, lambda R: R.transpose(-1, -2), pt.so2_hat,
+            pt.SO2Prior, pt.SO2Between),
+    "SE2": (pt.SE2, pt.se2_exp, 3, pt.se2_log, pt.se2_inverse, pt.se2_hat, pt.SE2Prior,
+            pt.SE2Between),
+    "Sim2": (pt.Sim2, pt.sim2_exp, 4, pt.sim2_log, pt.sim2_inverse, pt.sim2_hat, pt.Sim2Prior,
+             pt.Sim2Between),
+    "SO3": (pt.SO3, pt.so3_exp, 3, pt.so3_log, lambda R: R.transpose(-1, -2), pt.so3_hat,
+            pt.SO3Prior, pt.SO3Between),
+    "SE3": (pt.SE3, pt.se3_exp, 6, pt.se3_log, pt.se3_inverse, pt.se3_hat, pt.SE3Prior,
+            pt.SE3Between),
+    "Sim3": (pt.Sim3, pt.sim3_exp, 7, pt.sim3_log, pt.sim3_inverse, pt.sim3_hat, pt.Sim3Prior,
+             pt.Sim3Between),
+}
+NEW_GROUPS = ["SO2", "SE2", "Sim2", "Sim3"]
+
+
+@pytest.mark.parametrize("name", list(GROUPS))
+@pytest.mark.parametrize("scale", [1e-4, 0.1, 1.0])
+def test_lie_exp_log_inverse_round_trip(name, scale):
+    torch.manual_seed(0)
+    _, exp, dim, log, inverse = GROUPS[name][:5]
+    xi = scale * (2 * torch.rand(64, dim, device="cuda") - 1)   # angles inside (-π, π)
+    T = exp(xi)
+    torch.testing.assert_close(log(T), xi, atol=2e-6 + 2e-5 * scale, rtol=1e-4)
+    eye = torch.eye(T.shape[-1], device="cuda").expand_as(T)
+    torch.testing.assert_close(pt.mm(inverse(T), T), eye, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("name", list(GROUPS))
+def test_lie_maps_differentiate_at_the_identity(name):
+    """d Log(Exp(ξ)) / dξ = I at ξ = 0, forward and reverse mode, and d Exp(ξ)/dξ = hat."""
+    _, exp, dim, log, _, hat = GROUPS[name][:6]
+    zero = torch.zeros(dim, device="cuda")
+    eye = torch.eye(dim, device="cuda")
+    for jac in (torch.func.jacfwd, torch.func.jacrev):      # (jacfwd returns float64 here)
+        torch.testing.assert_close(jac(lambda x: log(exp(x)))(zero).float(), eye)
+        torch.testing.assert_close(jac(exp)(zero).float().permute(2, 0, 1), hat(eye))
+
+
+def _group_prior_in_pytorch(name):
+    """The prior of group ``name`` written as a pycunls.torch.Factor (its Jacobian by AD
+    through the state type's x ⊞ δ)."""
+    kind, _, _, log, inverse = GROUPS[name][:5]
+
+    class Prior(pt.Factor):
+        def residual(self, x: kind, target):
+            return log(pt.mm(inverse(target), x))
+
+    return Prior()
+
+
+@pytest.mark.parametrize("name", NEW_GROUPS)
+def test_group_state_jacobians_match_the_builtins(name):
+    """The state type's x ⊞ δ is cuNLS's: AD Jacobians of a PyTorch prior equal the C++ ones
+    (at residuals |r| < 1: the C++ Sim(3) J_r⁻¹ is a series that loses ~1% at |r| ~ 4)."""
+    torch.manual_seed(3)
+    n = 16
+    exp, dim = GROUPS[name][1], GROUPS[name][2]
+    states, _ = _reference_case(GROUPS[name][6], n)
+    data = {"target": pt.mm(states[0], exp(0.3 * torch.randn(n, dim, device="cuda")))}
+    p = pt.Problem()
+    x = p.add_state(GROUPS[name][0], n, init=states[0])
+    p.add_factor(GROUPS[name][6](), x, **data)
+    p.add_factor(_group_prior_in_pytorch(name).cuda(), x, **data)
+    solver = pt.Solver(max_num_iterations=1)
+    solver(p)
+    structure = solver._last.structure
+    structure.load(p.values(), solver._stream.core)
+    out = []
+    for block in structure.factors:
+        r = structure.raw_residuals(block, jacobians=True).clone()
+        out.append((r, block.raw_jacobians.clone()))
+    torch.testing.assert_close(out[1][0], out[0][0], atol=2e-5, rtol=1e-4)
+    torch.testing.assert_close(out[1][1], out[0][1], atol=1e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize("name", NEW_GROUPS)
+def test_group_target_gradient_matches_finite_differences(name):
+    """Two states: a prior to A on x0, a between, a weaker prior to B on x1, consistent at A
+    (the gradient is exact at zero residual; elsewhere up to the Gauss-Newton H): dL/dA along
+    A Exp(εd) equals central differences."""
+    torch.manual_seed(4)
+    kind, exp, dim, _, inverse, hat, prior, between = GROUPS[name]
+    A, D = (exp(0.4 * torch.randn(1, dim, device="cuda")) for _ in range(2))
+    B = pt.mm(A, inverse(D))                           # Log(D A⁻¹ B) = 0
+    W = torch.randn(1, *A.shape[1:], device="cuda")
+    solver = pt.Solver(**CONVERGED)
+    prior_f, between_f = prior(), between()
+
+    def loss(target):
+        p = pt.Problem()
+        x = p.add_state(kind, 2, init=torch.cat([target, target]))
+        p.add_factor(prior_f, x[0], target=target)
+        p.add_factor(between_f, x[0], x[1], delta=D)
+        p.add_factor(prior_f, x[1], target=B, weight=0.5)
+        return (solver(p)[x][1] * W).sum()
+
+    target = A.clone().requires_grad_(True)
+    loss(target).backward()
+    d = torch.randn(1, dim, device="cuda")
+    analytic = (target.grad * pt.mm(A, hat(d))).sum().item()
+    eps = 1e-2
+    with torch.no_grad():
+        fd = (loss(pt.mm(A, exp(eps * d))) - loss(pt.mm(A, exp(-eps * d)))).item() / (2 * eps)
+    assert abs(analytic - fd) < 2e-2 * max(1.0, abs(fd)), (analytic, fd)
+
+
+@pytest.mark.parametrize("builtin", [pt.SO2Prior, pt.SE2Prior, pt.Sim2Prior, pt.SE3Prior,
+                                     pt.Sim3Prior, pt.SE2Between, pt.Sim3Between])
+def test_group_corrections_cover_the_residual(builtin):
+    """Each built-in's Correction names parts that add up to its residual: a hybrid with a zero
+    correction of the first part solves like the built-in."""
+    name = builtin.__name__.replace("Prior", "").replace("Between", "")
+    kind = GROUPS[name][0]
+    first, size = builtin.Correction.parts()[0]
+    data_name = builtin().data[0]
+
+    class Zero(pt.Factor):
+        def __init__(self):
+            super().__init__(base=builtin())
+
+        def residual(self, *data):          # reads the data only
+            n = data[0].shape[0]
+            return builtin.Correction(**{first: torch.zeros(n, size or GROUPS[name][2],
+                                                            device=data[0].device)})
+
+    Zero.residual.__signature__ = inspect.Signature(
+        [inspect.Parameter("self", inspect.Parameter.POSITIONAL_ONLY),
+         inspect.Parameter(data_name, inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+    states, data = _reference_case(builtin, 4)
+    sols = []
+    for factor in (builtin(), Zero().cuda()):
+        p = pt.Problem()
+        x = p.add_state(kind, 4, init=states[0])
+        p.add_factor(factor, *([x] if len(states) == 1 else [x[:2], x[2:]]), **{
+            k: (v if len(states) == 1 else v[:2]) for k, v in data.items()})
+        sols.append(pt.Solver(iterations=3)(p)[x])
+    torch.testing.assert_close(sols[1], sols[0])
+
+
+# ------------------------------------------------------------------------------------------------
 # Built-ins' reference residuals, PyTorch integration, errors
 # ------------------------------------------------------------------------------------------------
 
@@ -527,6 +735,19 @@ def _reference_case(builtin, n):
                      + torch.tensor([0.0, 0.0, 4.0], device="cuda")) + poses[:, :3, 3]
     obs = 0.3 * torch.randn(n, 2, device="cuda")
     unit = torch.nn.functional.normalize(v3(), dim=-1)
+
+    def group(name):
+        kind, exp, dim = GROUPS[name][:3]
+        X = exp(0.5 * torch.randn(n, dim, device="cuda"))
+        if name in ("SE2", "Sim2", "Sim3"):           # and translations of O(1)
+            X[:, :-1, -1] += torch.randn(n, X.shape[-1] - 1, device="cuda")
+        return X
+
+    if builtin.__name__[:-5] in GROUPS or builtin.__name__[:-7] in GROUPS:
+        name = builtin.__name__.replace("Prior", "").replace("Between", "")
+        if builtin.__name__.endswith("Prior"):
+            return [group(name)], {"target": group(name)}
+        return [group(name), group(name)], {"delta": group(name)}
     return {
         "SE3Prior": ([poses], {"target": _poses(n)}),
         "SO3Prior": ([rotations()], {"target": rotations()}),
@@ -542,6 +763,8 @@ def _reference_case(builtin, n):
 
 
 @pytest.mark.parametrize("builtin", [pt.SE3Prior, pt.SE3Between, pt.SO3Prior, pt.SO3Between,
+                                     pt.SO2Prior, pt.SO2Between, pt.SE2Prior, pt.SE2Between,
+                                     pt.Sim2Prior, pt.Sim2Between, pt.Sim3Prior, pt.Sim3Between,
                                      pt.VectorPrior,
                                      pt.VectorBetween, pt.PointToPoint, pt.PointToPlane,
                                      pt.Reprojection, pt.PnP])
@@ -552,8 +775,13 @@ def test_reference_residuals_match_the_cpp_kernels(builtin):
     factor, n = builtin(), 16
     states, data = _reference_case(builtin, n)
     p = pt.Problem()
-    kinds = {(4, 4): pt.SE3, (3, 3): pt.SO3, (3,): pt.Vector(3)}
-    handles = [p.add_state(kinds[tuple(x.shape[1:])], n, init=x) for x in states]
+    name = builtin.__name__.replace("Prior", "").replace("Between", "")
+    if name in GROUPS and name not in ("SE3", "SO3"):
+        kinds = [GROUPS[name][0]] * len(states)
+    else:
+        by_shape = {(4, 4): pt.SE3, (3, 3): pt.SO3, (3,): pt.Vector(3)}
+        kinds = [by_shape[tuple(x.shape[1:])] for x in states]
+    handles = [p.add_state(k, n, init=x) for k, x in zip(kinds, states)]
     p.add_factor(factor, *handles, **data)
     solver = pt.Solver(max_num_iterations=1)
     solver(p)

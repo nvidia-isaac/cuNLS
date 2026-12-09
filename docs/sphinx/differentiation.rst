@@ -83,14 +83,21 @@ through a solve, each with an example:
   padded to the largest count, and ``sol[x]`` returns padded values with ``sol.mask(x)``.
 * **Weights** (a number or per factor ``[n]`` / ``[B, n]``) are values like the data: they get
   gradients (learned confidences), and new weight values never set the problem up again.
+* **States.** ``pt.Vector(d)`` and the matrix Lie groups ``pt.SO2``, ``pt.SE2``, ``pt.Sim2``,
+  ``pt.SO3``, ``pt.SE3``, ``pt.Sim3`` (values as matrices, right perturbation, cuNLS's tangent
+  orders: SE(2) [v_x, v_y, θ], Sim(2) [u_x, u_y, θ, λ], SE(3) [ω, v], Sim(3) [ω, u, λ]), with
+  their Lie maps for custom factors (``pt.se2_log``, ``pt.sim3_exp``, ...).
 * **Factors.** A ``pt.Factor``'s ``residual`` declares its states by annotation (``pt.SE3``,
-  ``pt.SO3``, ``pt.Vector(d)``); the other arguments are its data (``pt.Data(*shape)`` lets
-  numbers broadcast). Built-ins with differentiable data: ``pt.SE3Prior()``,
-  ``pt.SE3Between()``, ``pt.SO3Prior()``, ``pt.SO3Between()``, ``pt.VectorPrior()``,
+  ``pt.SE2``, ``pt.Vector(d)``, ...); the other arguments are its data (``pt.Data(*shape)`` lets
+  numbers broadcast). Built-ins with differentiable data: the priors and betweens of every
+  group (``pt.SE3Prior()``, ``pt.SE3Between()``, ``pt.SO2Prior()``, ..., ``pt.Sim3Between()``),
+  ``pt.VectorPrior()``,
   ``pt.VectorBetween()``, ``pt.PointToPoint()``,
   ``pt.PointToPlane()``, ``pt.Reprojection()``, ``pt.PnP()``; any other ``pycunls`` factor batch
   through ``pt.Builtin`` (its weights differentiate, its data not). A hybrid factor adds a
-  PyTorch correction to a built-in (its ``base``). Write per-item matrix products with
+  PyTorch correction to parts of a built-in's residual: its ``__init__`` calls
+  ``super().__init__(base=pt.Quadrotor(params))`` and its ``residual`` returns
+  ``pt.Quadrotor.Correction(velocity=...)``. Write per-item matrix products with
   ``pt.mm`` / ``pt.mv``, not ``@``. Create factors once (as submodules), not per call.
 * **Articulated robots.** ``pt.Articulation(topology)`` states (values ``joint_q``) with
   ``pt.LinkPosition``, ``pt.LinkOrientation``, ``pt.LinkPose`` and ``pt.Posture``: their targets,
