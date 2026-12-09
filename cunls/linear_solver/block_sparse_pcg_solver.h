@@ -191,6 +191,10 @@ struct BlockSparsePCGOptions {
  * own inner products and removes the host's reorientation work that
  * dominates many iterative solver implementations.
  *
+ * Not capturable in a CUDA graph: every solve reads ||b||^2, and every
+ * BlockSparsePCGOptions::check_period iterations the residual norm, back to
+ * the host. A solve on a capturing stream throws std::invalid_argument.
+ *
  * Implementation notes (see the `.cu` file for derivations):
  *  - `H p` takes one of three paths: block storage uses the in-house BSR
  *    kernels; scalar CSR uses cuSPARSE (`cusparseSpMV` with the default

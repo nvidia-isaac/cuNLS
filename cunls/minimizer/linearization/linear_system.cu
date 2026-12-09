@@ -15,8 +15,8 @@
  * limitations under the License.
  */
 
-#include "cunls/minimizer/linear_system.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/linearization/linear_system.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
 
 namespace cunls {
 

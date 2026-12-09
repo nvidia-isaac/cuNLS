@@ -155,7 +155,12 @@ struct CholeskyPlan {
  * supervariables (groups of consecutive columns with identical patterns: a
  * state's tangent block, or several states) and their graph.
  *
- * Two fill-reducing orderings of the supervariable graph are built and the
+ * Each connected component of the graph is ordered on its own (the factor
+ * of a block-diagonal matrix is block diagonal), and components of identical
+ * structure share one analysis: a batch of B instances of one problem costs
+ * the analysis of one instance plus linear-time bookkeeping.
+ *
+ * Per component, two fill-reducing orderings are built and the
  * one with the lower estimated factorization time kept (a fixed latency per
  * sequential panel step plus the flops):
  *   - approximate minimum degree on the quotient graph (least fill on

@@ -31,7 +31,7 @@
  * each other cannot catch an error common to both.
  */
 
-#include "cunls/minimizer/block_hessian_assembler.h"
+#include "cunls/minimizer/linearization/block_hessian_assembler.h"
 
 #include <gtest/gtest.h>
 
@@ -58,12 +58,12 @@
 #include "cunls/linear_solver/dense_linear_solver.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
 #include "cunls/math/so_se_lie_math.h"
-#include "cunls/minimizer/bsr_matrix.h"
 #include "cunls/minimizer/device_reduction.h"
+#include "cunls/minimizer/linearization/bsr_matrix.h"
+#include "cunls/minimizer/linearization/normal_equations.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/normal_equations.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/robustifier/huber_loss_function_batch.h"
 #include "cunls/state/se3_state_batch.h"
 #include "cunls/state/vector_state_batch.h"

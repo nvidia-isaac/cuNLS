@@ -27,8 +27,9 @@ __pycache__/
 # Editor settings
 .vscode/
 
-# Design notes are kept locally, not in the repository
+# Design notes and Python benchmarks are kept locally, not in the repository
 docs/design/
+python/benchmarks/
 
 # Generated Python release evidence
 python/pycunls/_build_provenance.json

@@ -40,7 +40,7 @@
 #include "cunls/factor/prior/se2_prior_factor_batch.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 #include "tests/utils.h"
@@ -222,7 +222,14 @@ TEST(ProblemPartition, RejectsFactorsAcrossSubproblems) {
   std::vector<int> ids(2 * g.n, 0);
   for (int i = g.n; i < 2 * g.n; ++i) ids[i] = 1;
   ids[g.n + 2] = 0;
-  EXPECT_THROW(Solve(g, 0, 2, true, Kind::kGaussNewton, &ids), std::invalid_argument);
+  try {
+    Solve(g, 0, 2, true, Kind::kGaussNewton, &ids);
+    ADD_FAILURE() << "expected std::invalid_argument";
+  } catch (const std::invalid_argument &e) {  // the message names the factor and subproblems
+    const std::string message = e.what();
+    EXPECT_NE(message.find("of residual batch"), std::string::npos) << message;
+    EXPECT_NE(message.find("reads subproblems"), std::string::npos) << message;
+  }
   std::vector<int> out_of_range(2 * g.n, 0);
   out_of_range[0] = 7;
   EXPECT_THROW(Solve(g, 0, 2, true, Kind::kGaussNewton, &out_of_range), std::invalid_argument);

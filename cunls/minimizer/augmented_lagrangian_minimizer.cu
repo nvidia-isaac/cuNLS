@@ -32,9 +32,9 @@
 #include "cunls/common/log.h"
 #include "cunls/minimizer/augmented_lagrangian_minimizer.h"
 #include "cunls/minimizer/device_reduction.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 #include "cunls/minimizer/problem_partition.h"
-#include "cunls/minimizer/residual_batch.h"
-#include "cunls/minimizer/sparse_matrix.h"
 #include "cunls/robustifier/trivial_loss_function_batch.h"
 #include "cunls/state/state_batch.h"
 #include "cunls/state/state_batch_ops.h"
@@ -606,6 +606,24 @@ void AugmentedLagrangianMinimizer::Initialize(cudaStream_t stream, const Problem
   RejectConstraintLosses(problem);
   SetUp(stream, problem);
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+}
+
+internal::SolutionLinearization internal::LinearizeAtSolution(AugmentedLagrangianMinimizer &al,
+                                                              cudaStream_t stream,
+                                                              const Problem &problem) {
+  if (al.problem_ != &problem) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the problem is not the one the augmented-Lagrangian "
+        "minimizer solved last. Fix: call Minimize(stream, problem) first.");
+  }
+  SystemRestriction hold_bounds;
+  if (!al.bounded_.empty()) {
+    hold_bounds = [&al](cudaStream_t s, const MinimizerState &state, LinearSystem &system,
+                        dvector<float> &rhs, const dvector<float> *step) {
+      return al.HoldActiveBounds(s, state, system, rhs, step);
+    };
+  }
+  return LinearizeAtSolution(al.minimizer_, stream, problem, hold_bounds);
 }
 
 AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream,

@@ -147,6 +147,23 @@ void bind_factor(nb::module_ &m) {
       .def("state_sizes", &cunls::FactorBatch::StateSizes,
            "Tangent size of each state slot the factor reads (one entry per connected state).")
       .def(
+          "evaluate_items",
+          [](const cunls::FactorBatch &self, uintptr_t residuals_ptr, uintptr_t jacobians_ptr,
+             uintptr_t state_pointers_ptr, uintptr_t stream_handle, uintptr_t factor_ids_ptr,
+             size_t num_items) {
+            nb::gil_scoped_release release;
+            return self.Evaluate(reinterpret_cast<float *>(residuals_ptr),
+                                 reinterpret_cast<float *>(jacobians_ptr),
+                                 reinterpret_cast<float const *const *>(state_pointers_ptr),
+                                 reinterpret_cast<cudaStream_t>(stream_handle),
+                                 reinterpret_cast<const int *>(factor_ids_ptr), num_items);
+          },
+          nb::arg("residuals_ptr"), nb::arg("jacobians_ptr"), nb::arg("state_pointers_ptr"),
+          nb::arg("stream_handle"), nb::arg("factor_ids_ptr"), nb::arg("num_items"),
+          "FactorBatch::Evaluate on raw device pointers (ints, 0 for null), with the item "
+          "contract of CustomFactorBatch.evaluate: for composing a built-in batch inside a "
+          "custom one. Asynchronous on stream_handle; no checks.")
+      .def(
           "evaluate_batch",
           [](const cunls::FactorBatch &self, nb::handle residuals, nb::handle jacobians,
              nb::handle state_pointer_table, cunls::CudaStream &stream) {
@@ -210,7 +227,27 @@ void bind_factor(nb::module_ &m) {
           "when jacobians_ptr is not 0, jacobians[(t * m + r) * J + c] (J = sum(state_sizes), "
           "derivative with respect to the tangent-space step). All pointers are ints; enqueue "
           "on stream_handle and return True. For one-call model fitting use pycunls.fit; check "
-          "a custom Jacobian with pycunls.check_jacobians.");
+          "a custom Jacobian with pycunls.check_jacobians.")
+      .def(
+          "register_graph",
+          [](PyFactorBatch &self, uintptr_t residuals_ptr, uintptr_t jacobians_ptr,
+             uintptr_t state_pointers_ptr, uintptr_t factor_ids_ptr, size_t num_items,
+             uintptr_t graph_exec) {
+            self.RegisterGraph(
+                PyFactorBatch::CallKey{residuals_ptr, jacobians_ptr, state_pointers_ptr,
+                                       factor_ids_ptr, num_items},
+                graph_exec);
+          },
+          nb::arg("residuals_ptr"), nb::arg("jacobians_ptr"), nb::arg("state_pointers_ptr"),
+          nb::arg("factor_ids_ptr"), nb::arg("num_items"), nb::arg("graph_exec"),
+          "Record that the evaluation with these arguments (as evaluate() receives them, "
+          "num_items resolved) is the CUDA graph graph_exec (a cudaGraphExec_t handle the caller "
+          "keeps alive): later evaluations with the same arguments launch it on the solver's "
+          "stream without calling Python. Call clear_graphs() before the recorded work changes.")
+      .def("clear_graphs", &PyFactorBatch::ClearGraphs,
+           "Forget every registered graph: the next evaluations call evaluate() again.")
+      .def_prop_ro("num_graph_launches", &PyFactorBatch::NumGraphLaunches,
+                   "Evaluations served by a registered graph (no Python call).");
 
   // --- Reprojection ---
   nb::class_<cunls::ReprojectionFactorBatch, cunls::FactorBatch>(

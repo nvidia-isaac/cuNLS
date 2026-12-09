@@ -131,9 +131,13 @@ It reads the pattern only:
    tangent block, or several states always seen together) become one vertex.
    They and their graph are found on the GPU; only the graph comes to the
    host.
-2. **Ordering.** Two fill-reducing orderings of the supervariable graph are
-   computed and the one with the lower estimated factorization time kept (a
-   fixed latency per sequential panel step plus the flops):
+2. **Ordering.** Each connected component of the supervariable graph (each
+   subproblem of a batch) is analyzed apart, and components of identical
+   structure share one analysis whose panels are copied: a batch of B
+   instances costs the analysis of its distinct instances. Per component, two
+   fill-reducing orderings are computed and the one with the lower estimated
+   factorization time kept (a fixed latency per sequential panel step plus the
+   flops):
 
    - *approximate minimum degree* on the quotient graph (an eliminated vertex
      becomes an element standing for the clique of its neighbors, so the fill

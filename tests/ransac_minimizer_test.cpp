@@ -23,7 +23,7 @@
  * determinism, scoring chunks and waves.
  */
 
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 
 #include <gtest/gtest.h>
 
@@ -48,7 +48,7 @@
 #include "cunls/factor/prior/se3_prior_factor_batch.h"
 #include "cunls/factor/reprojection_factor_batch.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/minimizer/ransac/ransac_kernels.h"
 #include "cunls/robustifier/cauchy_loss_function_batch.h"
 #include "cunls/state/se3_state_batch.h"

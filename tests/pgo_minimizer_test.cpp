@@ -57,7 +57,7 @@
 #include "cunls/factor/between/se3_between_factor_batch.h"
 #include "cunls/factor/information/information_factor_batch.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/se3_state_batch.h"
 #include "tests/utils.h"
 

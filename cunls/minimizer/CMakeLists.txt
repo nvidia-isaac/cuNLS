@@ -1,29 +1,30 @@
 add_library(cunls_minimizer OBJECT
-  block_hessian_assembler.cu
-  bsr_matrix.cu
   augmented_lagrangian_minimizer.cu
-  hessian_structure.cu
   device_reduction.cu
   gauss_newton_minimizer.cu
   levenberg_marquardt_minimizer.cu
-  linear_system.cu
   minimizer.cu
   minimizer_state.cu
-  normal_equations.cu
   problem_partition.cu
-  numeric_diff_jacobian.cu
-  problem.cpp
-  problem_kernels.cu
-  ransac_minimizer.cpp
+  backward/solution_gradient.cu
+  linearization/block_hessian_assembler.cu
+  linearization/bsr_matrix.cu
+  linearization/hessian_structure.cu
+  linearization/linear_system.cu
+  linearization/normal_equations.cu
+  linearization/numeric_diff_jacobian.cu
+  linearization/schur_system.cu
+  linearization/sparse_matrix.cu
+  problem/problem.cpp
+  problem/problem_kernels.cu
+  problem/residual_batch.cu
   ransac/dense_solve_kernels.cu
   ransac/hypothesis_scorer.cpp
   ransac/normal_equations_kernels.cu
   ransac/ransac_context.cpp
   ransac/ransac_layout.cpp
+  ransac/ransac_minimizer.cpp
   ransac/scoring_kernels.cu
   ransac/slot_kernels.cu
   ransac/slot_set.cpp
-  residual_batch.cu
-  schur_system.cu
-  sparse_matrix.cu
 )

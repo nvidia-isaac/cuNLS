@@ -97,6 +97,21 @@ class ConstraintFactorBatchBase : public FactorBatch {
   float *Penalties() { return penalties_.data(); }
   const float *Penalties() const { return penalties_.data(); }
 
+  /**
+   * @brief Maps cotangents of the AL residuals (the rows Evaluate() returns)
+   * of the active factors, at the states `state_pointers` (natural factor
+   * order), to cotangents of the unscaled constraint values c (the rows of
+   * EvaluateConstraintRows; for ConstraintFactorBatch the wrapped batch's
+   * residuals): r̄_c = s √ρ r̄ on equality and active inequality rows, 0 on
+   * inactive rows. In place, asynchronous; used by the backward passes.
+   *
+   * @param cotangents NumActiveFactors() x ResidualsSize() floats.
+   * @param state_pointers The states of the factors (as for Evaluate).
+   * @param scratch NumActiveFactors() x ResidualsSize() floats (overwritten).
+   * @return false if the constraint rows could not be evaluated.
+   */
+  bool PullBackCotangents(float *cotangents, float const *const *state_pointers, float *scratch,
+                          cudaStream_t stream) const;
   /** @brief Sets every multiplier to 0 (asynchronous on `stream`). */
   void ResetMultipliers(cudaStream_t stream);
 

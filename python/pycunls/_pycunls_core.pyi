@@ -702,6 +702,11 @@ class FactorBatch:
         Tangent size of each state slot the factor reads (one entry per connected state).
         """
 
+    def evaluate_items(self, residuals_ptr: int, jacobians_ptr: int, state_pointers_ptr: int, stream_handle: int, factor_ids_ptr: int, num_items: int) -> bool:
+        """
+        FactorBatch::Evaluate on raw device pointers (ints, 0 for null), with the item contract of CustomFactorBatch.evaluate: for composing a built-in batch inside a custom one. Asynchronous on stream_handle; no checks.
+        """
+
     def evaluate_batch(self, residuals: object, jacobians: object | None, state_pointer_table: object, stream: CudaStream) -> bool:
         """
         Evaluates the active factors at the states the table points to (asynchronous on stream). residuals: float32 device array of num_active_factors x residuals_size; jacobians: None or float32 device array of num_active_factors x residuals_size x sum(state_sizes()) (row-major per factor, the state slots side by side); state_pointer_table: uint64 device array, entry f * B + b is the state slot b of factor f (Problem.host_state_pointers gives the problem's). Returns False if the batch reports a failure. Used by pycunls.evaluate and pycunls.check_jacobians.
@@ -718,6 +723,20 @@ class CustomFactorBatch(FactorBatch):
         """
         Override in a subclass. Evaluate n = num_factor_ids items (or num_active_factors when 0): item t is factor factor_ids[t] (or t % num_active_factors when factor_ids_ptr is 0: items past the active factors repeat the measurements) at the states state_pointers[t * B + b] (B = len(state_sizes)). Write residuals[t * m + r] and, when jacobians_ptr is not 0, jacobians[(t * m + r) * J + c] (J = sum(state_sizes), derivative with respect to the tangent-space step). All pointers are ints; enqueue on stream_handle and return True. For one-call model fitting use pycunls.fit; check a custom Jacobian with pycunls.check_jacobians.
         """
+
+    def register_graph(self, residuals_ptr: int, jacobians_ptr: int, state_pointers_ptr: int, factor_ids_ptr: int, num_items: int, graph_exec: int) -> None:
+        """
+        Record that the evaluation with these arguments (as evaluate() receives them, num_items resolved) is the CUDA graph graph_exec (a cudaGraphExec_t handle the caller keeps alive): later evaluations with the same arguments launch it on the solver's stream without calling Python. Call clear_graphs() before the recorded work changes.
+        """
+
+    def clear_graphs(self) -> None:
+        """
+        Forget every registered graph: the next evaluations call evaluate() again.
+        """
+
+    @property
+    def num_graph_launches(self) -> int:
+        """Evaluations served by a registered graph (no Python call)."""
 
 class ReprojectionFactorBatch(FactorBatch):
     """
@@ -817,7 +836,7 @@ class SO3BetweenFactorBatch(FactorBatch):
 
     SO3BetweenFactorBatch (factor)
       states: [SO3StateBatch, SO3StateBatch]
-      residual (3): Log(Delta * T_left^-1 * T_right)
+      residual (3): Log(T_left^-1 * T_right * Delta)
       deltas: Delta per factor: 3x3 rotation matrix, row-major
       relative: yes (needs an anchor: a constant state or a prior)
       use: Relative SO(3) measurement between two states (odometry, loop closures, pose graphs).
@@ -2062,6 +2081,23 @@ class ArticulationTopology:
     def upper_limits(self) -> list[float]:
         """Upper limit per DOF (+inf: unbounded)."""
 
+    @property
+    def joint_types(self) -> list[int]:
+        """ArticulationJointType value of each joint, in the description's order."""
+
+    @property
+    def joint_q_start(self) -> list[int]:
+        """First coordinate (joint_q) of each joint, then coord_count."""
+
+    @property
+    def joint_qd_start(self) -> list[int]:
+        """First DOF (tangent) of each joint, then dof_count."""
+
+    def ancestor_dofs(self) -> Annotated[NDArray[numpy.bool_], dict(shape=(None, None))]:
+        """
+        A link_count x dof_count numpy bool array: entry (l, j) is whether DOF j moves link l (j belongs to a joint on the path from the root to l). The world velocity of link l's frame along a tangent step d is the sum of the motion columns of these DOFs times d.
+        """
+
     def link_pose_offset(self, link: int) -> int:
         """
         Offset of a link's world pose (row-major 3x4 [R | p], 12 floats) in an instance's storage.
@@ -2089,6 +2125,12 @@ class ArticulationStateBatch(StateBatch):
     @property
     def topology(self) -> ArticulationTopology:
         """The kinematic tree of every instance."""
+
+    @property
+    def storage(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        The owned storage as a zero-copy CUDA array (DLPack) of capacity x topology.ambient_size floats: per instance joint_q, the link poses (12 floats each, row-major 3x4 world_from_link, at topology.link_pose_offset) and the DOF motion columns (6 floats, at topology.dof_column_offset). Read it after a solve; write coordinates with set_joint_q (it refreshes the cache).
+        """
 
     def set_joint_q(self, joint_q: object, num_states: int, stream: CudaStream, *, stride: int = 0) -> None:
         """
@@ -2356,6 +2398,48 @@ class ScaledLossFunctionBatch(LossFunctionBatch):
 
     def __init__(self, loss_function: LossFunctionBatch, a: float) -> None: ...
 
+class BackwardStatus(enum.IntEnum):
+    """
+    Per-subproblem outcome of Minimizer.backward, ordered by severity: Ok, NoFreeStates, NotConverged (the forward solve stopped early: gradient of the final linearization), SingularSystem (H not factorable at the solution: zero gradients).
+    """
+
+    Ok = 0
+    """Gradient at a converged (or real-time) solution."""
+
+    NoFreeStates = 1
+    """Every state constant: zero gradients."""
+
+    NotConverged = 2
+    """
+    The forward solve did not converge: gradient of the linearization at the final states.
+    """
+
+    SingularSystem = 3
+    """
+    H at the solution could not be factored: the subproblem's gradients are zero.
+    """
+
+class BackwardSummary:
+    """Result of SolutionGradient.backward."""
+
+    @property
+    def status(self) -> BackwardStatus:
+        """Most severe BackwardStatus over the subproblems (Ok in real time)."""
+
+    @property
+    def num_problems_by_status(self) -> list[int]:
+        """Subproblems per BackwardStatus value (empty in real time)."""
+
+    @property
+    def message(self) -> str:
+        """What happened, with the fix."""
+
+    @property
+    def time_ms(self) -> float:
+        """Host wall time [ms]."""
+
+    def __repr__(self) -> str: ...
+
 class Minimizer:
     """
     Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer. Not constructible; accepts either.
@@ -2601,6 +2685,53 @@ class AugmentedLagrangianMinimizer:
     def subproblem_termination_reasons(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
         """
         The TerminationReason value of every subproblem's last inner solve in the last minimize() call (Problem.set_problem_partition), as a numpy int array.
+        """
+
+class SolutionGradient:
+    """
+    Gradients of a loss L(x*) on a minimizer's solution x* with respect to the problem's inputs, by implicit differentiation (one linear solve with the minimizer's system). After minimizer.minimize(stream, problem): initialize(stream, problem) once per structure, write dL/dx* into solution_cotangents(k), call backward(stream, problem), then read residual_cotangents(i) (dL/dr of every factor's raw residuals; the input z of a factor has the gradient (dr/dz)^T rbar) and constant_state_gradients(k). Robust losses: the robust weights are frozen at the solution. AugmentedLagrangianMinimizer: active bounds have zero sensitivity; constraint batches get the cotangent of their constraint values. The minimizer must outlive this object (it is kept alive).
+    """
+
+    @overload
+    def __init__(self, minimizer: Minimizer, damping: float = 0.0) -> None:
+        """
+        The gradient of a GaussNewtonMinimizer's or LevenbergMarquardtMinimizer's solutions. damping: mu of the system (H + mu diag H) lambda = xbar; 0 (default) gives the exact gradient, a small positive value a gradient for problems with a gauge freedom no constant state fixes (at the cost of a bias).
+        """
+
+    @overload
+    def __init__(self, minimizer: AugmentedLagrangianMinimizer, damping: float = 0.0) -> None:
+        """
+        The gradient of an AugmentedLagrangianMinimizer's solutions (bounds and constraints).
+        """
+
+    def initialize(self, stream: CudaStream, problem: Problem) -> None:
+        """
+        Set up for problem (the one the minimizer solves): sizes every buffer, solution_cotangents start at zero. Call again when the structure changes. Allocates and synchronizes the stream.
+        """
+
+    def backward(self, stream: CudaStream, problem: Problem) -> BackwardSummary:
+        """
+        Gradients of the last minimize(problem)'s solution: reads solution_cotangents, writes residual_cotangents and constant_state_gradients. Allocates nothing; with base_options.real_time reads nothing back (capturable). Returns a BackwardSummary. Raises ValueError if problem is not the one of initialize() and of the minimizer's last solve.
+        """
+
+    def solution_cotangents(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        dL/dx* of state batch k for the next backward(): a writable CUDA array (DLPack) of num_active_states x tangent_size floats owned by this object (tangent rows; rows of constant states are ignored).
+        """
+
+    def residual_cotangents(self, i: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        After backward(): dL/dr of residual batch i, a CUDA array (DLPack) of num_active_factors x residuals_size floats owned by this object.
+        """
+
+    def adjoints(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        After backward(): lambda = (H + mu diag H)^-1 xbar of state batch k, a CUDA array (DLPack) of num_active_states x tangent_size floats owned by this object (constant rows are 0). dL/dtheta = -lambda^T d(grad F)/dtheta for any input theta: residual_cotangents gives the part through the residual values; the part through the Jacobians (sum r^T d(J lambda)/dtheta, zero at zero residual) needs lambda.
+        """
+
+    def constant_state_gradients(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:
+        """
+        After backward(): dL/d(state) of state batch k's constant states, a CUDA array (DLPack) of num_active_states x tangent_size floats owned by this object (free rows are 0).
         """
 
 class Problem:

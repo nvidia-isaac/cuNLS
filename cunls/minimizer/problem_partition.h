@@ -30,7 +30,7 @@
 
 #include "cunls/common/device_vector.h"
 #include "cunls/minimizer/minimizer_state.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 
@@ -222,7 +222,7 @@ class ProblemPartition {
   size_t num_rows_ = 0;
   dvector<int> factor_problem_;  ///< Per factor, in cost-buffer order.
   dvector<int> row_problem_;     ///< Per row of the reduced system.
-  dvector<int> error_;           ///< Build() error flags.
+  dvector<int> error_;  ///< Build() error flags, then the first mixed factor (batch, factor, ids).
   dvector<int> column_offsets_;  ///< Build() scratch.
   dvector<uint8_t> views_;       ///< Build(): per state batch, storage and ids.
   dvector<float> partials_;      ///< Reduction partials (one subproblem).

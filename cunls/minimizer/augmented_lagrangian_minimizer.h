@@ -26,7 +26,7 @@
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 
@@ -193,6 +193,18 @@ struct ConstraintBatchState {
 
 }  // namespace internal
 
+class AugmentedLagrangianMinimizer;
+
+namespace internal {
+/**
+ * @brief LinearizeAtSolution of the minimizer's inner solver, with its active
+ * bounds held (zero sensitivity at a bound): what SolutionGradient
+ * differentiates for an AugmentedLagrangianMinimizer (internal).
+ */
+SolutionLinearization LinearizeAtSolution(AugmentedLagrangianMinimizer &minimizer,
+                                          cudaStream_t stream, const Problem &problem);
+}  // namespace internal
+
 /**
  * @brief Solves problems with constraint factor batches
  * (ConstraintFactorBatchBase: ConstraintFactorBatch, BoundFactorBatch) or
@@ -315,6 +327,8 @@ class AugmentedLagrangianMinimizer {
   size_t NumSubproblems() const { return minimizer_.NumSubproblems(); }
 
  private:
+  friend internal::SolutionLinearization internal::LinearizeAtSolution(
+      AugmentedLagrangianMinimizer &minimizer, cudaStream_t stream, const Problem &problem);
   /**
    * @brief Initialize() without its checks and final synchronization: the
    * constraint batches and signatures of `problem`, its bounded states

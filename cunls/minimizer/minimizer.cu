@@ -31,11 +31,11 @@
 #include "cunls/common/log.h"
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/device_reduction.h"
+#include "cunls/minimizer/linearization/normal_equations.h"
+#include "cunls/minimizer/linearization/schur_system.h"
+#include "cunls/minimizer/linearization/sparse_matrix.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/normal_equations.h"
-#include "cunls/minimizer/residual_batch.h"
-#include "cunls/minimizer/schur_system.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 
 namespace cunls {
 namespace {
@@ -791,6 +791,51 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
   if (!fixed) THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   read_termination();
   return done();
+}
+
+internal::SolutionLinearization internal::LinearizeAtSolution(
+    Minimizer &m, cudaStream_t stream, const Problem &problem,
+    const SystemRestriction &restriction) {
+  if (m.structure_.problem != &problem || StructureSignature(problem) != m.structure_.signature) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the problem is not the one the minimizer solved last, or its "
+        "sizes changed since (got another structure, expected that of the last Minimize call). "
+        "Fix: call Minimize(stream, problem) first, and SolutionGradient::Initialize after a "
+        "change of structure.");
+  }
+  SolutionLinearization at;
+  at.real_time = m.options_.real_time;
+  if (internal::StreamIsCapturing(stream) && !at.real_time) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the stream is being captured into a CUDA graph, but the call "
+        "reads its statuses back (got real_time=false, expected true). Fix: set "
+        "MinimizerOptions::real_time, or call Backward outside the capture.");
+  }
+  if (m.state_ops_.NumReducedStates() == 0) {
+    at.no_free_states = true;
+    return at;
+  }
+  // The solution is the problem's states, as Minimize() left them.
+  MinimizerSystem &system = m.system_;
+  m.current_state_.Recreate(stream, problem);
+  BuildSystem(stream, problem, m.current_state_, m.options_, system, m.scratch_);
+  if (restriction)
+    restriction(stream, m.current_state_, *system.linear_system, system.rhs, nullptr);
+  at.system = system.linear_system.get();
+  at.column_scale =
+      m.options_.column_scaling != ColumnScaling::None ? &system.column_scale : nullptr;
+  at.rhs = &system.rhs;
+  at.step = &system.step;
+  at.jacobians = system.factor_jacobians.data();
+  at.state = &m.current_state_;
+  at.partition = &m.partition_;
+  const auto &residual_batches = problem.GetResidualBatches();
+  at.analytic.resize(residual_batches.size());
+  for (size_t i = 0; i < residual_batches.size(); ++i) {
+    at.analytic[i] =
+        problem.JacobianModeFor(i, m.options_.jacobian_mode) == JacobianMode::kAnalytic;
+  }
+  return at;
 }
 
 }  // namespace cunls

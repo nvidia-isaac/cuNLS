@@ -96,8 +96,8 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/block_sparse_pcg_solver.h"
-#include "cunls/minimizer/bsr_matrix.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linearization/bsr_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/state_batch.h"
 
 namespace cunls {
@@ -1297,6 +1297,15 @@ bool BlockSparsePCGSolver::SolveStoredMatrix(cudaStream_t stream, const dvector<
  */
 bool BlockSparsePCGSolver::SolveCommon(cudaStream_t stream, int n, const float *vals,
                                        const dvector<float> &rhs, dvector<float> &result) {
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  THROW_ON_CUDA_ERROR(cudaStreamIsCapturing(stream, &capture));
+  if (capture != cudaStreamCaptureStatusNone) {
+    throw std::invalid_argument(
+        "BlockSparsePCGSolver::Solve: the stream is being captured into a CUDA graph, but PCG "
+        "reads its residual norm back to the host (got a capturing stream, expected none). Fix: "
+        "use BlockSparseCholesky, BlockTridiagonal or a dense solver inside graphs, or run PCG "
+        "outside the capture.");
+  }
   const bool block_storage = bsr_view_ != nullptr;
   const int *row_off =
       block_storage ? bsr_view_->row_offsets.data() : csr_view_->row_offsets.data();

@@ -12,7 +12,9 @@ Batched optimization variables and their `Plus` (tangent update).
   `VectorStateBatch`; `VectorStateBatch<Dim>` derives from it), `so2_` / `so3_` / `se2_` /
   `se3_` / `similarity2_` / `similarity3_` / `sl4_state_batch.h`.
 - Articulations: `articulation_topology.h` (`ArticulationDescription` flat joint arrays ->
-  validated, parents-first `ArticulationTopology` with a kernel `DeviceView`) and
+  validated, parents-first `ArticulationTopology` with a kernel `DeviceView` and host copies of
+  the joint layout (`JointTypes`, `JointQStart`, `JointQdStart`, `ScalarCoord`) and of the
+  ancestor bitsets (`MovesLink`), which `pycunls.torch` reads) and
   `articulation_state_batch.h` (`ArticulationStateBatch`: owns its storage; ambient = joint_q +
   link poses (12 per link) + DOF motion columns (6 per DOF); `Plus` steps each joint, clamps moved
   scalar coordinates, runs forward kinematics into the cache; BALL / FREE quaternions are

@@ -32,14 +32,42 @@ PyFactorBatch::PyFactorBatch(size_t res_size, std::vector<size_t> state_sizes, s
 bool PyFactorBatch::Evaluate(float *residuals, float *jacobians, float const *const *state_pointers,
                              cudaStream_t stream, const int *factor_ids,
                              size_t num_factor_ids) const {
+  const size_t num_items = num_factor_ids == 0 ? NumActiveFactors() : num_factor_ids;
+  {
+    // A recorded call site: launch its graph, no Python.
+    const CallKey key{reinterpret_cast<uintptr_t>(residuals),
+                      reinterpret_cast<uintptr_t>(jacobians),
+                      reinterpret_cast<uintptr_t>(state_pointers),
+                      reinterpret_cast<uintptr_t>(factor_ids), num_items};
+    // While the stream is being captured (a user's graph of the whole solve), the evaluation
+    // must be recorded into that graph: call Python, which evaluates in place.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) (void)cudaGetLastError();
+    std::lock_guard<std::mutex> lock(graphs_mutex_);
+    auto it = capture == cudaStreamCaptureStatusNone ? graphs_.find(key) : graphs_.end();
+    if (it != graphs_.end()) {
+      if (cudaGraphLaunch(it->second, stream) != cudaSuccess) return false;
+      ++graph_launches_;
+      return true;
+    }
+  }
   nb::gil_scoped_acquire gil;
   nb::object self_obj = nb::find(this);
-  const size_t num_items = num_factor_ids == 0 ? NumActiveFactors() : num_factor_ids;
   nb::object result = self_obj.attr("evaluate")(
       reinterpret_cast<uintptr_t>(residuals), reinterpret_cast<uintptr_t>(jacobians),
       reinterpret_cast<uintptr_t>(state_pointers), reinterpret_cast<uintptr_t>(stream),
       reinterpret_cast<uintptr_t>(factor_ids), num_items);
   return nb::cast<bool>(result);
+}
+
+void PyFactorBatch::RegisterGraph(const CallKey &key, uintptr_t graph_exec) {
+  std::lock_guard<std::mutex> lock(graphs_mutex_);
+  graphs_[key] = reinterpret_cast<cudaGraphExec_t>(graph_exec);
+}
+
+void PyFactorBatch::ClearGraphs() {
+  std::lock_guard<std::mutex> lock(graphs_mutex_);
+  graphs_.clear();
 }
 
 size_t PyFactorBatch::ResidualsSize() const { return residual_size_; }

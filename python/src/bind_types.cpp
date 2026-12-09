@@ -36,8 +36,8 @@
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/jacobian_mode.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
 
 // Python arrays to raw device pointers. inspect_device_array accepts a plain
 // int (a device pointer, unchecked), an object with __cuda_array_interface__

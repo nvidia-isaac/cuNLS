@@ -26,7 +26,7 @@
 #include "cunls/factor/between/so3_between_factor_batch.h"
 #include "cunls/math/sl_lie_math.h"
 #include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/so2_state_batch.h"
 #include "cunls/state/so3_state_batch.h"
 

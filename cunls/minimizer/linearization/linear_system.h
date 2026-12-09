@@ -197,13 +197,14 @@ class LinearSystem {
   /** @brief diag(S H S): the diagonal of the scaled, undamped system. */
   void ExtractScaledHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const;
 
+  /** @brief The declared mask (SetMask()); nullptr for none. */
+  const dvector<float> *Mask() const { return mask_; }
+
  protected:
   /** @brief The declared column scale; nullptr for none. */
   const dvector<float> *ColumnScale() const { return column_scale_; }
   /** @brief The declared damping; nullptr for none. */
   const dvector<float> *Damping() const { return damping_; }
-  /** @brief The declared mask; nullptr for none. */
-  const dvector<float> *Mask() const { return mask_; }
   /** @brief The declared row activity (SetRowActivity()); nullptr: every row is needed. */
   const dvector<int> *RowActivity() const { return row_active_; }
 

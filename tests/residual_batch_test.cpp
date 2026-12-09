@@ -25,7 +25,7 @@
  * sizes.
  */
 
-#include "cunls/minimizer/residual_batch.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 
 #include <gtest/gtest.h>
 
