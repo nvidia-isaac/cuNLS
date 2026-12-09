@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import sys
 import types
 from typing import Dict, List, Tuple
 
@@ -40,7 +41,10 @@ from ._factors import Factor, FactorSpec
 def compiled(fn, name: str):
     """``torch.compile(fn)`` on a copy of fn with its own code object: torch.compile counts its
     recompilation limit per code object, and the closures of many factors share one."""
-    code = fn.__code__.replace(co_name=name, co_qualname=name)
+    names = {"co_name": name}
+    if sys.version_info >= (3, 11):         # co_qualname is new in Python 3.11
+        names["co_qualname"] = name
+    code = fn.__code__.replace(**names)
     own = types.FunctionType(code, fn.__globals__, name, fn.__defaults__, fn.__closure__)
     return torch.compile(own)
 
@@ -65,7 +69,7 @@ class Linearizer:
     def __init__(self, factor: Factor, spec: FactorSpec, compile: bool):
         self._slots = slots = [spec.slots[k] for k in spec.reads]
         self._basis: Dict[Tuple[int, torch.device], List[torch.Tensor]] = {}
-        reverse = spec.mode == "reverse"
+        self.reverse = reverse = spec.mode == "reverse"
 
         def residual(states: List[torch.Tensor], data: List[torch.Tensor]) -> torch.Tensor:
             return factor.forward(*states, *data)
@@ -107,7 +111,7 @@ class Linearizer:
             J = sum(s.tangent for s in self._slots)
             basis, col = [], 0
             for s in self._slots:
-                e = torch.zeros(J, n, s.tangent, device=device)
+                e = torch.zeros(J, n, s.tangent, dtype=torch.float32, device=device)
                 for c in range(s.tangent):
                     e[col + c, :, c] = 1
                 basis.append(e)
@@ -146,8 +150,8 @@ class _CallSite:
         # PyTorch evaluates m >= n items (a bucket size, so batches of many structures reuse a
         # few compiled shapes); rows n..m-1 repeat real items and are dropped.
         self.m = bucket(n)
-        self.states = [torch.empty((self.m,) + spec.slots[k].shape, device=device)
-                       for k in spec.reads]
+        self.states = [torch.empty((self.m,) + spec.slots[k].shape, dtype=torch.float32,
+                                   device=device) for k in spec.reads]
         self.pad = torch.arange(self.m, device=device) % n if self.m > n else None
         if self.pad is not None:
             self.ids = self.ids[self.pad]
@@ -172,8 +176,9 @@ class _CallSite:
         if self.jac is None:
             r, J = batch.linearizer.residual(self.states, data)[:n], None
         else:
-            r, J = batch.linearizer.linearize(self.states, data,
-                                              batch.linearizer.basis(m, batch.device))
+            lin = batch.linearizer          # reverse mode needs no basis
+            r, J = lin.linearize(self.states, data,
+                                 [] if lin.reverse else lin.basis(m, batch.device))
             r, J = r[:n], J[:n]
         if batch.base is None:
             self.res.copy_(r)

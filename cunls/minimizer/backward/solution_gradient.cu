@@ -229,6 +229,23 @@ std::string Describe(const BackwardSummary &summary) {
   return text;
 }
 
+/**
+ * The sizes the gradient's buffers depend on: per state batch its active and constant states,
+ * per residual batch its active factors times its residual size (host values, no reads).
+ */
+std::vector<size_t> Sizes(const Problem &problem) {
+  std::vector<size_t> sizes;
+  for (const StateBatch *batch : problem.GetStateBatches()) {
+    sizes.push_back(batch->NumActiveStates());
+    sizes.push_back(batch->NumConstStates());
+  }
+  for (const auto &residuals : problem.GetResidualBatches()) {
+    const FactorBatch *fb = residuals.GetFactorBatch();
+    sizes.push_back(fb->NumActiveFactors() * fb->ResidualsSize());
+  }
+  return sizes;
+}
+
 }  // namespace
 
 SolutionGradient::SolutionGradient(Minimizer &minimizer, const SolutionGradientOptions &options)
@@ -291,6 +308,7 @@ void SolutionGradient::Initialize(cudaStream_t stream, const Problem &problem) {
   status_.resize(num_problems);
   h_status_.resize(num_problems);
   damping_.resize(static_cast<size_t>(num_columns));
+  sizes_ = Sizes(problem);
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   problem_ = &problem;
 }
@@ -302,9 +320,21 @@ BackwardSummary SolutionGradient::Backward(cudaStream_t stream, const Problem &p
         "SolutionGradient::Backward: the problem is not the one of Initialize() (got another "
         "problem, expected the one set up). Fix: call Initialize(stream, problem) first.");
   }
+  if (Sizes(problem) != sizes_) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the problem's sizes (active or constant states, factors) "
+        "changed since Initialize() (got other sizes, expected those set up). Fix: call "
+        "Initialize(stream, problem) again.");
+  }
   internal::SolutionLinearization at = linearize_(stream, problem);
   BackwardSummary summary;
   if (at.no_free_states) {
+    // Nothing depends on the solution's free part: every output is zero (asynchronous).
+    for (auto *buffers : {&residual_cotangents_, &constant_gradients_, &adjoints_}) {
+      for (auto &b : *buffers) {
+        THROW_ON_CUDA_ERROR(cudaMemsetAsync(b.data(), 0, b.size() * sizeof(float), stream));
+      }
+    }
     summary.status = BackwardStatus::kNoFreeStates;
     summary.num_problems_by_status.assign(kNumBackwardStatuses, 0);
     summary.num_problems_by_status[static_cast<int>(BackwardStatus::kNoFreeStates)] =

@@ -22,6 +22,7 @@ a factor (:class:`FactorSpec`)."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 import inspect
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -188,9 +189,28 @@ class Factor(torch.nn.Module):
 
     def forward(self, *args) -> torch.Tensor:
         """:meth:`residual` as one tensor (a hybrid's correction: its parts concatenated in
-        residual order); what the solver and ``torch.func.functional_call`` call."""
-        out = self.residual(*args)
+        residual order); what the solver and ``torch.func.functional_call`` call, with the
+        states first, then the data (:meth:`call`)."""
+        out = self.call(*args)
         return out if self.base is None else out.flat()
+
+    def call(self, *args):
+        """:meth:`residual` on its states, then its data (each in declaration order), passed in
+        the order the signature declares them."""
+        order = self.__dict__.get("_order")
+        if order is None:
+            return self.residual(*args)
+        ordered = [None] * len(args)
+        for position, value in zip(order, args):
+            ordered[position] = value
+        return self.residual(*ordered)
+
+    def bind_order(self, is_state: Sequence[bool]) -> None:
+        """Records where the states and the data sit in the signature (``is_state`` per
+        parameter), for :meth:`call`; None when the states already come first."""
+        order = ([i for i, s in enumerate(is_state) if s]
+                 + [i for i, s in enumerate(is_state) if not s])
+        self.__dict__["_order"] = None if order == sorted(order) else order
 
 
 class Builtin:
@@ -236,7 +256,13 @@ class Builtin:
         """The residual in PyTorch, (reference states..., data...) -> [n, m], the same function
         as the C++ kernel (tests check it): the data's gradients come from it. None: the data
         has no gradient (weights still do)."""
-        return REFERENCE_RESIDUALS.get(self.cls.__name__)
+        name = self.cls.__name__
+        if name == "PnPFactorBatch" and len(self.data) != 2:
+            return None                 # the camera-from-rig overload: no reference
+        reference = REFERENCE_RESIDUALS.get(name)
+        if reference is not None and "z_threshold" in self.kwargs:
+            return functools.partial(reference, z_threshold=float(self.kwargs["z_threshold"]))
+        return reference
 
     def reference_kinds(self, slots: Sequence[StateType]) -> List[StateType]:
         """The state types the reference residual reads (default: the slots')."""
@@ -258,9 +284,11 @@ class Builtin:
         return {}
 
     def key(self) -> tuple:
-        """Equal for equal built-ins (class, names, the identity of the other arguments)."""
-        return (self.cls, self.slots, self.data,
-                tuple(sorted((k, id(v)) for k, v in self.kwargs.items())))
+        """Equal for equal built-ins (wrapper type, class, names, the other arguments: numbers
+        and strings by value, objects by identity)."""
+        return (type(self), self.cls, self.slots, self.data,
+                tuple(sorted((k, v if isinstance(v, (bool, int, float, str)) else id(v))
+                             for k, v in self.kwargs.items())))
 
     def __repr__(self) -> str:
         return f"pt.Builtin({self.cls.__name__}, slots={self.slots}, data={self.data})"
@@ -669,6 +697,9 @@ def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequen
     named data arrays (example values ``data``, used to infer the residual size)."""
     owner = type(factor).__name__
     params = list(inspect.signature(factor.residual).parameters.values())
+    hints = _annotations(factor.residual)
+    factor.bind_order([p.name in factor.base.slots if factor.base is not None
+                       else isinstance(hints.get(p.name), StateType) for p in params])
     if factor.base is not None:
         names = list(factor.base.slots)
         reads, rest = [], []
@@ -679,7 +710,6 @@ def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequen
             raise TypeError(f"{owner}.residual: read the base's slots in their order "
                             f"{names} (got {[p.name for p in reads]}).")
     else:
-        hints = _annotations(factor.residual)
         reads = [p for p in params if isinstance(hints.get(p.name), StateType)]
         rest = [p for p in params if not isinstance(hints.get(p.name), StateType)]
         read_slots = list(range(len(reads)))
@@ -695,7 +725,7 @@ def describe(factor: Factor, slot_types: Sequence[StateType], data_names: Sequen
     with torch.no_grad():
         args = ([slot_types[k].identity(1, device) for k in read_slots]
                 + [data[i][:1] for i in data_read])
-        out = factor.residual(*args)
+        out = factor.call(*args)
     if factor.base is not None:
         ranges, size = _correction_ranges(owner, factor.base, out, base_residual_size)
     else:
@@ -778,8 +808,9 @@ REFERENCE_RESIDUALS: Dict[str, Callable[..., torch.Tensor]] = {
     "Similarity3BetweenFactorBatch": lambda A, B, D: sim3_log(mm(D, mm(sim3_inverse(A), B))),
     "PointToPointFactorBatch": lambda T, p, q: p - _transform(T, q),
     "PointToPlaneFactorBatch": lambda T, p, q, n: (n * (p - _transform(T, q))).sum(-1, True),
-    "ReprojectionFactorBatch": lambda T, P, z: _project(T, P) - z,
-    "PnPFactorBatch": lambda T, z, P: _project(T, P) - z,
+    "ReprojectionFactorBatch": lambda T, P, z, z_threshold=1e-3: _reprojection(T, P, z,
+                                                                                z_threshold),
+    "PnPFactorBatch": lambda T, z, P, z_threshold=1e-3: _reprojection(T, P, z, z_threshold),
 }
 
 
@@ -788,11 +819,13 @@ def _transform(T: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     return (T[:, :3, :3] * q[:, None, :]).sum(-1) + T[:, :3, 3]
 
 
-def _project(T: torch.Tensor, P: torch.Tensor, z_threshold: float = 1e-3) -> torch.Tensor:
-    """P_c = R^T (P - t) projected, xy / z; 0 where P_c.z < z_threshold (as the kernels)."""
+def _reprojection(T: torch.Tensor, P: torch.Tensor, observation: torch.Tensor,
+                  z_threshold: float) -> torch.Tensor:
+    """P_c = R^T (P - t) projected, xy / z, minus the observation; the whole residual 0 where
+    P_c.z < z_threshold (as the kernels)."""
     d = P - T[:, :3, 3]
     pc = (T[:, :3, :3] * d[:, :, None]).sum(-2)
     z = pc[:, 2:]
     valid = z >= z_threshold
-    return torch.where(valid, pc[:, :2] / torch.where(valid, z, torch.ones_like(z)),
-                       torch.zeros_like(pc[:, :2]))
+    r = pc[:, :2] / torch.where(valid, z, torch.ones_like(z)) - observation
+    return torch.where(valid, r, torch.zeros_like(r))

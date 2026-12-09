@@ -187,6 +187,7 @@ class Solver(torch.nn.Module):
             raise TypeError(f"Solver: expected a pycunls.torch.Problem, got "
                             f"{type(problem).__name__}.")
         engine = self._engine(problem)
+        engine.bounds = problem.bounds()      # loaded with the values (not differentiated)
         params = [p for m in engine.structure.modules() for p in m.parameters()
                   if p.requires_grad]
         flats = _solve_op(engine.id, problem.values(), params)
@@ -269,6 +270,7 @@ class _Engine:
         self.stream, self.gradients = solver._stream, solver._gradients
         self.summary: Any = None
         self.backward_summary: Any = None
+        self.bounds: List[Optional[tuple]] = []   # the next solve's bounds (Problem.bounds())
         self.solution_shapes = [tuple(b.values.shape) for b in structure.states]
         self._initialized = False
         self.id = id(self)
@@ -283,7 +285,7 @@ class _Engine:
     def solve(self, values: List[torch.Tensor]) -> List[torch.Tensor]:
         core = self.structure.core
         with self.stream.joined():
-            self.structure.load(values, self.stream.core)
+            self.structure.load(values, self.stream.core, self.bounds)
             if not self._initialized:
                 self.minimizer.initialize(self.stream.core, core)
                 self._set_up_gradient()
@@ -304,8 +306,8 @@ class _Engine:
             self.backward_summary = self.gradient.backward(self.stream.core, structure.core)
             self.gradients.prepare(structure, plan, self.stream.core)
         # On the caller's stream (see solve), from the gradient's persistent buffers.
-        return self.gradients(structure, plan, self._rbars, self._constant, self._lambda,
-                              wanted, params)
+        return self.gradients(structure, plan, self._rbars, grads, self._lambda, wanted,
+                              params)
 
     def _set_up_gradient(self) -> None:
         """Sizes the gradient's buffers and keeps tensor views of them."""
@@ -315,8 +317,6 @@ class _Engine:
                       for k in range(len(blocks))]
         self._rbars = [torch.from_dlpack(gradient.residual_cotangents(i))
                        for i in range(len(self.structure.factors))]
-        self._constant = [torch.from_dlpack(gradient.constant_state_gradients(k))
-                          if b.has_constants else None for k, b in enumerate(blocks)]
         self._lambda = [torch.from_dlpack(gradient.adjoints(k)) for k in range(len(blocks))]
 
 
@@ -332,7 +332,7 @@ def _solve_op(engine: int, values: List[torch.Tensor],
 
 @_solve_op.register_fake
 def _(engine, values, params):
-    return [torch.empty(shape, device=values[0].device)
+    return [torch.empty(shape, dtype=torch.float32, device=values[0].device)
             for shape in _ENGINES[engine].solution_shapes]
 
 
@@ -348,7 +348,8 @@ def _solve_backward_op(engine: int, wanted: str, grads: List[torch.Tensor],
 @_solve_backward_op.register_fake
 def _(engine, wanted, grads, params):
     shapes = _ENGINES[engine].structure.value_shapes
-    return ([torch.empty(s, device=grads[0].device) for s, w in zip(shapes, wanted) if w == "1"]
+    return ([torch.empty(s, dtype=torch.float32, device=grads[0].device)
+             for s, w in zip(shapes, wanted) if w == "1"]
             + [torch.empty_like(p) for p in params])
 
 
@@ -361,7 +362,8 @@ def _setup_context(ctx, inputs, output):
 
 def _backward(ctx, grads):
     engine = ctx.engine
-    grads = [g if g is not None else torch.zeros(shape, device=engine.structure.device)
+    grads = [g if g is not None else torch.zeros(shape, dtype=torch.float32,
+                                                 device=engine.structure.device)
              for g, shape in zip(grads, engine.solution_shapes)]
     out = _solve_backward_op(engine.id, ctx.wanted, grads, list(ctx.saved_tensors))
     it = iter(out)

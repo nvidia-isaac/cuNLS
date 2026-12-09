@@ -5,6 +5,7 @@
 
 import dataclasses
 import inspect
+import math
 from typing import Optional
 
 import numpy as np
@@ -911,3 +912,219 @@ def test_errors_name_the_fix():
     p.add_factor(pt.VectorPrior(), x[1], target=t)
     pt.Solver()(p)[x].sum().backward()
     assert t.grad is not None
+
+
+# ------------------------------------------------------------------------------------------------
+# Regressions (review of the differentiable solver)
+# ------------------------------------------------------------------------------------------------
+
+
+class DataFirst(pt.Factor):
+    """Data declared before the state: arguments bind by declaration, not states first."""
+
+    def residual(self, target: pt.Data(1), x: pt.Vector(1)):
+        return x - 2 * target
+
+
+def test_arguments_bind_in_declared_order():
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(1), 1, init=1.0)
+    p.add_factor(DataFirst(), x, target=torch.tensor([[2.0]]))
+    assert pt.Solver(**CONVERGED)(p)[x].item() == pytest.approx(4.0, abs=1e-4)
+
+
+def test_bounds_are_reloaded_for_a_reused_structure():
+    solver, out = pt.Solver(**CONVERGED), []
+    for upper in (1.0, 3.0):
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(1), 1, bounds=(torch.tensor([-10.0]), torch.tensor([upper])))
+        p.add_factor(pt.VectorPrior(), x, target=2.0)
+        out.append(solver(p)[x].item())
+    assert solver.num_structures == 1
+    assert out == pytest.approx([1.0, 2.0], abs=1e-3)
+
+
+class AX(pt.Factor):
+    def residual(self, a: pt.Vector(1), x: pt.Vector(1)):
+        return a * x - 1
+
+
+def test_fixed_state_gradient_includes_its_effect_on_the_jacobian():
+    """r = [a x - 1, x]: x* = a / (a² + 1), dx*/da = (1 - a²) / (a² + 1)² (0 at a = 1). The
+    residual-value term alone gives -1/4."""
+    for a0 in (1.0, 2.0):
+        a = torch.tensor([[a0]], device="cuda", requires_grad=True)
+        p = pt.Problem()
+        A = p.add_state(pt.Vector(1), 1, init=a, fixed=0)
+        x = p.add_state(pt.Vector(1), 1)
+        p.add_factor(AX(), A, x)
+        p.add_factor(pt.VectorPrior(), x, target=0.0)
+        pt.Solver(**CONVERGED)(p)[x].sum().backward()
+        assert a.grad.item() == pytest.approx((1 - a0 ** 2) / (a0 ** 2 + 1) ** 2, abs=1e-4)
+
+
+def test_fixed_state_in_the_solution_gets_its_output_gradient():
+    a = torch.tensor([[3.0]], device="cuda", requires_grad=True)
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(1), 2, init=torch.cat([a, torch.zeros(1, 1, device="cuda")]),
+                    fixed=0)
+    p.add_factor(pt.VectorPrior(), x[1], target=1.0)
+    pt.Solver(**CONVERGED)(p)[x][0].sum().backward()
+    assert a.grad.item() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("name", NEW_GROUPS + ["SE3"])
+def test_fixed_group_state_gradient_matches_finite_differences(name):
+    """A fixed anchor A, a free state tied to it by a between and pulled by a weak prior
+    (nearly consistent): dL/dA along A Exp(εd) equals central differences."""
+    torch.manual_seed(5)
+    kind, exp, dim, _, inverse, hat, prior, between = GROUPS[name]
+    A, D = (exp(0.4 * torch.randn(1, dim, device="cuda")) for _ in range(2))
+    B = pt.mm(A, inverse(D))
+    W = torch.randn(1, *A.shape[1:], device="cuda")
+    solver, prior_f, between_f = pt.Solver(**CONVERGED), prior(), between()
+
+    def loss(anchor):
+        p = pt.Problem()
+        a = p.add_state(kind, 1, init=anchor, fixed=0)
+        x = p.add_state(kind, 1, init=B)
+        p.add_factor(between_f, a, x, delta=D)
+        p.add_factor(prior_f, x, target=B, weight=0.3)
+        return (solver(p)[x] * W).sum()
+
+    anchor = A.clone().requires_grad_(True)
+    loss(anchor).backward()
+    d = torch.randn(1, dim, device="cuda")
+    analytic = (anchor.grad * pt.mm(A, hat(d))).sum().item()
+    eps = 1e-2
+    with torch.no_grad():
+        fd = (loss(pt.mm(A, exp(eps * d))) - loss(pt.mm(A, exp(-eps * d)))).item() / (2 * eps)
+    assert abs(analytic - fd) < 2e-2 * max(1.0, abs(fd)), (analytic, fd)
+
+
+@pytest.mark.parametrize("angle", [math.pi - 0.1, math.pi - 0.01, math.pi - 1e-4, math.pi])
+def test_so3_log_is_accurate_near_a_half_turn(angle):
+    axis = torch.nn.functional.normalize(torch.randn(64, 3, device="cuda"), dim=-1)
+    R = pt.so3_exp(angle * axis)
+    w = pt.so3_log(R)
+    torch.testing.assert_close(w.norm(dim=-1), torch.full((64,), angle, device="cuda"),
+                               atol=2e-6, rtol=0)
+    torch.testing.assert_close(pt.so3_exp(w), R, atol=2e-5, rtol=0)
+
+
+def test_camera_references_follow_the_configured_depth_cutoff():
+    """Behind the cutoff the whole residual is zero (as the kernel), with the cutoff the factor
+    was built with."""
+    T = torch.eye(4, device="cuda")[None]
+    P = torch.tensor([[0.1, 0.2, 0.01]], device="cuda")          # depth 0.01
+    z = torch.tensor([[0.3, -0.4]], device="cuda")
+    default = pt.Reprojection().reference()(T, P, z)
+    strict = pt.Builtin(pycunls.ReprojectionFactorBatch, slots=("pose", "point"),
+                        data=("observation",), z_threshold=0.02).reference()(T, P, z)
+    torch.testing.assert_close(default, P[:, :2] / P[:, 2:] - z)
+    torch.testing.assert_close(strict, torch.zeros_like(z))
+    rig = pt.Builtin(pycunls.PnPFactorBatch, slots=("pose",),
+                     data=("observation", "camera_from_rig", "point"))
+    assert rig.reference() is None                                  # no reference: an error
+
+
+def test_gradient_functions_are_keyed_by_state_types():
+    solver = pt.Solver(**CONVERGED)
+    for d in (1, 2):
+        z = torch.ones(1, d, device="cuda", requires_grad=True)
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(d), 1, name="x")
+        p.add_factor(pt.VectorPrior(), x, target=z)
+        p.add_factor(pt.VectorPrior(), x, target=0.0)
+        (solver(p)[x] ** 2).sum().backward()
+        torch.testing.assert_close(z.grad, torch.full((1, d), 0.5, device="cuda"))
+
+
+def test_a_factor_set_without_factors_is_skipped():
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(1), 1)
+    p.add_factor(pt.VectorPrior(), x[0], count=0, target=0.0)
+    p.add_factor(pt.VectorPrior(), x, target=1.0)
+    assert pt.Solver(**CONVERGED)(p)[x].item() == pytest.approx(1.0, abs=1e-4)
+
+
+def test_solves_with_float64_as_the_default_dtype():
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(1), 1)
+        p.add_factor(pt.VectorPrior(), x, target=1.0)
+        assert pt.Solver(**CONVERGED)(p)[x].item() == pytest.approx(1.0, abs=1e-4)
+    finally:
+        torch.set_default_dtype(previous)
+
+
+class BaseOnly(pt.Factor):
+    def __init__(self):
+        super().__init__(base=pt.VectorPrior())
+
+    def residual(self, x):
+        return pt.ResidualCorrection(residual=0 * x)
+
+
+def test_hybrid_data_read_by_the_base_has_no_gradient_and_says_so():
+    z = torch.tensor([[2.0]], device="cuda", requires_grad=True)
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(1), 1)
+    p.add_factor(BaseOnly().cuda(), x, target=z)
+    with pytest.raises(NotImplementedError, match="read by its built-in base"):
+        pt.Solver(**CONVERGED)(p)[x].sum().backward()
+
+
+def test_builtin_and_articulation_identities_include_their_behaviour():
+    class Wrapped(pt.Builtin):
+        def reference(self):
+            return None
+    plain = pt.Builtin(pycunls.PriorVectorFactorBatch, slots=("x",), data=("target",))
+    wrapped = Wrapped(pycunls.PriorVectorFactorBatch, slots=("x",), data=("target",))
+    assert plain.key() != wrapped.key()
+    assert pt.Builtin(pycunls.ReprojectionFactorBatch, slots=("pose", "point"),
+                      data=("observation",), z_threshold=0.02).key() == \
+        pt.Builtin(pycunls.ReprojectionFactorBatch, slots=("pose", "point"),
+                   data=("observation",), z_threshold=0.02).key()      # by value
+
+
+class Anchored(torch.nn.Module):
+    """A fixed SE(2) anchor from a parameter: its gradient runs through the fixed-state path."""
+
+    def __init__(self):
+        super().__init__()
+        self.xi = torch.nn.Parameter(torch.tensor([[0.3, -0.2, 0.1]]))
+        self.solver = pt.Solver(iterations=5)
+        self.prior, self.between = pt.SE2Prior(), pt.SE2Between()
+
+    def forward(self, delta):
+        p = pt.Problem()
+        a = p.add_state(pt.SE2, 1, init=pt.se2_exp(self.xi), fixed=0)
+        x = p.add_state(pt.SE2, 1)
+        p.add_factor(self.between, a, x, delta=delta)
+        p.add_factor(self.prior, x, target=torch.eye(3, device="cuda")[None], weight=0.1)
+        return self.solver(p)[x][:, :2, 2].square().sum()
+
+
+def test_cuda_graph_captures_a_fixed_group_state_gradient():
+    model = Anchored().cuda()
+    delta = pt.se2_exp(torch.tensor([[0.5, 0.1, 0.2]], device="cuda"))
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            model.zero_grad(set_to_none=False)
+            model(delta).backward()
+    torch.cuda.current_stream().wait_stream(side)
+    ref = model.xi.grad.clone()
+    graph = torch.cuda.CUDAGraph()
+    model.zero_grad(set_to_none=False)
+    with torch.cuda.graph(graph):
+        model(delta).backward()
+    model.zero_grad(set_to_none=False)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert ref.abs().sum() > 0
+    torch.testing.assert_close(model.xi.grad, ref, atol=1e-6, rtol=1e-5)

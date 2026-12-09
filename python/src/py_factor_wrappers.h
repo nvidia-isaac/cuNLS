@@ -63,7 +63,10 @@ class PyFactorBatch : public cunls::FactorBatch {
   // Forgets every registered graph (the next evaluations call Python again).
   void ClearGraphs();
   // Evaluations served by a registered graph since construction.
-  size_t NumGraphLaunches() const { return graph_launches_; }
+  size_t NumGraphLaunches() const {
+    std::lock_guard<std::mutex> lock(graphs_mutex_);
+    return graph_launches_;
+  }
 
  private:
   mutable std::mutex graphs_mutex_;

@@ -44,7 +44,7 @@ class StateType:
     def storage(self, count: int, constant: Optional[torch.Tensor], device):
         """(the cuNLS state batch of ``count`` states, ``constant`` int32 ids, its storage
         ``[count, ambient]``). Default: a buffer of values the batch reads in place."""
-        buffer = torch.empty((count,) + self.shape, device=device)
+        buffer = torch.empty((count,) + self.shape, dtype=torch.float32, device=device)
         cls, extra = self._core_class()
         if constant is not None and constant.numel():
             batch = cls(buffer, count, constant, constant.numel(), **extra)
@@ -64,7 +64,7 @@ class StateType:
 
     def identity(self, count: int, device) -> torch.Tensor:
         """``count`` identity elements (zeros for vectors)."""
-        return torch.zeros((count,) + self.shape, device=device)
+        return torch.zeros((count,) + self.shape, dtype=torch.float32, device=device)
 
     def plus(self, x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
         """``x ⊞ δ`` to first order in δ: exact derivative at δ = 0 (Jacobians)."""
@@ -119,7 +119,7 @@ class _SO3Type(StateType):
     name, shape, tangent = "SO3", (3, 3), 3
 
     def identity(self, count, device):
-        return torch.eye(3, device=device).repeat(count, 1, 1)
+        return torch.eye(3, dtype=torch.float32, device=device).repeat(count, 1, 1)
 
     def plus(self, x, d):
         return x + mm(x, so3_hat(d))
@@ -138,7 +138,7 @@ class _SE3Type(StateType):
     name, shape, tangent = "SE3", (4, 4), 6
 
     def identity(self, count, device):
-        return torch.eye(4, device=device).repeat(count, 1, 1)
+        return torch.eye(4, dtype=torch.float32, device=device).repeat(count, 1, 1)
 
     def plus(self, x, d):
         return x + mm(x, se3_hat(d))
@@ -163,7 +163,7 @@ class _MatrixGroupType(StateType):
         self._hat, self._core = hat, core_class
 
     def identity(self, count, device):
-        return torch.eye(self.shape[0], device=device).repeat(count, 1, 1)
+        return torch.eye(self.shape[0], dtype=torch.float32, device=device).repeat(count, 1, 1)
 
     def plus(self, x, d):
         return x + mm(x, self._hat(d))
@@ -176,7 +176,7 @@ class _MatrixGroupType(StateType):
         basis = torch.eye(self.tangent, dtype=x.dtype, device=x.device)
         columns = [mm(x, self._hat(e.expand(x.shape[0], -1))) for e in basis]    # P e_i
         gram = torch.stack([self.to_tangent(x, c) for c in columns], -1)         # PᵀP
-        coeffs = torch.linalg.solve(gram, g)
+        coeffs = torch.linalg.solve_ex(gram, g)[0]   # no error check: no host read (capture)
         return mm(x, self._hat(coeffs))
 
     def _core_class(self):
@@ -210,7 +210,7 @@ class Articulation(StateType):
 
     def __init__(self, topology, limits: bool = True):
         self.topology, self.limits = topology, limits
-        self.name = f"Articulation@{id(topology):x}"
+        self.name = f"Articulation@{id(topology):x}{'' if limits else '/unlimited'}"
         self.shape, self.tangent = (topology.coord_count,), topology.dof_count
         self.bounded = bool(limits and topology.has_limits)
         types, qs, ds = topology.joint_types, topology.joint_q_start, topology.joint_qd_start
@@ -222,7 +222,7 @@ class Articulation(StateType):
         for q0, kind, _, n in self._joints:     # quaternion coordinates: |dq/dδ|² = 1/4
             for c in range(q0 + (3 if kind == "free" else 0), q0 + n if kind != "scalar" else q0):
                 scale[c] = 4.0
-        self._scale = torch.tensor(scale)
+        self._scale = torch.tensor(scale, dtype=torch.float32)
         self._ancestors = None
 
     def storage(self, count, constant, device):
@@ -244,13 +244,17 @@ class Articulation(StateType):
         batch.set_joint_q(values.contiguous(), len(values), stream)
 
     def identity(self, count, device):
-        q = torch.zeros(count, self.topology.coord_count, device=device)
+        q = torch.zeros(count, self.topology.coord_count, dtype=torch.float32, device=device)
         for q0, kind, _, n in self._joints:
             if kind != "scalar":
                 q[:, q0 + n - 1] = 1.0           # quaternion w
         return q
 
     def plus(self, x, d):
+        return x + self._step(x, d)
+
+    def _step(self, x, d):
+        """P δ: the coordinates' first-order change for a tangent step δ."""
         steps = []
         for q0, kind, d0, n in self._joints:
             if kind == "scalar":
@@ -262,14 +266,14 @@ class Articulation(StateType):
             w = d[:, d0:d0 + 3]                  # quat <- Exp(w) quat, to first order
             pure = torch.cat([w, torch.zeros_like(w[:, :1])], -1)
             steps.append(0.5 * quaternion_multiply(pure, x[:, q0:q0 + 4]))
-        return x + torch.cat(steps, -1)
+        return torch.cat(steps, -1)
 
     def to_tangent(self, x, g):
         zeros = x.new_zeros(x.shape[0], self.tangent)
-        return torch.func.vjp(lambda d: self.plus(x, d), zeros)[1](g)[0]
+        return torch.func.vjp(lambda d: self._step(x, d), zeros)[1](g)[0]
 
     def to_ambient(self, x, g):
-        return (self.plus(x, g) - x) * self._scale.to(x.device)    # P (PᵀP)⁻¹ g
+        return self._step(x, g) * self._scale.to(x.device)    # P (PᵀP)⁻¹ g
 
     def ancestors(self, device) -> torch.Tensor:
         """``[link_count, dof_count]`` bool: which DOFs move each link."""

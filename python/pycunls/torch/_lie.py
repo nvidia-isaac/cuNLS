@@ -54,6 +54,11 @@ def se3_hat(xi: torch.Tensor) -> torch.Tensor:
     return torch.cat([top, torch.zeros_like(top[..., :1, :])], -2)
 
 
+def _safe(x: torch.Tensor, use: torch.Tensor) -> torch.Tensor:
+    """x where ``use``, else 1: a denominator whose unused branch stays finite under AD."""
+    return torch.where(use, x, torch.ones_like(x))
+
+
 def _coefficients(theta2: torch.Tensor):
     """A = sin θ / θ, B = (1 - cos θ) / θ², C = (θ - sin θ) / θ³."""
     small = theta2 < _SMALL
@@ -77,15 +82,29 @@ def so3_exp(w: torch.Tensor) -> torch.Tensor:
 
 
 def so3_log(R: torch.Tensor) -> torch.Tensor:
-    """``[..., 3, 3]`` -> ``[..., 3]``. Not valid near θ = π."""
+    """``[..., 3, 3]`` -> ``[..., 3]``, at every angle (as the kernels): θ = atan2(|v|, cos θ)
+    with v = vee((R - Rᵀ) / 2) = sin θ n; a series near the identity; near a half-turn (where v
+    carries no axis) the axis from the symmetric part (R + Rᵀ) / 2 - cos θ I
+    = (1 - cos θ) n nᵀ."""
     s = 0.5 * torch.stack([R[..., 2, 1] - R[..., 1, 2], R[..., 0, 2] - R[..., 2, 0],
                            R[..., 1, 0] - R[..., 0, 1]], -1)    # sin θ · axis
     c = 0.5 * (R[..., 0, 0] + R[..., 1, 1] + R[..., 2, 2] - 1)   # cos θ
     ns = (s * s).sum(-1)
-    small = ns < _SMALL
-    sin_t = torch.sqrt(torch.where(small, torch.ones_like(ns), ns))
-    scale = torch.where(small, 1 + ns / 6, torch.atan2(sin_t, c) / sin_t)
-    return scale[..., None] * s
+    series = (ns < _SMALL) & (c > 0)
+    half_turn = (ns < 1e-6) & (c <= 0)
+    sin_t = torch.sqrt(_safe(ns, ~series & ~half_turn))
+    theta = torch.atan2(sin_t, c)
+    scale = torch.where(series, 1 + ns / 6, theta / sin_t)
+    # Near π: the column of the symmetric part with the largest diagonal, signed along v.
+    B = 0.5 * (R + R.transpose(-1, -2)) - c[..., None, None] * _eye3(s)
+    best = torch.diagonal(B, dim1=-2, dim2=-1).argmax(-1)
+    n = torch.gather(B, -1, best[..., None, None].expand(B.shape[:-1] + (1,)))[..., 0]
+    n = n * torch.where((n * s).sum(-1) < 0, -1.0, 1.0)[..., None]
+    nn = (n * n).sum(-1)
+    positive = ns > 0
+    theta_pi = torch.where(positive, torch.atan2(torch.sqrt(_safe(ns, positive)), c), torch.pi)
+    axis = n * (theta_pi / torch.sqrt(_safe(nn, half_turn)))[..., None]
+    return torch.where(half_turn[..., None], axis, scale[..., None] * s)
 
 
 def se3_exp(xi: torch.Tensor) -> torch.Tensor:
@@ -132,11 +151,6 @@ def _se3(R: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
 # [R t; 0 1/s], tangent [u_x, u_y, θ, λ = log s]; Sim(3) a 4 x 4 [R t; 0 1/s], tangent
 # [ω, u, λ]. All with right perturbation x Exp(δ).
 # ------------------------------------------------------------------------------------------------
-
-
-def _safe(x: torch.Tensor, use: torch.Tensor) -> torch.Tensor:
-    """x where ``use``, else 1: a denominator whose unused branch stays finite under AD."""
-    return torch.where(use, x, torch.ones_like(x))
 
 
 def so2_hat(theta: torch.Tensor) -> torch.Tensor:

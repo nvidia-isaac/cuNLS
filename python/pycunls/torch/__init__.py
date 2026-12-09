@@ -31,12 +31,14 @@ Build the problem from tensors in your model's ``forward`` and solve it with a
             return x1 - x0 - dt[:, None] * self.net(torch.cat([x0, u], -1))
 
     class Planner(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, horizon):
             super().__init__()
+            self.horizon = horizon
             self.dynamics = Dynamics()
             self.solver = pt.Solver(iterations=10)
 
         def forward(self, x0, goal):                # [B, 2], [B, 2]
+            N = self.horizon
             p = pt.Problem(batch_size=x0.shape[0])
             x = p.add_state(pt.Vector(2), N + 1, init=x0[:, None], fixed=0)
             u = p.add_state(pt.Vector(2), N)
@@ -44,10 +46,14 @@ Build the problem from tensors in your model's ``forward`` and solve it with a
             p.add_factor(pt.VectorPrior(), x[-1], target=goal[:, None], weight=10.0)
             return self.solver(p)[u]                # [B, N, 2], differentiable
 
+    planner = Planner(horizon=20).cuda()            # the solve runs on the GPU
+    u = planner(torch.zeros(8, 2, device="cuda"), torch.ones(8, 2, device="cuda"))
+
 Instances of different structures (counts, connections) form one batch with
-``pt.Problem.batch([...])``. The solution is differentiable with respect to every tensor the
-problem was built from (factor data, fixed states' values) and the factors' parameters, by
-implicit differentiation at the solution (one extra linear solve).
+``pt.Problem.batch([...])``. The solution is differentiable, by implicit differentiation at the
+solution (one extra linear solve), with respect to the factors' parameters, the weights, the
+fixed states' values, and the factor data of PyTorch factors and of the built-ins that have a
+PyTorch reference residual (``pt.Builtin`` wraps any other factor batch: its weights only).
 """
 
 from ._factors import (Builtin, Correction, Data, Factor, LinkOrientation, LinkPose,

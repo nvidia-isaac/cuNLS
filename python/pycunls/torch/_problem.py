@@ -385,10 +385,17 @@ class Problem:
         for f in self._factors:
             present = [seg for seg in f.segments if seg.total]   # instances with these factors
             for name in f.data:
-                out.append(torch.cat([flatten_padded(seg.data[name], seg.counts) for seg in present]))
+                out.append(_join([flatten_padded(seg.data[name], seg.counts) for seg in present],
+                                 f.segments[0].data.get(name)))
             if f.weighted:
-                out.append(torch.cat([flatten_padded(seg.weight, seg.counts) for seg in present]))
+                out.append(_join([flatten_padded(seg.weight, seg.counts) for seg in present],
+                                 f.segments[0].weight))
         return out
+
+    def bounds(self) -> List[Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        """Per state set its bounds ``(lower, upper)`` ``[total, *shape]`` (±inf where an
+        instance has none), or None without bounds."""
+        return [state_bounds(s, self._device()) for s in self._states.values()]
 
     # -- internals ------------------------------------------------------------------------------
 
@@ -621,16 +628,28 @@ def _data_names(factor, data: Dict[str, Any], method: str) -> Tuple[str, ...]:
     return tuple(expected)
 
 
+def _join(parts: List[torch.Tensor], like: Optional[torch.Tensor]) -> torch.Tensor:
+    """The parts joined; for a factor set with no factors, an empty ``[0, *item]`` tensor of the
+    type of ``like`` (a segment's ``[reps, width, *item]`` values)."""
+    if parts:
+        return torch.cat(parts)
+    item = tuple(like.shape[2:]) if like is not None else ()
+    dtype = like.dtype if like is not None else torch.float32
+    device = torch.device("cuda", torch.cuda.current_device())
+    return torch.empty((0,) + item, dtype=dtype, device=device)
+
+
 def _empty_states(kind: StateType, reps: int) -> StateSegment:
     device = torch.device("cuda", torch.cuda.current_device())
     return StateSegment(np.zeros(reps, dtype=np.int64),
-                        torch.empty((reps, 0) + kind.shape, device=device),
+                        torch.empty((reps, 0) + kind.shape, dtype=torch.float32, device=device),
                         np.zeros((reps, 0), dtype=bool), None)
 
 
 def _empty_factors(slots: int, reps: int, weighted: bool) -> FactorSegment:
     return FactorSegment(np.zeros(reps, dtype=np.int64), np.zeros((0, slots), dtype=np.int64),
-                         True, {}, torch.empty(reps, 0) if weighted else None, ("empty",))
+                         True, {}, torch.empty(reps, 0, dtype=torch.float32) if weighted else None,
+                         ("empty",))
 
 
 def _occurrences(factors: List[FactorSet]) -> Dict[tuple, FactorSet]:
@@ -642,3 +661,15 @@ def _occurrences(factors: List[FactorSet]) -> Dict[tuple, FactorSet]:
         seen[f.ident()] = k + 1
         out[(f.ident(), k)] = f
     return out
+
+
+def state_bounds(s: StateSet, device) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """A state set's bounds ``(lower, upper)`` ``[total, *shape]``, ±inf for instances without,
+    or None when no instance has bounds."""
+    if all(seg.bounds is None for seg in s.segments):
+        return None
+    return tuple(torch.cat([
+        (flatten_padded(seg.bounds[i], seg.counts) if seg.bounds is not None else
+         torch.full((int(seg.counts.sum()),) + s.kind.shape, sign * float("inf"),
+                    dtype=torch.float32, device=device))
+        for seg in s.segments]).contiguous() for i, sign in ((0, -1.0), (1, 1.0)))

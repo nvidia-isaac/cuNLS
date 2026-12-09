@@ -68,7 +68,8 @@ __global__ void EntrySlotKernel(int num_rows, const int *row_offsets, const int 
   const Unknown a = unknowns[warp];
   const size_t mm = static_cast<size_t>(m) * m;
   const size_t base = static_cast<size_t>(a.problem * num_stages + a.stage) * mm;
-  for (int e = row_offsets[warp] + lane; e < row_offsets[warp + 1]; e += kWarp) {
+  // 64-bit cursor: e + kWarp must not wrap for rows that start near INT_MAX.
+  for (int64_t e = row_offsets[warp] + lane; e < row_offsets[warp + 1]; e += kWarp) {
     const Unknown c = unknowns[col_ids[e]];
     int slot = -1, code = 0;
     if (a.problem != c.problem) {
@@ -452,8 +453,18 @@ bool BlockTridiagonalSolver::Initialize(cudaStream_t stream, const Problem &prob
     return Fail("the block storage exceeds 2^31 floats");
   }
   // The block slot of every nonzero, on the device (the matrix has millions of nonzeros).
-  const dvector<Unknown> d_unknowns(unknowns);
-  dvector<int> error(std::vector<int>{0, 0, 0});
+  // Uploads on `stream`, ordered before the kernel (a pageable cudaMemcpy may return before
+  // its DMA completes, and the kernel's stream need not be ordered with the default stream).
+  dvector<Unknown> d_unknowns(unknowns.size());
+  const int no_error[3] = {0, 0, 0};
+  dvector<int> error(3);
+  if (!unknowns.empty()) {
+    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(d_unknowns.data(), unknowns.data(),
+                                        unknowns.size() * sizeof(Unknown), cudaMemcpyHostToDevice,
+                                        stream));
+  }
+  THROW_ON_CUDA_ERROR(
+      cudaMemcpyAsync(error.data(), no_error, sizeof(no_error), cudaMemcpyHostToDevice, stream));
   entry_slot_.resize(spd_matrix.NumNonZeros());
   if (num_rows_ > 0) {
     const size_t threads = num_rows_ * static_cast<size_t>(kWarp);

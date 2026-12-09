@@ -197,9 +197,10 @@ TEST(Backward, ColumnScalingGivesTheSameGradients) {
 }
 
 TEST(Backward, EveryLinearSolverGivesTheSameGradients) {
-  for (const auto type : {SparseLinearSolverType::cuDSS, SparseLinearSolverType::DenseLDLT,
-                          SparseLinearSolverType::DenseCholesky, SparseLinearSolverType::DenseQR,
-                          SparseLinearSolverType::BlockSparsePCG}) {
+  for (const auto type : test_utils::AvailableSolverTypes(
+           {SparseLinearSolverType::cuDSS, SparseLinearSolverType::DenseLDLT,
+            SparseLinearSolverType::DenseCholesky, SparseLinearSolverType::DenseQR,
+            SparseLinearSolverType::BlockSparsePCG})) {
     SCOPED_TRACE(static_cast<int>(type));
     LinearProblem lp(3);
     LevenbergMarquardtMinimizerOptions options;
@@ -264,6 +265,45 @@ TEST(Backward, RequiresTheProblemSetUpAndLastSolved) {
   EXPECT_THROW(gradient.Backward(stream.GetStream(), other.problem), std::invalid_argument);
   gradient.Initialize(stream.GetStream(), lp.problem);
   EXPECT_EQ(gradient.Backward(stream.GetStream(), lp.problem).status, BackwardStatus::kOk);
+}
+
+TEST(Backward, RejectsSizesChangedSinceInitialize) {
+  LinearProblem lp(2);
+  GaussNewtonMinimizer gn;
+  CudaStream stream;
+  gn.Minimize(stream.GetStream(), lp.problem);
+  SolutionGradient gradient(gn);
+  gradient.Initialize(stream.GetStream(), lp.problem);
+  lp.priors.SetNumActiveFactors(1);  // the free columns stay the same, the factors do not
+  EXPECT_THROW(gradient.Backward(stream.GetStream(), lp.problem), std::invalid_argument);
+}
+
+/** Every state constant: nothing to solve, and every output is zero (not stale). */
+TEST(Backward, NoFreeStatesGivesZeroOutputs) {
+  CudaStream stream;
+  DeviceVector<float> x(std::vector<float>{1.f, 2.f}), z(std::vector<float>{0.f, 0.f});
+  DeviceVector<int> constant(std::vector<int>{0});
+  VectorStateBatch<2> batch(x.data(), 1, constant.data(), 1);
+  batch.SetNumActiveStates(1, 1);
+  PriorVectorFactorBatch<2> prior(reinterpret_cast<const Vector<2> *>(z.data()), 1);
+  prior.SetNumActiveFactors(1);
+  Problem problem;
+  problem.AddStateBatch(&batch);
+  problem.AddFactorBatch(&prior, {x.data()});
+  GaussNewtonMinimizer gn;
+  gn.Minimize(stream.GetStream(), problem);
+  SolutionGradient gradient(gn);
+  gradient.Initialize(stream.GetStream(), problem);
+  for (const float *out : {gradient.ResidualCotangents(0), gradient.ConstantStateGradients(0),
+                           gradient.Adjoints(0)}) {  // stale values from an earlier call
+    THROW_ON_CUDA_ERROR(cudaMemset(const_cast<float *>(out), 0x7f, 2 * sizeof(float)));
+  }
+  const auto back = gradient.Backward(stream.GetStream(), problem);
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+  EXPECT_EQ(back.status, BackwardStatus::kNoFreeStates) << back.message;
+  EXPECT_EQ(Read(gradient.ResidualCotangents(0), 2), (std::vector<float>{0.f, 0.f}));
+  EXPECT_EQ(Read(gradient.ConstantStateGradients(0), 2), (std::vector<float>{0.f, 0.f}));
+  EXPECT_EQ(Read(gradient.Adjoints(0), 2), (std::vector<float>{0.f, 0.f}));
 }
 
 /**

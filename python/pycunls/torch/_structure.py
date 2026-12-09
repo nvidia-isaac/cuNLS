@@ -27,7 +27,7 @@ import torch
 from .. import _pycunls_core as _core
 from ._evaluation import Linearizer, TorchFactorBatch
 from ._factors import Factor, FactorSpec, describe
-from ._problem import FactorSet, Problem, StateSet, flatten_padded
+from ._problem import FactorSet, Problem, StateSet, state_bounds
 
 
 @dataclasses.dataclass
@@ -40,6 +40,8 @@ class StateBlock:
     counts: np.ndarray                       # [B] states per instance
     offsets: np.ndarray                      # [B] first row of every instance
     fixed: torch.Tensor                      # [total] bool
+    has_constants: bool                      # any fixed state (known on the host)
+    bounds: Optional[tuple] = None           # (lower, upper) [total, *shape], the batch's
 
     @property
     def kind(self):
@@ -49,10 +51,6 @@ class StateBlock:
     def values(self) -> torch.Tensor:
         """The states' values ``[total, *shape]`` (a view of the storage)."""
         return self.set.kind.values(self.buffer)
-
-    @property
-    def has_constants(self) -> bool:
-        return bool(self.fixed.any())
 
 
 @dataclasses.dataclass
@@ -133,12 +131,17 @@ class Structure:
 
     # -- values in and out ----------------------------------------------------------------------
 
-    def load(self, values: List[torch.Tensor], stream) -> None:
-        """Copies ``Problem.values()`` (of a problem of this structure) into the buffers, on the
-        current stream (``stream``: the same, as a cuNLS stream)."""
+    def load(self, values: List[torch.Tensor], stream,
+             bounds: Optional[List[Optional[tuple]]] = None) -> None:
+        """Copies ``Problem.values()`` and ``Problem.bounds()`` (of a problem of this structure)
+        into the buffers, on the current stream (``stream``: the same, as a cuNLS stream)."""
         states, data = self.split_values(values)
         for b, v in zip(self.states, states):
             b.kind.load(b.batch, b.buffer, v.detach(), stream)
+        for b, new in zip(self.states, bounds or []):
+            if b.bounds is not None and new is not None:
+                b.bounds[0].copy_(new[0].detach())
+                b.bounds[1].copy_(new[1].detach())
         for block, values in zip(self.factors, data):
             for buf, v in zip(block.data, values):
                 buf.copy_(v.detach())
@@ -176,10 +179,14 @@ class Structure:
                 columns = sum(self.states[self.slot_index(block, k)].kind.tangent
                               for k in range(len(block.set.slots)))
                 block.raw_jacobians = torch.empty(out.shape[0], out.shape[1], columns,
-                                                  device=self.device)
+                                                  dtype=torch.float32, device=self.device)
             jac = block.raw_jacobians.data_ptr()
-        block.evaluated.evaluate_items(out.data_ptr(), jac, block.pointers.data_ptr(),
-                                       torch.cuda.current_stream().cuda_stream, 0, len(out))
+        if not block.evaluated.evaluate_items(out.data_ptr(), jac, block.pointers.data_ptr(),
+                                              torch.cuda.current_stream().cuda_stream, 0,
+                                              len(out)):
+            raise RuntimeError(f"Solver: evaluating {block.set.factor!r} for the backward pass "
+                               "failed (its residuals and Jacobians were not written). Fix: check "
+                               "the factor's own error above, then run the step again.")
         return out
 
     def _per_set(self, values: List[torch.Tensor]) -> List[List[torch.Tensor]]:
@@ -230,16 +237,12 @@ class Structure:
         if constant is not None:
             self._keep.append(constant)
         batch, buffer = kind.storage(total, constant, self.device)
-        if any(seg.bounds is not None for seg in s.segments):
-            lower, upper = (torch.cat([
-                (flatten_padded(seg.bounds[i], seg.counts) if seg.bounds is not None else
-                 torch.full((int(seg.counts.sum()),) + kind.shape, sign * float("inf"),
-                            device=self.device))
-                for seg in s.segments]).contiguous() for i, sign in ((0, -1.0), (1, 1.0)))
-            batch.set_bounds(lower, upper)
-            self._keep += [lower, upper]
+        bounds = state_bounds(s, self.device)
+        if bounds is not None:
+            bounds = tuple(b.detach().clone() for b in bounds)    # persistent, refreshed by load
+            batch.set_bounds(*bounds)
         self.core.add_state_batch(batch)
-        return StateBlock(s, buffer, batch, counts, offsets, fixed)
+        return StateBlock(s, buffer, batch, counts, offsets, fixed, bool(fixed_np.any()), bounds)
 
     def _factor_block(self, f: FactorSet, values: List[torch.Tensor],
                       linearizers: Dict[tuple, Linearizer], compile: bool) -> FactorBlock:
@@ -294,7 +297,7 @@ class Structure:
         pointers = torch.stack(
             [b.buffer.data_ptr() + table[:, k].long() * (b.buffer[0].numel() * 4)
              for k, b in enumerate(slot_states)], 1).contiguous()
-        raw = torch.empty(total, evaluated.residuals_size, device=self.device)
+        raw = torch.empty(total, evaluated.residuals_size, dtype=torch.float32, device=self.device)
         return FactorBlock(f, table, data, weight, pointers, raw, evaluated, spec, reference)
 
     def _table(self, f: FactorSet) -> np.ndarray:

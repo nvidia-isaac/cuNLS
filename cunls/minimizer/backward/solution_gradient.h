@@ -107,12 +107,16 @@ class SolutionGradient {
    * ConstantStateGradients(). Re-linearizes at the solution (the problem's
    * states) and runs one linear solve.
    *
+   * When every state is constant there is nothing to solve: the outputs
+   * (ResidualCotangents(), ConstantStateGradients(), Adjoints()) are zero.
+   *
    * @return Status per subproblem (counts, the most severe, message with the
    *         fix); with MinimizerOptions::real_time nothing is read back
    *         (status kOk, no counts).
    * @throws std::invalid_argument if `problem` is not the one of Initialize()
-   *         and of the minimizer's last solve, or its sizes changed, or the
-   *         stream is being captured and the call would read back.
+   *         and of the minimizer's last solve, or its sizes (states, constant
+   *         states, factors) changed since Initialize(), or the stream is being
+   *         captured and the call would read back.
    */
   BackwardSummary Backward(cudaStream_t stream, const Problem &problem);
 
@@ -168,6 +172,8 @@ class SolutionGradient {
   dvector<float> damping_;                           ///< μ diag(S H S).
   dvector<float> raw_residuals_;                     ///< Raw residuals of one batch (pullbacks).
   dvector<float> workspace_;                         ///< Loss workspace of one batch (pullbacks).
+  /// The sizes Initialize() set the buffers up for (see Sizes()); Backward() checks them.
+  std::vector<size_t> sizes_;
 };
 
 }  // namespace cunls

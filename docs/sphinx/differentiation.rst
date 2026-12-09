@@ -14,8 +14,11 @@ What is differentiable
 =========================================================  ==========================================
 Input                                                      Gradient
 =========================================================  ==========================================
-Factor data (measurements, references, targets, weights)   yes
-Values of constant (fixed) states                          yes
+Factor data (measurements, references, targets)            yes for PyTorch factors and built-ins
+                                                           with a PyTorch reference residual
+                                                           (others: an error naming the fix)
+Factor weights                                             yes
+Values of constant (fixed) states                          yes (see below)
 Parameters of factors written in PyTorch                   yes
 Initial values of free states                              exactly zero: the solution does not
                                                            depend on them locally
@@ -26,8 +29,13 @@ The gradient uses the Gauss-Newton Hessian of the solve: it is exact for linear 
 at zero residual, and approximate (the second-order residual terms are dropped) where factors
 disagree strongly at the solution.
 
-* **Robust losses**: exact, ρ'' included (the solve's Hessian drops a loss's negative curvature,
-  as Ceres does; the gradient does not).
+* **Robust losses** (``pycunls.torch``): exact, ρ'' included (the solve's Hessian drops a loss's
+  negative curvature, as Ceres does; the gradient does not). The low-level
+  :class:`pycunls.SolutionGradient` freezes the robust weights: its outputs leave ρ'' out.
+* **Fixed states** (``pycunls.torch``): exact where PyTorch evaluates the residual (PyTorch
+  factors, built-ins with a reference residual); through a factor only C++ evaluates, the part
+  through its Jacobian (how the fixed state changes the free states' Jacobian) is missing, which
+  is exact where that factor's residual is zero.
 * **Box bounds** (:class:`pycunls.AugmentedLagrangianMinimizer`): components held at an active
   bound have zero sensitivity.
 * **Constraints**: differentiated through their augmented-Lagrangian rows at the final multipliers
@@ -140,9 +148,11 @@ the minimizer itself knows nothing about gradients:
    ``NotConverged``, ``SingularSystem``) and a message with the fix.
 3. Read ``residual_cotangents(i)``: ``dL/dr`` of every factor's raw residuals. The gradient of any
    input ``z`` of a factor is ``(∂r/∂z)ᵀ r̄`` plus, at a nonzero residual, ``-rᵀ ∂(Jλ)/∂z``
-   with ``adjoints(k)`` (λ per state; ``pycunls.torch`` adds this term). Read
-   ``constant_state_gradients(k)`` for the constant states.
+   with ``adjoints(k)`` (λ per state), and with a robust loss its ρ'' term: ``pycunls.torch``
+   adds both. ``constant_state_gradients(k)`` is the constant states' part through the residual
+   values (the same two terms are left out). With every state constant all outputs are zero.
 
 The buffers belong to the ``SolutionGradient`` and are sized by ``initialize``: a backward pass
 allocates nothing and, with ``real_time``, reads nothing back, so it can be captured in a CUDA
-graph.
+graph (with any linear solver but ``BlockSparsePCG``, which reads its residual norm back and
+raises when captured).
