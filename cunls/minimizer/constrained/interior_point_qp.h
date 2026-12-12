@@ -92,8 +92,12 @@ struct QpInputs {
  */
 class InteriorPointQp {
  public:
-  /** @brief Sizes the buffers for `rows` and `num_cols` columns of `num_problems` subproblems. */
-  void SetUp(const ConstraintRows &rows, size_t num_cols, size_t num_problems);
+  /**
+   * @brief Sizes the buffers for `rows` and `num_cols` columns of
+   * `num_problems` subproblems, and marks every subproblem as not started (its
+   * next QP starts cold), on `stream`.
+   */
+  void SetUp(cudaStream_t stream, const ConstraintRows &rows, size_t num_cols, size_t num_problems);
 
   /**
    * @brief Solves the QP of every active subproblem into Step(); the others

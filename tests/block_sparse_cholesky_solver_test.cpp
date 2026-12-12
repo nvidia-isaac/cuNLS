@@ -559,13 +559,22 @@ TEST_P(BlockSparseCholeskyBatchTest, ReportsInfiniteDiagonal) {
   for (int i : {0, 200, healthy.n - 1}) {
     HostSystem s = healthy;
     s.At(i, i) = std::numeric_limits<double>::infinity();
-    DeviceSystem d(s);
-    CudaStream stream;
-    BlockSparseCholeskySolver solver;
-    ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
-    bool ok = true;
-    SolveError(solver, stream.GetStream(), s, d, 2, &ok);
-    EXPECT_FALSE(ok) << "infinite diagonal at " << i;
+    for (bool checks : {true, false}) {
+      DeviceSystem d(s);
+      CudaStream stream;
+      BlockSparseCholeskySolver solver(checks);
+      ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
+      bool ok = true;
+      SolveError(solver, stream.GetStream(), s, d, 2, &ok);
+      if (checks) {
+        EXPECT_FALSE(ok) << "infinite diagonal at " << i;
+      }
+      // The failed unknown is non-finite after the repeated solve, with and without checks
+      // (rsqrt(+inf) is 0: a finite value would hide the failure).
+      std::vector<float> x(s.n);
+      d.result.CopyToHost(x.data(), x.size());
+      EXPECT_FALSE(std::isfinite(x[i])) << "infinite diagonal at " << i << ", checks " << checks;
+    }
   }
 }
 

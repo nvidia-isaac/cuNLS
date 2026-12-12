@@ -496,7 +496,7 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   problem.PrepareStatePointers(stream);
   rows_.SetUp(stream, problem, *system_.linear_system, system_.factor_jacobians.data(), partition_,
               static_cast<int>(num_free));
-  qp_.SetUp(rows_, num_free, num_problems_);
+  qp_.SetUp(stream, rows_, num_free, num_problems_);
   for (auto *v : {&neg_gradient_, &curvature_step_, &scaled_step_}) {
     v->resize(num_free);
   }

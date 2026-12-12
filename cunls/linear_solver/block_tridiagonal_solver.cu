@@ -37,8 +37,8 @@ constexpr int kThreads = 256;
 
 unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
 
-/// Pivots below this are replaced and counted in num_singular (read back only with safety
-/// checks on).
+/// Pivots below this are replaced and counted in num_singular (the count read back only with
+/// safety checks on; the per-subproblem flags always make that subproblem's solution NaN).
 constexpr float kPivotFloor = 1e-30f;
 
 __global__ void gather_rhs_kernel(const float *rhs, const int *row_slot, size_t rows,
@@ -48,18 +48,20 @@ __global__ void gather_rhs_kernel(const float *rhs, const int *row_slot, size_t 
 }
 
 /**
- * result[r] = vectors[row_slot[r]]; with `failed` (num_singular[1 + p] per subproblem, safety
- * checks), NaN for the rows of a subproblem with a non-positive pivot: its solution is not
- * reliable, and the other subproblems' are (they are factored apart).
+ * result[r] = vectors[row_slot[r]], NaN for the rows of a subproblem with a non-positive pivot
+ * (num_singular[1 + p], set on the device with or without safety checks): its solution is not
+ * reliable (the pivot was clamped, a finite but meaningless result), and the other subproblems'
+ * are (they are factored apart).
  */
 __global__ void scatter_solution_kernel(const float *vectors, const int *row_slot, size_t rows,
-                                        const int *failed, int slots_per_problem, float *result) {
+                                        const int *num_singular, int slots_per_problem,
+                                        float *result) {
   const size_t r = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (r >= rows) {
     return;
   }
   const int slot = row_slot[r];
-  result[r] = failed != nullptr && failed[1 + slot / slots_per_problem] != 0 ? NAN : vectors[slot];
+  result[r] = num_singular[1 + slot / slots_per_problem] != 0 ? NAN : vectors[slot];
 }
 
 /** Asynchronous copy of an M x M block from global memory into shared rows of stride LD. */
@@ -151,8 +153,9 @@ __global__ void __launch_bounds__(kWarp *kWarps)
     __pipeline_commit();
   };
 
-  float wcol[M];  // column `lane` of W_k
-  float y = 0.f;  // lane i: y_k[i] (forward), x_k[i] (backward)
+  float wcol[M];       // column `lane` of W_k
+  float y = 0.f;       // lane i: y_k[i] (forward), x_k[i] (backward)
+  int bad_pivots = 0;  // lane i: the non-positive pivots it owned (written once, after the pass)
   prefetch(0);
   for (int k = 0; k < K; ++k) {
     __pipeline_wait_prior(0);
@@ -198,11 +201,7 @@ __global__ void __launch_bounds__(kWarp *kWarps)
       const float raw_pivot = __shfl_sync(kFull, s[j], j);
       // A non-positive (or NaN) pivot: the system is singular. Counted, then
       // replaced by a tiny positive one so the recursion completes.
-      // num_singular[0] counts them, num_singular[1 + p] flags the subproblem.
-      if (lane == j && !(raw_pivot > kPivotFloor)) {
-        atomicAdd(num_singular, 1);
-        num_singular[1 + p] = 1;
-      }
+      bad_pivots += lane == j && !(raw_pivot > kPivotFloor);
       const float pivot = fmaxf(raw_pivot, kPivotFloor);
       const float inv = rsqrtf(pivot);
       const float d = pivot * inv;
@@ -265,6 +264,13 @@ __global__ void __launch_bounds__(kWarp *kWarps)
       StoreBlock<M, LW>(C + static_cast<size_t>(k) * MM, Wsh, lane);
     }
     __syncwarp();
+  }
+
+  // num_singular[0] counts the non-positive pivots, num_singular[1 + p] flags the subproblem
+  // (its solution is NaN): one write per lane that owned one, outside the pivot loop.
+  if (bad_pivots > 0) {
+    atomicAdd(num_singular, bad_pivots);
+    num_singular[1 + p] = 1;
   }
 
   // Back substitution. The forward pass's global writes must be visible to
@@ -594,8 +600,8 @@ bool BlockTridiagonalSolver::SubstituteOnly(cudaStream_t stream, const dvector<f
   kSolveKernels[stage_size_ - 1]<<<grid, kWarp * kSolveWarps, 0, stream>>>(
       static_cast<int>(num_problems_), num_stages_, blocks_.data(), c_offset, vectors_.data());
   scatter_solution_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(
-      vectors_.data(), row_slot_.data(), num_rows_, safety_checks_ ? num_singular_.data() : nullptr,
-      num_stages_ * stage_size_, result.data());
+      vectors_.data(), row_slot_.data(), num_rows_, num_singular_.data(), num_stages_ * stage_size_,
+      result.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
   return true;
 }
@@ -618,8 +624,8 @@ bool BlockTridiagonalSolver::FactorAndSolve(cudaStream_t stream, const dvector<f
                                              stage_sizes_.data(), blocks_.data(), c_offset,
                                              vectors_.data(), num_singular_.data());
   scatter_solution_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(
-      vectors_.data(), row_slot_.data(), num_rows_, safety_checks_ ? num_singular_.data() : nullptr,
-      num_stages_ * stage_size_, result.data());
+      vectors_.data(), row_slot_.data(), num_rows_, num_singular_.data(), num_stages_ * stage_size_,
+      result.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
   if (safety_checks_) {
     int num_singular = 0;

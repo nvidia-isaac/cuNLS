@@ -560,6 +560,13 @@ class Controller:
     def __init__(self, horizon: Horizon, problem, options, real_time=None):
         self.horizon, self.problem = horizon, problem
         self._sqp = isinstance(options, pycunls.SequentialQuadraticMinimizerOptions)
+        if real_time is not None and options.base_options.real_time:
+            raise ValueError(
+                "Horizon.build: real_time=(...) switches from a converging first solve to the "
+                "fixed budget, but the options are already real time (got "
+                "base_options.real_time=True with real_time=" + repr(tuple(real_time)) +
+                "). Fix: pass options with base_options.real_time=False, or omit real_time to "
+                "solve every step with the given options.")
         # Copies: a minimizer's options are fixed at construction, and the caller's stay theirs.
         self._options = copy.copy(options)
         self.solver = self._minimizer(self._options)
@@ -616,15 +623,16 @@ class Controller:
         self.summary = self.solver.minimize(stream, self.problem)
         device_stream.wait_stream(warp_stream(stream))  # later writes and reads wait for the solve
         if self._real_time_solver is not None:
+            # The structure setup now, so the real-time calls allocate nothing (and can be
+            # captured); the switch happens only once it succeeded, and before the warning
+            # (which may be raised as an error), so the controller is never half switched.
+            self._real_time_solver.initialize(stream, self.problem)
+            self.solver, self._real_time_solver = self._real_time_solver, None
             if not self.summary.converged():
                 warnings.warn(
                     "Controller.solve: the first (converging) solve did not converge; the "
                     "real-time solves continue from its result. " + self.summary.message,
                     stacklevel=2)
-            # The structure setup now, so the real-time calls allocate nothing (and can be
-            # captured); the switch happens only once it succeeded.
-            self._real_time_solver.initialize(stream, self.problem)
-            self.solver, self._real_time_solver = self._real_time_solver, None
         return self.summary
 
     def shift(self):

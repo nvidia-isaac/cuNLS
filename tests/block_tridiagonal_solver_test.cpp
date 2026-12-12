@@ -426,35 +426,43 @@ TEST(BlockTridiagonalSolver, RandomSystemsMatchFloat64) {
   CheckRandomSystem<32>(1, 4);
 }
 
-// A non-positive pivot in one subproblem fails the solve (safety checks) but
-// only that subproblem: its solution entries are NaN, the others' are those of
-// the healthy system, also in a second (substitution-only) solve.
+// A non-positive pivot in one subproblem stays in that subproblem: its solution
+// entries are NaN, the others' are those of the healthy system, also in a
+// second (substitution-only) solve; with safety checks the solve also reports
+// the failure. Each failing solve writes over a sentinel, so the healthy
+// entries are computed again rather than kept from the healthy solve.
 TEST(BlockTridiagonalSolver, FailureStaysInItsSubproblem) {
   constexpr int M = 5, P = 4, K = 6, kBroken = 1;
-  RandomSystem<M> system(P, K, 7);
-  dvector<float> rhs(system.rhs), x(std::vector<float>(system.n, 0.f));
-  CudaStream stream;
-  BlockTridiagonalSolver solver;
-  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, system.problem, system.csr));
-  ASSERT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, x));
-  const std::vector<float> healthy = test_utils::ToHost(x);
-  // The first diagonal entry of subproblem kBroken (its first row starts with D, k = 0).
-  std::vector<float> values = test_utils::ToHost(system.csr.values);
-  std::vector<int> offsets = test_utils::ToHost(system.csr.row_offsets);
-  values[offsets[kBroken * K * M]] = -100.f;
-  system.csr.values.CopyFromHost(values.data(), values.size());
-  for (int call = 0; call < 2; ++call) {
-    const bool ok = call == 0
-                        ? test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, x)
-                        : solver.Solve(stream.GetStream(), rhs, x);
-    EXPECT_FALSE(ok) << "call " << call;
-    const std::vector<float> result = test_utils::ToHost(x);
-    for (size_t i = 0; i < system.n; ++i) {
-      if (static_cast<int>(i / (K * M)) == kBroken) {
-        EXPECT_TRUE(std::isnan(result[i])) << "call " << call << ", row " << i;
-      } else {
-        EXPECT_NEAR(result[i], healthy[i], 1e-4f * (1.f + std::fabs(healthy[i])))
-            << "call " << call << ", row " << i;
+  constexpr float kSentinel = 12345.f;
+  for (bool checks : {true, false}) {
+    RandomSystem<M> system(P, K, 7);
+    dvector<float> rhs(system.rhs), x(std::vector<float>(system.n, 0.f));
+    CudaStream stream;
+    BlockTridiagonalSolver solver(checks);
+    ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, system.problem, system.csr));
+    ASSERT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, x));
+    const std::vector<float> healthy = test_utils::ToHost(x);
+    // The first diagonal entry of subproblem kBroken (its first row starts with D, k = 0).
+    std::vector<float> values = test_utils::ToHost(system.csr.values);
+    std::vector<int> offsets = test_utils::ToHost(system.csr.row_offsets);
+    values[offsets[kBroken * K * M]] = -100.f;
+    system.csr.values.CopyFromHost(values.data(), values.size());
+    const std::vector<float> sentinel(system.n, kSentinel);
+    for (int call = 0; call < 2; ++call) {
+      x.CopyFromHost(sentinel.data(), sentinel.size());
+      const bool ok = call == 0
+                          ? test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, x)
+                          : solver.Solve(stream.GetStream(), rhs, x);
+      EXPECT_EQ(ok, !checks) << "call " << call << ", checks " << checks;
+      const std::vector<float> result = test_utils::ToHost(x);
+      for (size_t i = 0; i < system.n; ++i) {
+        if (static_cast<int>(i / (K * M)) == kBroken) {
+          EXPECT_TRUE(std::isnan(result[i]))
+              << "call " << call << ", checks " << checks << ", row " << i;
+        } else {
+          EXPECT_NEAR(result[i], healthy[i], 1e-4f * (1.f + std::fabs(healthy[i])))
+              << "call " << call << ", checks " << checks << ", row " << i;
+        }
       }
     }
   }

@@ -42,10 +42,12 @@ namespace cunls {
  * Stages smaller than m are padded with identity rows. No host
  * synchronization: the solve can be captured in a CUDA graph. A non-positive
  * pivot (a singular system) is counted on the device and replaced by a tiny
- * positive one. With safety checks enabled (MinimizerOptions::
- * disable_safety_checks = false) the factoring Solve reads the count back and
- * fails, so the minimizer throws; with them disabled (the default; required
- * for CUDA-graph capture) the solve stays free of host synchronization.
+ * positive one; its subproblem's solution entries are NaN (with or without
+ * safety checks), the others stay valid. With safety checks enabled
+ * (MinimizerOptions::disable_safety_checks = false) the factoring Solve also
+ * reads the count back and fails, so the minimizer throws; with them disabled
+ * (the default; required for CUDA-graph capture) the solve stays free of host
+ * synchronization.
  *
  * Known gaps (measured on an RTX PRO 5000 Blackwell):
  *
@@ -98,8 +100,8 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
    * (with safety checks, then reads the count of non-positive pivots back);
    * later calls run the two block substitutions with the stored factors.
    * A failed factorization (safety checks) returns false from every later
-   * call too, until the next Factorize(); the failed subproblems' entries of
-   * `x` are non-finite, the others valid.
+   * call too, until the next Factorize(). Either way the failed subproblems'
+   * entries of `x` are NaN, the others valid.
    */
   bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) override;
 

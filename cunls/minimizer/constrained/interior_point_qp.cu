@@ -465,6 +465,17 @@ __global__ void qp_terms_kernel(size_t num_pairs, const int *flags, const float 
   u[pair] = acc;
 }
 
+/**
+ * Running -> Stopped, the only transition within a kernel (Converged and Failed are written by
+ * others). The plain read skips the atomic for finished QPs, whose non-finite directions (row
+ * weights overflowing near convergence) would otherwise serialize every entry of their rows.
+ */
+__device__ void StopRunning(int *outcome) {
+  if (*outcome == kRunning) {
+    atomicCAS(outcome, kRunning, kStopped);
+  }
+}
+
 /** Non-finite entries of the solved direction stop their subproblem's QP (zeroed). */
 __global__ void qp_check_direction_kernel(size_t n, const int *row_problem, float *direction,
                                           int *outcome) {
@@ -473,9 +484,7 @@ __global__ void qp_check_direction_kernel(size_t n, const int *row_problem, floa
     return;
   }
   // A QP still running failed; a finished one keeps its step (its later directions are not used).
-  // Running -> Stopped only (a finished QP keeps its outcome); atomic, as other threads of the
-  // subproblem may do the same.
-  atomicCAS(outcome + ProblemOf(row_problem, i), kRunning, kStopped);
+  StopRunning(outcome + ProblemOf(row_problem, i));
   direction[i] = 0.f;
 }
 
@@ -534,8 +543,7 @@ __device__ float QpRowStepsPair(size_t pair, const int *flags, const int *pair_p
     }
   }
   if (bad) {
-    // Running -> Stopped only (a finished QP keeps its step), atomically.
-    atomicCAS(outcome + pair_problem[pair], kRunning, kStopped);
+    StopRunning(outcome + pair_problem[pair]);  // a finished QP keeps its step
     return 1.f;
   }
   return a;
@@ -701,7 +709,8 @@ void InteriorPointQp::RowTerms::Resize(size_t n) {
   }
 }
 
-void InteriorPointQp::SetUp(const ConstraintRows &rows, size_t num_cols, size_t num_problems) {
+void InteriorPointQp::SetUp(cudaStream_t stream, const ConstraintRows &rows, size_t num_cols,
+                            size_t num_problems) {
   num_problems_ = num_problems;
   has_rows_ = false;
   const size_t pairs = rows.Pairs().count;
@@ -720,7 +729,7 @@ void InteriorPointQp::SetUp(const ConstraintRows &rows, size_t num_cols, size_t 
   outcome_.resize(num_problems);
   // No subproblem's rows hold a QP yet: the first Start() of each is cold.
   started_.resize(num_problems);
-  THROW_ON_CUDA_ERROR(cudaMemset(started_.data(), 0, num_problems * sizeof(int)));
+  THROW_ON_CUDA_ERROR(cudaMemsetAsync(started_.data(), 0, num_problems * sizeof(int), stream));
   d_running_.resize(1);
   h_running_.resize(1);
 }

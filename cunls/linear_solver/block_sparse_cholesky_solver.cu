@@ -465,11 +465,13 @@ __global__ void __launch_bounds__(kThreads) FactorKernel(Args args, const Task *
             for (int q = 0; q < b; ++q) pivot -= lg[b][q] * lg[b][q];
             // Only a finite pivot can be a rank deficiency; an infinite one fails below.
             const bool zero = isfinite(pivot) && fabsf(pivot) <= lim[c0 + b];
+            const bool bad = !zero && (!(pivot > 0.f) || !isfinite(pivot));
             asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(scale[b]) : "f"(pivot));
-            if (zero) scale[b] = 0.f;
+            // A failed pivot gives non-finite entries (rsqrt(+inf) would be 0, a finite result).
+            scale[b] = zero ? 0.f : (bad ? NAN : scale[b]);
             const bool own = lane == c0 + b;
             own_scale = own ? scale[b] : own_scale;
-            own_failure |= own && !zero && (!(pivot > 0.f) || !isfinite(pivot));
+            own_failure |= own && bad;
 #pragma unroll
             for (int x = b + 1; x < 4; ++x) {
               float v = a[x][b];
@@ -843,12 +845,15 @@ __device__ void FactorPanelByWarp(const Panel &info, const Args &args, float *l_
     // Only a finite pivot can be a rank deficiency; an infinite one fails below.
     const bool zero = isfinite(pivot) && fabsf(pivot) <= __shfl_sync(kFullMask, limit, j);
     float scale;
+    const bool bad = !zero && (!(pivot > 0.f) || !isfinite(pivot));
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(scale) : "f"(pivot));
-    if (zero) scale = 0.f;  // a rank deficiency fixes the unknown (zero column)
+    // A rank deficiency fixes the unknown (zero column); a failed pivot gives non-finite
+    // entries (rsqrt(+inf) would be 0, a finite result).
+    scale = zero ? 0.f : (bad ? NAN : scale);
     const float zj = __shfl_sync(kFullMask, y_own, j) * scale;
     const float lij = lane > j ? s[0] * scale : 0.f;
     if (lane == j) {
-      failed = !zero && (!(pivot > 0.f) || !isfinite(pivot));
+      failed = bad;
       own_scale = scale;
       own_z = zj;
     }
