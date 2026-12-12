@@ -519,8 +519,9 @@ TEST(TerminationTest, RealTimeAugmentedLagrangianWithoutConstraintsIsNotDetermin
   // A converging call (the default budget) establishes the outcome.
   options.base_options = Options();
   options.max_outer_iterations = AugmentedLagrangianMinimizerOptions().max_outer_iterations;
-  al.SetOptions(options);
-  const AugmentedLagrangianMinimizerSummary full = al.Minimize(stream.GetStream(), p.problem);
+  AugmentedLagrangianMinimizer converging(options);
+  const AugmentedLagrangianMinimizerSummary full =
+      converging.Minimize(stream.GetStream(), p.problem);
   EXPECT_TRUE(full.Converged()) << full.message;
   EXPECT_EQ(full.num_converged, 1u);
 }

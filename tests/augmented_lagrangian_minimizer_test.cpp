@@ -507,7 +507,8 @@ TEST(AugmentedLagrangianMinimizerTest, InfeasibleStopsAtMaxPenalty) {
 
 // Re-solving with warm_start keeps the multipliers and penalties: the second
 // solve of the same problem from a perturbed start needs fewer outer
-// iterations and reaches the same solution.
+// iterations and reaches the same solution, also with another minimizer
+// (they live in the constraint batches).
 TEST(AugmentedLagrangianMinimizerTest, WarmStartReusesMultipliers) {
   BoxProblem<3> b({2.f, -3.f, 0.5f}, std::vector<float>(3, -1.f), std::vector<float>(3, 1.f));
   CudaStream stream;
@@ -526,6 +527,25 @@ TEST(AugmentedLagrangianMinimizerTest, WarmStartReusesMultipliers) {
   EXPECT_NEAR(result[0], 1.f, 2e-4f);
   EXPECT_NEAR(result[1], -1.f, 2e-4f);
   EXPECT_NEAR(result[2], 0.5f, 2e-4f);
+
+  THROW_ON_CUDA_ERROR(
+      cudaMemcpy(b.x.data(), perturbed.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+  AugmentedLagrangianMinimizer second(options);
+  const auto adopted = second.Minimize(stream.GetStream(), b.problem);
+  EXPECT_EQ(adopted.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_LT(adopted.outer_iterations, cold.outer_iterations);
+  const auto second_result = test_utils::ToHost(b.x);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_NEAR(second_result[i], result[i], 2e-4f) << i;
+  }
+  // Without warm_start the same start takes more outer iterations (λ = 0 again).
+  THROW_ON_CUDA_ERROR(
+      cudaMemcpy(b.x.data(), perturbed.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+  AugmentedLagrangianMinimizerOptions cold_options = options;
+  cold_options.warm_start = false;
+  AugmentedLagrangianMinimizer third(cold_options);
+  EXPECT_GT(third.Minimize(stream.GetStream(), b.problem).outer_iterations,
+            adopted.outer_iterations);
 }
 
 // Real time: a fixed budget without per-iteration read-backs reaches the box
@@ -633,10 +653,9 @@ TEST(AugmentedLagrangianMinimizerOptions, RejectsInvalidOptions) {
   options.base_options.max_num_iterations = 0;
   EXPECT_THROW(AugmentedLagrangianMinimizer{options}, std::invalid_argument);
   EXPECT_EQ(AugmentedLagrangianMinimizerOptions().base_options.max_line_search_steps, 10u);
-  AugmentedLagrangianMinimizer solver;
   options = AugmentedLagrangianMinimizerOptions();
   options.max_outer_iterations = 0;
-  EXPECT_THROW(solver.SetOptions(options), std::invalid_argument);
+  EXPECT_THROW(AugmentedLagrangianMinimizer{options}, std::invalid_argument);
 }
 
 // The AL transform: equality r = √ρ (s c + λ/ρ); an inactive inequality row

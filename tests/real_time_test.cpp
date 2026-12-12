@@ -135,7 +135,7 @@ struct Mpc {
     options.warm_start = true;
     options.max_penalty = 1e4f;
     solver = std::make_unique<AugmentedLagrangianMinimizer>(options);
-    // After the first (converged) call: the real-time budget.
+    // After the first (converged) call: the real-time budget, of a second minimizer.
     options.base_options.real_time = true;
     options.base_options.max_num_iterations = 2;
     options.base_options.max_line_search_steps = 2;
@@ -172,7 +172,9 @@ TEST(RealTime, WarmStartedCallsStayFeasibleAndFollowNewBounds) {
     const auto summary = m.solver->Minimize(stream.GetStream(), m.problem);
     if (call == 0) {
       EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
-      m.solver->SetOptions(m.real_time_options);
+      // The real-time budget: a second minimizer, warm-started from the multipliers and
+      // penalties the first left in the constraint batches.
+      m.solver = std::make_unique<AugmentedLagrangianMinimizer>(m.real_time_options);
     } else {
       EXPECT_EQ(summary.outer_iterations, 2u) << "call " << call;
       EXPECT_LE(summary.max_violation, 5e-2f) << "call " << call;

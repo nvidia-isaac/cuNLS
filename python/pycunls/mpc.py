@@ -54,6 +54,7 @@ side, or from the zero-motion default rather than a path through the obstacle.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Optional, Sequence, Tuple, Union
 
@@ -563,6 +564,8 @@ class Controller:
         self.summary = None
         self._started = False
         self._real_time = real_time
+        # The options of the solver, kept here: a minimizer's options are fixed at construction.
+        self._options = options
 
     def solve(self, stream):
         """Solve the current problem (warm-started from the current buffers).
@@ -580,19 +583,19 @@ class Controller:
         warp_stream(stream).wait_stream(device_stream)
         self.summary = self.solver.minimize(stream, self.problem)
         device_stream.wait_stream(warp_stream(stream))  # later writes and reads wait for the solve
-        if (self._real_time is not None and self._sqp and
-                not self.solver.options.base_options.real_time):
+        if self._real_time is None or self._options.base_options.real_time:
+            return self.summary
+        o = self._options = copy.copy(self._options)  # the caller's options stay unchanged
+        if self._sqp:
             iterations, qp_iterations = self._real_time
-            o = self.solver.options
             o.base_options.real_time = True
             o.base_options.max_num_iterations = int(iterations)
             o.base_options.max_line_search_steps = 2
             o.base_options.reuse_structure = True
             o.qp_iterations = int(qp_iterations)
             self.solver = pycunls.SequentialQuadraticMinimizer(o)
-        elif self._real_time is not None and not self.solver.options.base_options.real_time:
+        else:
             outer, inner = self._real_time
-            o = self.solver.options
             o.base_options.real_time = True
             o.base_options.max_num_iterations = int(inner)
             o.base_options.max_line_search_steps = 2
@@ -605,7 +608,8 @@ class Controller:
             o.max_penalty = min(o.max_penalty, REAL_TIME_MAX_PENALTY)
             o.initial_penalty = min(o.initial_penalty, o.max_penalty)
             o.warm_start = True
-            self.solver.options = o
+            # A new minimizer: warm_start takes the multipliers and penalties from the batches.
+            self.solver = pycunls.AugmentedLagrangianMinimizer(o)
         return self.summary
 
     def shift(self):

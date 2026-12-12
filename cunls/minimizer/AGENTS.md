@@ -101,5 +101,8 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   options (`AugmentedLagrangianMinimizerOptions` extends `LevenbergMarquardtMinimizerOptions`);
   `base_options.max_num_iterations` / `max_line_search_steps` / `real_time` / `reuse_structure` are
   the budget of the whole call (one rule with or without constraint batches; a problem without them
-  starts every subproblem as feasible, so its first inner solve is the full solve). `SetOptions`
-  changes the outer loop and the budget; the inner solver keeps its construction settings.
+  starts every subproblem as feasible, so its first inner solve is the full solve). Options are
+  fixed at construction. The warm-start state lives in the constraint batches (multipliers,
+  per-factor penalties): `warm_start` adopts it in a minimizer's first call (penalties gathered
+  per batch and subproblem, fresh violation history), so a converged solve hands over to a
+  second, real-time minimizer.

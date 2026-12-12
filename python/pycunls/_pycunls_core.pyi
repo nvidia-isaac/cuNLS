@@ -2403,6 +2403,11 @@ class AugmentedLagrangianMinimizerOptions(LevenbergMarquardtMinimizerOptions):
 
     def __init__(self) -> None: ...
 
+    def __copy__(self) -> AugmentedLagrangianMinimizerOptions:
+        """
+        A copy (copy.copy): the options of a new minimizer, leaving these unchanged.
+        """
+
     @property
     def constraint_tolerance(self) -> float:
         """
@@ -2589,15 +2594,6 @@ class AugmentedLagrangianMinimizer:
         Set the problem's structure up without solving: the part of a first minimize() call that synchronizes (constraint maps, bounded columns, the inner solver's setup). Optional: minimize() does it itself when the structure is not set up. Call it before capturing minimize() in a CUDA graph (base_options.real_time and reuse_structure set, no constraint batches). Leaves the states unchanged; the multipliers and penalties of a new constraint layout start as in a first call. Synchronizes the stream. Raises ValueError on a stream being captured.
         """
 
-    @property
-    def options(self) -> AugmentedLagrangianMinimizerOptions:
-        """
-        Options of the following calls (a copy; assign a modified one). Assigning changes the outer loop and the budget (base_options.max_num_iterations, max_line_search_steps, real_time, reuse_structure) and keeps the warm-start state; the inner solver keeps the damping, linear solver and tolerances it was built with (create a new minimizer to change those).
-        """
-
-    @options.setter
-    def options(self, arg: AugmentedLagrangianMinimizerOptions, /) -> None: ...
-
     def subproblem_termination_reasons(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
         """
         The TerminationReason value of every subproblem's last inner solve in the last minimize() call (Problem.set_problem_partition), as a numpy int array.
@@ -2609,6 +2605,11 @@ class SequentialQuadraticMinimizerOptions:
     """
 
     def __init__(self) -> None: ...
+
+    def __copy__(self) -> SequentialQuadraticMinimizerOptions:
+        """
+        A copy (copy.copy): the options of a new minimizer, leaving these unchanged.
+        """
 
     @property
     def base_options(self) -> MinimizerOptions:
@@ -2796,10 +2797,6 @@ class SequentialQuadraticMinimizer:
         """
         Set the problem's structure up without solving (the part of a first minimize() call that synchronizes). Optional: minimize() does it itself when the structure is not set up. Call it before capturing minimize() in a CUDA graph (base_options.real_time and reuse_structure set). Leaves the states unchanged. Raises ValueError on a stream being captured.
         """
-
-    @property
-    def options(self) -> SequentialQuadraticMinimizerOptions:
-        """Options of the minimizer (a copy)."""
 
     def subproblem_status(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
         """

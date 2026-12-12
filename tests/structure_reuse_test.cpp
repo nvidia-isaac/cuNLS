@@ -46,9 +46,19 @@ namespace cunls {
 namespace {
 
 /** The solver of the bounded chains (an augmented Lagrangian without constraint rows). */
-std::unique_ptr<AugmentedLagrangianMinimizer> MakeSolver() {
+/**
+ * A minimizer for the chains (no constraint rows: one full inner solve per call), with
+ * `reuse` structure reuse, `fixed` a real-time budget of `iterations`.
+ */
+std::unique_ptr<AugmentedLagrangianMinimizer> MakeSolver(bool reuse, bool fixed = false,
+                                                         size_t iterations = 50) {
   AugmentedLagrangianMinimizerOptions options;
   options.base_options.sparse_linear_solver_type = SparseLinearSolverType::DenseCholesky;
+  options.max_outer_iterations = 1;
+  options.base_options.max_line_search_steps = fixed ? 3 : 10;
+  options.base_options.reuse_structure = reuse;
+  options.base_options.real_time = fixed;
+  options.base_options.max_num_iterations = iterations;
   return std::make_unique<AugmentedLagrangianMinimizer>(options);
 }
 
@@ -107,17 +117,9 @@ struct Chains {
     x.CopyFromHost(zero.data(), zero.size());
   }
 
-  /** One solve with `solver`'s budget set for it (no constraint rows: one full inner solve). */
-  std::vector<float> Solve(AugmentedLagrangianMinimizer &solver, bool reuse, bool fixed = false,
-                           size_t iterations = 50) {
+  /** One solve with `solver` (MakeSolver), returning the states. */
+  std::vector<float> Solve(AugmentedLagrangianMinimizer &solver) {
     CudaStream stream;
-    AugmentedLagrangianMinimizerOptions options = solver.Options();
-    options.max_outer_iterations = 1;
-    options.base_options.max_line_search_steps = fixed ? 3 : 10;
-    options.base_options.reuse_structure = reuse;
-    options.base_options.real_time = fixed;
-    options.base_options.max_num_iterations = iterations;
-    solver.SetOptions(options);
     solver.Minimize(stream.GetStream(), problem);
     std::vector<float> out(2 * total);
     x.CopyToHost(out.data(), out.size());
@@ -133,13 +135,14 @@ TEST_P(StructureReuseTest, MatchesFreshSolves) {
   // with atomics; near the minimum they can go either way, so two identical
   // solves agree only to about 1e-3.
   const float tolerance = 1e-3f;
-  auto reused = MakeSolver();
+  // The first call sets the structure up (there is none to reuse), the later ones reuse it.
+  auto reused = MakeSolver(/*reuse=*/true);
   for (unsigned seed = 1; seed <= 3; ++seed) {
     chains.Reset(seed);
-    const auto with_reuse = chains.Solve(*reused, /*reuse=*/seed > 1);
+    const auto with_reuse = chains.Solve(*reused);
     chains.Reset(seed);
-    auto fresh = MakeSolver();
-    const auto expected = chains.Solve(*fresh, /*reuse=*/false);
+    auto fresh = MakeSolver(/*reuse=*/false);
+    const auto expected = chains.Solve(*fresh);
     for (size_t i = 0; i < expected.size(); ++i) {
       EXPECT_NEAR(with_reuse[i], expected[i], tolerance) << "seed " << seed << " component " << i;
     }
@@ -148,10 +151,10 @@ TEST_P(StructureReuseTest, MatchesFreshSolves) {
   // reuse and the call sets the structure up again.
   chains.prior->SetNumActiveFactors(chains.total - 2);
   chains.Reset(9);
-  const auto after_resize = chains.Solve(*reused, /*reuse=*/true);
+  const auto after_resize = chains.Solve(*reused);
   chains.Reset(9);
-  auto fresh = MakeSolver();
-  const auto expected = chains.Solve(*fresh, /*reuse=*/false);
+  auto fresh = MakeSolver(/*reuse=*/false);
+  const auto expected = chains.Solve(*fresh);
   for (size_t i = 0; i < expected.size(); ++i) {
     EXPECT_NEAR(after_resize[i], expected[i], tolerance) << "component " << i;
   }
@@ -161,16 +164,14 @@ TEST_P(StructureReuseTest, FixedIterationsReachTheSameSolution) {
   Chains chains(GetParam());
   const float tolerance = 1e-3f;
   chains.Reset(4);
-  auto converged = MakeSolver();
-  const auto expected = chains.Solve(*converged, /*reuse=*/false);
-  // As a receding horizon uses it: a converged call, then fixed-iteration
-  // calls reusing its structure (the partition is built on the first of them).
-  auto real_time = MakeSolver();
-  chains.Reset(4);
-  chains.Solve(*real_time, /*reuse=*/false);
-  for (int call = 1; call <= 2; ++call) {
+  auto converged = MakeSolver(/*reuse=*/false);
+  const auto expected = chains.Solve(*converged);
+  // As a receding horizon uses it: a converged solve, then a real-time minimizer whose
+  // fixed-iteration calls reuse the structure of its first.
+  auto real_time = MakeSolver(/*reuse=*/true, /*fixed=*/true, 30);
+  for (int call = 1; call <= 3; ++call) {
     chains.Reset(4);
-    const auto fixed = chains.Solve(*real_time, /*reuse=*/true, /*fixed=*/true, 30);
+    const auto fixed = chains.Solve(*real_time);
     for (size_t i = 0; i < expected.size(); ++i) {
       EXPECT_NEAR(fixed[i], expected[i], tolerance) << "call " << call << " component " << i;
     }

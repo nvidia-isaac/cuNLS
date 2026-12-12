@@ -20,6 +20,7 @@ float64 by enumerating active sets (KKT system per set), and the
 Hock-Schittkowski problems have known solutions.
 """
 
+import copy
 import itertools
 
 import numpy as np
@@ -295,9 +296,11 @@ def test_augmented_lagrangian_options_extend_levenberg_marquardt_options():
     assert options.base_options.max_num_iterations == 50
     options.initial_lambda = 1e-2                   # the inner solves' damping
     options.base_options.real_time = True           # the call's budget
-    solver = pycunls.AugmentedLagrangianMinimizer(options)
-    assert solver.options.initial_lambda == pytest.approx(1e-2)
-    assert solver.options.base_options.real_time
+    pycunls.AugmentedLagrangianMinimizer(options)
+    copied = copy.copy(options)                     # a copy for another minimizer
+    copied.initial_lambda = 1.0
+    assert copied.base_options.real_time
+    assert options.initial_lambda == pytest.approx(1e-2)
     with pytest.raises(TypeError):
         pycunls.AugmentedLagrangianMinimizer(pycunls.LevenbergMarquardtMinimizer())
     with pytest.raises(ValueError, match="max_num_iterations"):

@@ -197,6 +197,19 @@ __global__ void scatter_penalty_kernel(const float *penalty, const int *factor_p
   factor_penalties[f] = penalty[factor_problem != nullptr ? factor_problem[f] : 0];
 }
 
+/**
+ * penalty[subproblem(f)] = max(penalty, factor_penalties[f]) over the factors of one constraint
+ * batch (penalties are positive, so their bits order like the floats; `penalty` starts at 0).
+ */
+__global__ void gather_penalty_kernel(const float *factor_penalties, const int *factor_problem,
+                                      size_t num_factors, float *penalty) {
+  const size_t f = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (f >= num_factors) return;
+  const float v = fmaxf(factor_penalties[f], 0.f);
+  atomicMax(reinterpret_cast<int *>(penalty + (factor_problem != nullptr ? factor_problem[f] : 0)),
+            __float_as_int(v));
+}
+
 __global__ void decay_penalty_kernel(float *penalty, size_t n, float factor, float floor,
                                      float ceiling) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -321,6 +334,23 @@ void ScatterPenalties(cudaStream_t stream, const std::vector<ConstraintBatchStat
   }
 }
 
+/**
+ * penalty[constraint, subproblem] = the penalty its factors hold in the constraint batch (the
+ * largest of them), for a warm start from the batches.
+ */
+void GatherPenalties(cudaStream_t stream, const std::vector<ConstraintBatchState> &constraints,
+                     dvector<float> &penalty, size_t num_problems) {
+  Fill(stream, penalty, 0.f);
+  for (size_t c = 0; c < constraints.size(); ++c) {
+    const ConstraintBatchState &con = constraints[c];
+    if (con.num_factors == 0) continue;
+    gather_penalty_kernel<<<Blocks(con.num_factors), kThreads, 0, stream>>>(
+        con.batch->Penalties(), con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
+        con.num_factors, penalty.data() + c * num_problems);
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
+}
+
 /** AugmentedLagrangianMinimizerSummary::message of a call. */
 std::string Describe(const AugmentedLagrangianMinimizerSummary &summary,
                      const AugmentedLagrangianMinimizerOptions &options) {
@@ -423,15 +453,9 @@ std::vector<size_t> SizeSignature(const Problem &problem) {
   return sizes;
 }
 
-}  // namespace
-
-AugmentedLagrangianMinimizer::AugmentedLagrangianMinimizer(
-    const AugmentedLagrangianMinimizerOptions &options)
-    : minimizer_(options) {
-  SetOptions(options);
-}
-
-void AugmentedLagrangianMinimizer::SetOptions(const AugmentedLagrangianMinimizerOptions &options) {
+/** `options`, checked (std::invalid_argument). */
+const AugmentedLagrangianMinimizerOptions &Validated(
+    const AugmentedLagrangianMinimizerOptions &options) {
   if (!(options.initial_penalty > 0.f) || !(options.max_penalty >= options.initial_penalty) ||
       !(options.penalty_increase >= 1.f) || !(options.constraint_tolerance >= 0.f) ||
       options.inner_iterations == 0 || options.base_options.max_num_iterations == 0 ||
@@ -444,8 +468,14 @@ void AugmentedLagrangianMinimizer::SetOptions(const AugmentedLagrangianMinimizer
     LogError(msg);
     throw std::invalid_argument(msg);
   }
-  options_ = options;
+  return options;
 }
+
+}  // namespace
+
+AugmentedLagrangianMinimizer::AugmentedLagrangianMinimizer(
+    const AugmentedLagrangianMinimizerOptions &options)
+    : minimizer_(Validated(options)), options_(options) {}
 
 bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
                                                     const MinimizerState &state,
@@ -474,9 +504,8 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
     // Before the solve: hold where the steepest-descent direction points outward.
     refinements_ = 0;
     mark(rhs.data(), bound_mask_);
-    // The refinement buffers are sized here too, so that a call after
-    // SetOptions raises max_bound_refinements does not allocate (it may be
-    // captured into a CUDA graph).
+    // The refinement buffers are sized here too, so that a refinement does not
+    // allocate (the call may be captured into a CUDA graph).
     bound_step_mask_.resize(rhs.size());
     bound_extra_.resize(rhs.size());
     if (bound_count_.size() < 1) bound_count_.resize(1);
@@ -548,11 +577,13 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   std::vector<std::pair<const void *, size_t>> signature =
       ConstraintSignature(constraints_, problem);
   const bool same_constraints = signature == signature_ && problem_ == &problem;
+  // A first setup with warm_start takes the multipliers and penalties the batches hold.
+  const bool adopt = options_.warm_start && structure_signature_.empty();
   problem_ = nullptr;  // not set up until the setup below completes
   UpdateBoundedStates(stream, problem, true);
   // The buffers of the outer loop (none is allocated in a call, so a call can be
   // captured). Penalties, multipliers and violation history of a new constraint
-  // layout start as in a first call.
+  // layout start as in a first call, or, adopted, from the batches.
   size_t total_rows = 0;
   for (const ConstraintBatchState &con : constraints_) {
     total_rows += con.num_factors * con.batch->ResidualsSize();
@@ -561,10 +592,17 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   const size_t num_slots = constraints_.size() * num_problems_;
   if (!same_constraints || penalty_.size() != num_slots) {
     penalty_.resize(num_slots);
-    Fill(stream, penalty_, options_.initial_penalty);
-    for (ConstraintBatchState &con : constraints_) con.batch->ResetMultipliers(stream);
+    if (adopt) {
+      GatherPenalties(stream, constraints_, penalty_, num_problems_);
+    } else {
+      Fill(stream, penalty_, options_.initial_penalty);
+      for (ConstraintBatchState &con : constraints_) con.batch->ResetMultipliers(stream);
+    }
     prev_violation_.resize(num_slots);
-    Fill(stream, prev_violation_, INFINITY);
+    // Adopted state continues a solve whose violations were met (the handover
+    // from a converged solve): a violation now is an insufficient decrease, as
+    // it would be for the minimizer that wrote the batches.
+    Fill(stream, prev_violation_, adopt ? 0.f : INFINITY);
   }
   violation_.resize(num_slots);
   problem_status_.resize(num_problems_);
@@ -610,7 +648,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   const std::vector<std::pair<const void *, size_t>> signature =
       ConstraintSignature(constraints, problem);
   const bool same_constraints = signature == signature_ && problem_ == &problem;
-  const bool warm = options_.warm_start && same_constraints;
+  // A warm start continues from the last call's state, or, in this minimizer's first call,
+  // from the multipliers and penalties the batches hold (another minimizer's solve).
+  const bool warm = options_.warm_start && (same_constraints || structure_signature_.empty());
   // Structure reuse across calls: the caller vouches for an unchanged
   // structure, and the sizes (state and factor counts) must agree too, as the
   // inner minimizer requires.
@@ -686,7 +726,8 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   // iterations only: its penalty schedule continues across calls, so both are
   // kept as they are.
   // Either way the kept penalties are clamped to [initial_penalty,
-  // max_penalty] of the current options (which SetOptions may have changed).
+  // max_penalty] of this minimizer's options (another minimizer may have
+  // left them outside).
   const bool keep_state = warm;
   if (keep_state && num_slots > 0) {
     decay_penalty_kernel<<<Blocks(num_slots), kThreads, 0, stream>>>(

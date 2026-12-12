@@ -127,6 +127,12 @@ void bind_minimizer(nb::module_ &m) {
       "capture); reuse_structure skips the structure setup of a call whose problem structure "
       "is unchanged.")
       .def(nb::init<>())
+      .def(
+          "__copy__",
+          [](const cunls::AugmentedLagrangianMinimizerOptions &self) {
+            return cunls::AugmentedLagrangianMinimizerOptions(self);
+          },
+          "A copy (copy.copy): the options of a new minimizer, leaving these unchanged.")
       .def_rw("constraint_tolerance",
               &cunls::AugmentedLagrangianMinimizerOptions::constraint_tolerance,
               "Feasibility: |c| <= tol (equalities), c <= tol (inequalities). Default: 1e-4.")
@@ -246,17 +252,6 @@ void bind_minimizer(nb::module_ &m) {
           "reuse_structure set, no constraint batches). Leaves the states unchanged; the "
           "multipliers and penalties of a new constraint layout start as in a first call. "
           "Synchronizes the stream. Raises ValueError on a stream being captured.")
-      .def_prop_rw(
-          "options", [](const cunls::AugmentedLagrangianMinimizer &self) { return self.Options(); },
-          [](cunls::AugmentedLagrangianMinimizer &self,
-             const cunls::AugmentedLagrangianMinimizerOptions &options) {
-            self.SetOptions(options);
-          },
-          "Options of the following calls (a copy; assign a modified one). Assigning changes "
-          "the outer loop and the budget (base_options.max_num_iterations, "
-          "max_line_search_steps, real_time, reuse_structure) and keeps the warm-start state; "
-          "the inner solver keeps the damping, linear solver and tolerances it was built with "
-          "(create a new minimizer to change those).")
       .def(
           "subproblem_termination_reasons",
           [](const cunls::AugmentedLagrangianMinimizer &self) {
@@ -277,6 +272,12 @@ void bind_minimizer(nb::module_ &m) {
       "also for the constraint batches. linear_system must be Assembled and column_scaling "
       "None.")
       .def(nb::init<>())
+      .def(
+          "__copy__",
+          [](const cunls::SequentialQuadraticMinimizerOptions &self) {
+            return cunls::SequentialQuadraticMinimizerOptions(self);
+          },
+          "A copy (copy.copy): the options of a new minimizer, leaving these unchanged.")
       .def_rw("base_options", &cunls::SequentialQuadraticMinimizerOptions::base_options,
               "MinimizerOptions: linear solver, Jacobian mode and budget (see the class).")
       .def_rw("constraint_tolerance",
@@ -411,9 +412,6 @@ void bind_minimizer(nb::module_ &m) {
           "not set up. Call it before capturing minimize() in a CUDA graph "
           "(base_options.real_time and reuse_structure set). Leaves the states unchanged. "
           "Raises ValueError on a stream being captured.")
-      .def_prop_ro(
-          "options", [](const cunls::SequentialQuadraticMinimizer &self) { return self.Options(); },
-          "Options of the minimizer (a copy).")
       .def(
           "subproblem_status",
           [](const cunls::SequentialQuadraticMinimizer &self) {

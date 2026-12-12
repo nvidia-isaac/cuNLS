@@ -251,10 +251,11 @@ Real time
    ``base_options.reuse_structure``).
    With
    ``warm_start`` and ``base_options.reuse_structure`` the penalties and violation
-   history continue from call to call. ``solver.options = o`` switches the outer loop
-   and the budget between calls and keeps the warm-start state (a converged first
-   solve, then a real-time budget); the inner solver keeps the damping, linear solver
-   and tolerances it was built with.
+   history continue from call to call. Options are fixed at construction: for a
+   converged first solve, then a real-time budget, solve with one minimizer, then
+   build a second one with the real-time options and ``warm_start``. Its first call
+   starts from the multipliers and penalties the first minimizer left in the
+   constraint batches.
 
 Structure reuse
    ``options.base_options.reuse_structure = True``: the problem's structure (batches,

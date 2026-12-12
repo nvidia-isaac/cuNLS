@@ -268,9 +268,6 @@ class SequentialQuadraticMinimizer {
    */
   void Initialize(cudaStream_t stream, const Problem &problem);
 
-  /** @brief Options of the following calls. */
-  const SequentialQuadraticMinimizerOptions &Options() const { return options_; }
-
   /**
    * @brief Device array of NumSubproblems() ints: the last Minimize() call's
    * outcome of each subproblem as a SequentialQuadraticMinimizerStatus value
@@ -301,18 +298,18 @@ class SequentialQuadraticMinimizer {
   void EvaluateMerit(cudaStream_t stream, const Problem &problem, const MinimizerState &state,
                      float *objective, float *violation_sum, float *violation_max);
 
-  const SequentialQuadraticMinimizerOptions options_;
-  internal::MinimizerStructure structure_;  ///< Cached setup of the last problem.
-  internal::MinimizerSystem system_;        ///< Linearization, linear system, step.
-  internal::MinimizerScratch scratch_;      ///< Buffers of the shared helpers.
-  StateBatchOps state_ops_;                 ///< Manifold plus and tangent layout.
-  ProblemPartition partition_;              ///< Subproblem maps (RowProblem, sums).
-  internal::ConstraintRows rows_;           ///< Constraint rows and bounds as QP pairs.
-  internal::InteriorPointQp qp_;            ///< The QP solver.
-  MinimizerState current_;                  ///< States of the iterate.
-  MinimizerState trial_;                    ///< States of a line-search trial.
-  size_t num_problems_ = 0;                 ///< Subproblems of the last setup.
-  int device_ = -1;                         ///< Device of the buffers.
+  const SequentialQuadraticMinimizerOptions options_;  ///< Fixed at construction.
+  internal::MinimizerStructure structure_;             ///< Cached setup of the last problem.
+  internal::MinimizerSystem system_;                   ///< Linearization, linear system, step.
+  internal::MinimizerScratch scratch_;                 ///< Buffers of the shared helpers.
+  StateBatchOps state_ops_;                            ///< Manifold plus and tangent layout.
+  ProblemPartition partition_;                         ///< Subproblem maps (RowProblem, sums).
+  internal::ConstraintRows rows_;                      ///< Constraint rows and bounds as QP pairs.
+  internal::InteriorPointQp qp_;                       ///< The QP solver.
+  MinimizerState current_;                             ///< States of the iterate.
+  MinimizerState trial_;                               ///< States of a line-search trial.
+  size_t num_problems_ = 0;                            ///< Subproblems of the last setup.
+  int device_ = -1;                                    ///< Device of the buffers.
 
   dvector<float> neg_gradient_;       ///< -g of the objective at the iterate.
   dvector<float> curvature_step_;     ///< H δ (predicted decrease).

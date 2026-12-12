@@ -59,8 +59,10 @@ namespace cunls {
  *   to report: nothing is read back (status kNotDetermined), so the call can
  *   be captured in a CUDA graph once the structure is set up (Initialize()
  *   before the capture, with reuse_structure). Typical use
- *   (receding horizon): a converged first solve, then real time with
- *   warm_start and reuse_structure (SetOptions). Default: false
+ *   (receding horizon): a converged first solve, then a second minimizer
+ *   with real_time, warm_start and reuse_structure that continues from the
+ *   multipliers and penalties the first left in the constraint batches.
+ *   Default: false
  * - base_options.reuse_structure: the problem's structure is unchanged since
  *   the previous Minimize() or Initialize() call (see
  *   MinimizerOptions::reuse_structure): skip the structure setup of the inner
@@ -106,12 +108,14 @@ struct AugmentedLagrangianMinimizerOptions : LevenbergMarquardtMinimizerOptions 
   float violation_decrease = 0.25f;
 
   /**
-   * @brief Start from the multipliers of the previous Minimize call
-   * (receding-horizon warm start) instead of λ = 0, and from its penalties
-   * divided by penalty_increase (at least initial_penalty); in real time,
-   * from its penalties and violation history as they are (the penalty
-   * schedule continues across calls). Only effective when the constraint
-   * batches and their sizes are unchanged. Default: false
+   * @brief Start from the multipliers the constraint batches hold (the
+   * previous call's, receding-horizon warm start) instead of λ = 0, and from
+   * their penalties divided by penalty_increase (at least initial_penalty);
+   * in real time, from the penalties and violation history as they are (the
+   * penalty schedule continues across calls). Effective in this minimizer's
+   * first call, which takes the batches' values whichever minimizer wrote
+   * them (with a fresh violation history), and in later calls while the
+   * constraint batches and their sizes are unchanged. Default: false
    */
   bool warm_start = false;
 
@@ -211,14 +215,19 @@ struct AugmentedLagrangianMinimizerSummary {
  * call is in AugmentedLagrangianMinimizerOptions.
  *
  * The multipliers and penalties live in the constraint batches, so the batches
- * may be solved again with warm_start.
+ * may be solved again with warm_start, also by another minimizer: options are
+ * fixed at construction, and switching a converged solve to a real-time budget
+ * means a second minimizer with the real-time options and warm_start.
  */
 class AugmentedLagrangianMinimizer {
  public:
   /**
    * @brief Builds the minimizer and its private inner Levenberg-Marquardt
    * solver from `options`.
-   * @throws std::invalid_argument on invalid options (see SetOptions).
+   * @throws std::invalid_argument unless initial_penalty > 0, max_penalty >=
+   *         initial_penalty, penalty_increase >= 1, constraint_tolerance >= 0,
+   *         inner_iterations > 0, base_options.max_num_iterations > 0 and
+   *         max_outer_iterations > 0.
    */
   explicit AugmentedLagrangianMinimizer(
       const AugmentedLagrangianMinimizerOptions &options = AugmentedLagrangianMinimizerOptions());
@@ -273,23 +282,6 @@ class AugmentedLagrangianMinimizer {
    */
   void Initialize(cudaStream_t stream, const Problem &problem);
 
-  /** @brief Options of the following Minimize() calls. */
-  const AugmentedLagrangianMinimizerOptions &Options() const { return options_; }
-
-  /**
-   * @brief Replaces the options of the following calls: the outer loop and
-   * the budget (base_options.max_num_iterations, max_line_search_steps,
-   * real_time, reuse_structure); the warm-start state (multipliers, penalties,
-   * structure) is kept. The inner solver keeps the damping, linear solver and
-   * tolerances it was built with (a new minimizer changes those). Typical use:
-   * a converged first solve, then a fixed real-time budget.
-   * @throws std::invalid_argument unless initial_penalty > 0, max_penalty >=
-   *         initial_penalty, penalty_increase >= 1, constraint_tolerance >= 0,
-   *         inner_iterations > 0, base_options.max_num_iterations > 0 and
-   *         max_outer_iterations > 0.
-   */
-  void SetOptions(const AugmentedLagrangianMinimizerOptions &options);
-
   /**
    * @brief Device array of the last Minimize() call's subproblem count of ints
    * (Problem::NumProblems()): the TerminationReason value of each
@@ -340,7 +332,7 @@ class AugmentedLagrangianMinimizer {
 
   // Implementation state; the behaviour lives in augmented_lagrangian_minimizer.cu.
   LevenbergMarquardtMinimizer minimizer_;  ///< The inner solver, built from the options.
-  AugmentedLagrangianMinimizerOptions options_;
+  const AugmentedLagrangianMinimizerOptions options_;  ///< Fixed at construction.
 
   std::vector<internal::ConstraintBatchState>
       constraints_;          ///< Constraint batches of the last solve.

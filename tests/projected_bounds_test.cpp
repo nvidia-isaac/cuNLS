@@ -308,15 +308,14 @@ AugmentedLagrangianMinimizerOptions RealTimeBoundsOptions(size_t refinements) {
   return options;
 }
 
-// Raising max_bound_refinements after the first call (SetOptions) allocates
-// nothing: the refinement buffers are sized with the bound mask, so the next
-// call is still captured, and the replayed graph runs the refinement.
-TEST(ProjectedBounds, MoreBoundRefinementsAfterTheFirstCallStayCapturable) {
+// A bound refinement allocates nothing: its buffers are sized in the setup
+// (Initialize()), so the call is captured, and the replayed graph runs the
+// refinement.
+TEST(ProjectedBounds, BoundRefinementsStayCapturable) {
   BoundedPriors p;
-  AugmentedLagrangianMinimizer solver(RealTimeBoundsOptions(0));
+  AugmentedLagrangianMinimizer solver(RealTimeBoundsOptions(1));
   CudaStream stream;
-  solver.Minimize(stream.GetStream(), p.problem);
-  solver.SetOptions(RealTimeBoundsOptions(1));
+  solver.Initialize(stream.GetStream(), p.problem);
 
   p.x.CopyFromHost(p.start.data(), p.start.size());
   cudaGraph_t graph = nullptr;
