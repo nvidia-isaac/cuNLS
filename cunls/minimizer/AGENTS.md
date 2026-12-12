@@ -56,12 +56,20 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   merit line search, `control_kernel` (per-subproblem status, damping = the curvature the model
   missed along the accepted step, elastic penalty growth). Never calls `Evaluate()` on a
   constraint batch.
-- `constrained/interior_point_qp.h` (internal): `ConstraintRows` (constraint rows and bounded components as
-  QP row pairs, natural factor order; A and c in its own buffers; products, Aᵀu, the weighted
-  rows √W·a written into the constraint batches' Jacobian slots) and `InteriorPointQp` (batched
-  Mehrotra predictor-corrector on the problem's `LinearSystem`: the constraint rows are its
-  constraint term (`AssembleConstraintTerm`), bound rows and ε + λ the damping, H·d by
-  `MultiplyHessian`, one `Factorize` and two `Solve`s per iteration).
+- `constrained/constraint_rows.h` (internal): `ConstraintRows`, the constraints of a problem
+  as QP row pairs (constraint rows in natural factor order, then bounded free components; see
+  `RowPairs` for the per-pair flags). `SetUp` once per structure, `Linearize(state)` (values,
+  Jacobians A, right-hand sides), the QP's operators `Multiply` (A v), `MultiplyTransposed`
+  (Aᵀu, inactive rows not read) and `AssembleWeighted` (AᵀWA: √W·a into the constraint
+  batches' Jacobian slots as the system's constraint term, bound weights onto the damping);
+  `Violations(state)` for the merit, `ClampToBounds`, `WriteMultipliers`.
+- `constrained/interior_point_qp.h` (internal): `InteriorPointQp`, the batched Mehrotra
+  predictor-corrector on the problem's `LinearSystem`. `Solve(system, rows, QpInputs,
+  QpOptions)`: per iteration `Start` (once), residuals and μ, `Factorize` (H + (ε + λ)I + AᵀWA,
+  one factorization), the predictor and corrector `Direction`s (two `Solve`s), `TakeStep`.
+  Row variables (s, z, t, w), their step and the KKT terms are grouped in `RowVariables` /
+  `RowTerms`; the per-subproblem result is a `QpOutcome` (Running, Converged, Stopped,
+  Failed: failed before its first step, no solution). The kernels are grouped by these phases.
 - `linear_system/linear_system.h`: `LinearSystem` (Initialize, Layout, Assemble, AssembleConstraintTerm,
   Factorize, Solve, MultiplyHessian, HessianDiagonal). H is never modified: each `Factorize`
   takes a `SystemModifications` (column scale S, damping d, mask m, row_active, constraint_term)

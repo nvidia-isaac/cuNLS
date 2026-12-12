@@ -46,9 +46,8 @@ unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kT
 constexpr int kOutObjective = 0;
 constexpr int kOutMaxViolation = 1;
 constexpr int kOutRunning = 2;
-constexpr int kOutPending = 3;    ///< Line search: running subproblems without an accepted step.
-constexpr int kOutQpRunning = 4;  ///< Interior point: subproblems whose QP is not done.
-constexpr int kNumOut = 5;
+constexpr int kOutPending = 3;  ///< Line search: running subproblems without an accepted step.
+constexpr int kNumOut = 4;
 
 /// A subproblem still iterating: its outcome (a TerminationReason) is not determined yet.
 constexpr int kRunning = static_cast<int>(TerminationReason::NotDetermined);
@@ -58,7 +57,7 @@ __host__ __device__ constexpr int Reason(TerminationReason reason) {
 }
 
 /// InteriorPointQp::Outcome() of a subproblem whose QP failed before its first step.
-constexpr int kQpFailed = 3;
+constexpr int kQpFailed = static_cast<int>(internal::QpOutcome::kFailed);
 
 __device__ __forceinline__ int ProblemOf(const int *map, size_t i) {
   return map != nullptr ? map[i] : 0;
@@ -102,6 +101,14 @@ void Fill(cudaStream_t stream, float *x, size_t n, float value) {
 void Zero(cudaStream_t stream, float *x, size_t n) {
   if (n > 0) {
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(x, 0, n * sizeof(float), stream));
+  }
+}
+
+/** active[p] = whether subproblem p is still running (its QP is solved). */
+__global__ void qp_active_kernel(size_t num_problems, const int *status, int *active) {
+  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (p < num_problems) {
+    active[p] = status[p] == kRunning ? 1 : 0;
   }
 }
 
@@ -467,7 +474,7 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
                   &accepted_alpha_, &step_squared_, &curvature_, &lambda_, &predicted_}) {
     v->resize(num_problems_);
   }
-  for (auto *v : {&status_, &stalled_}) {
+  for (auto *v : {&status_, &stalled_, &qp_active_}) {
     v->resize(num_problems_);
   }
   d_out_.resize(kNumOut);
@@ -478,13 +485,13 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   // the rows and the merit layout are set up, the objective's system is not.
   partition_.Build(stream, problem, current_, num_free);
   problem.PrepareStatePointers(stream);
-  rows_.SetUp(stream, problem, *system_.linear_system, partition_, static_cast<int>(num_free));
+  rows_.SetUp(stream, problem, *system_.linear_system, system_.factor_jacobians.data(), partition_,
+              static_cast<int>(num_free));
   qp_.SetUp(rows_, num_free, num_problems_);
   for (auto *v : {&neg_gradient_, &curvature_step_, &scaled_step_}) {
     v->resize(num_free);
   }
   row_active_.resize(num_free);
-  trial_values_.resize(rows_.NumConstraintRows());
 
   // The merit's cost layout (one cost per factor, constraint segments zero) and
   // its evaluation scratch.
@@ -516,7 +523,7 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   system_.step.resize(system_.rhs.size());
   // One constraint term now, so that its buffer exists before a real-time call
   // is captured in a CUDA graph (the interior point assembles it every iteration).
-  if (rows_.NumConstraintRows() > 0) {
+  if (rows_.Pairs().num_constraint_rows > 0) {
     system_.linear_system->AssembleConstraintTerm(stream, system_.factor_jacobians.data(),
                                                   rows_.IsConstraint());
   }
@@ -550,8 +557,7 @@ void SequentialQuadraticMinimizer::EvaluateMerit(cudaStream_t stream, const Prob
     cost += n;
   }
   partition_.SumFactorCosts(stream, merit_costs_.data(), objective);
-  rows_.Evaluate(stream, state, trial_values_.data());
-  rows_.Violations(stream, trial_values_.data(), violation_sum, violation_max, num_problems_);
+  rows_.Violations(stream, state, violation_sum, violation_max);
 }
 
 MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
@@ -675,14 +681,18 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
     summary.initial_cost = h_out_[kOutObjective];
   }
 
-  internal::QpSettings qp;
-  qp.iterations = options_.qp_iterations;
-  qp.tolerance = options_.qp_tolerance;
-  qp.elastic_penalty = penalty_.data();
-  qp.regularization = options_.regularization;
-  qp.fixed = fixed;
-  qp.warm_start = options_.qp_warm_start;
-  qp.row_active = num_problems_ > 1 ? &row_active_ : nullptr;
+  internal::QpOptions qp_options;
+  qp_options.iterations = options_.qp_iterations;
+  qp_options.tolerance = options_.qp_tolerance;
+  qp_options.regularization = options_.regularization;
+  qp_options.fixed = fixed;
+  qp_options.warm_start = options_.qp_warm_start;
+  internal::QpInputs qp_inputs;
+  qp_inputs.neg_gradient = neg_gradient_.data();
+  qp_inputs.damping = lambda_.data();
+  qp_inputs.elastic_penalty = penalty_.data();
+  qp_inputs.active = qp_active_.data();
+  qp_inputs.row_active = num_problems_ > 1 ? &row_active_ : nullptr;
   LinearSystem &linear = *system_.linear_system;
   const int *row_problem = partition_.RowProblem();
   const size_t line_search_steps = base.max_line_search_steps;
@@ -695,7 +705,8 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
                                         num_free * sizeof(float), cudaMemcpyDeviceToDevice,
                                         stream));
     rows_.Linearize(stream, problem, current_, base, system_.numeric_diff);
-    rows_.ComputeRowBounds(stream, current_);
+    qp_active_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, status_.data(), qp_active_.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
     if (num_problems_ > 1) {
       row_active_kernel<<<Blocks(num_free), kThreads, 0, stream>>>(
           num_free, row_problem, status_.data(), row_active_.data());
@@ -704,10 +715,7 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
     // 2. The QP.
     {
       auto qp_range = profiler_domain_.CreateDomainRange("QP");
-      summary.num_inner_iterations +=
-          qp_.Solve(stream, problem, linear, system_.factor_jacobians.data(), rows_, row_problem,
-                    neg_gradient_, lambda_.data(), status_.data(), kRunning, qp,
-                    d_out_.data() + kOutQpRunning, h_out_.data() + kOutQpRunning);
+      summary.num_inner_iterations += qp_.Solve(stream, linear, rows_, qp_inputs, qp_options);
     }
     const dvector<float> &step = qp_.Step();
     // The QP's predicted objective decrease, -gᵀδ - ½ δᵀHδ, per subproblem.

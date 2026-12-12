@@ -1,5 +1,6 @@
 add_library(cunls_minimizer OBJECT
   constrained/augmented_lagrangian_minimizer.cu
+  constrained/constraint_rows.cu
   constrained/interior_point_qp.cu
   constrained/sequential_quadratic_minimizer.cu
   device_reduction.cu

@@ -276,8 +276,8 @@ class SequentialQuadraticMinimizer : public Minimizer {
   dvector<float> merit_costs_;        ///< Per factor (cost layout); constraint segments stay zero.
   dvector<float> merit_scratch_;      ///< Residuals, then the loss workspace, of one batch.
   size_t merit_residual_floats_ = 0;  ///< Residual part of merit_scratch_.
-  dvector<float> trial_values_;       ///< Constraint values at a trial (rows' layout).
   dvector<int> row_active_;           ///< Per column: its subproblem is running.
+  dvector<int> qp_active_;            ///< Per subproblem: running (its QP is solved).
 
   // Per subproblem.
   dvector<float> nu_;                                         ///< Merit weight ν.

@@ -15,24 +15,9 @@
  * limitations under the License.
  */
 
-#include <algorithm>
-#include <numeric>
-#include <stdexcept>
-#include <string>
-
 #include "cunls/common/helper.h"
-#include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/constrained/interior_point_qp.h"
-#include "cunls/minimizer/linear_system/hessian_structure.h"
 #include "cunls/minimizer/linear_system/linear_system.h"
-#include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/problem/minimizer_state.h"
-#include "cunls/minimizer/problem/numeric_diff_jacobian.h"
-#include "cunls/minimizer/problem/problem.h"
-#include "cunls/minimizer/problem_partition.h"
-#include "cunls/state/state_batch.h"
-#include "cunls/state/state_batch_ops.h"
-#include "cunls/state/vector_state_batch.h"
 
 namespace cunls {
 namespace internal {
@@ -42,14 +27,12 @@ constexpr int kThreads = 256;
 
 unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
 
-// Pair flags.
-constexpr int kHasMinus = 1;      ///< The pair has a minus row (equalities, bounds).
-constexpr int kElastic = 2;       ///< Its rows are elastic (constraint rows).
-constexpr int kPlusPresent = 4;   ///< The plus row is present (finite right-hand side).
-constexpr int kMinusPresent = 8;  ///< The minus row is present.
-/// An elastic equality a·δ + c = t⁺ - t⁻ (no slack s; z of row 2p holds the
-/// free multiplier λ, the elastic sides use t / w of rows 2p and 2p + 1).
-constexpr int kEquality = 16;
+// The pair flags of RowPairs.
+constexpr int kHasMinus = RowPairs::kHasMinus;
+constexpr int kElastic = RowPairs::kElastic;
+constexpr int kPlusPresent = RowPairs::kPlusPresent;
+constexpr int kMinusPresent = RowPairs::kMinusPresent;
+constexpr int kEquality = RowPairs::kEquality;
 
 constexpr unsigned kFullMask = 0xffffffffu;
 
@@ -153,101 +136,15 @@ void Zero(cudaStream_t stream, float *x, size_t n) {
   }
 }
 
+// The values of QpOutcome, for the kernels.
+constexpr int kRunning = static_cast<int>(QpOutcome::kRunning);
+constexpr int kConverged = static_cast<int>(QpOutcome::kConverged);
+constexpr int kStopped = static_cast<int>(QpOutcome::kStopped);
+constexpr int kFailed = static_cast<int>(QpOutcome::kFailed);
+
 // ---------------------------------------------------------------------------
-// ConstraintRows kernels
+// Start: the row variables of the active subproblems
 // ---------------------------------------------------------------------------
-
-/** factor_columns[f * cols + j]: column of local column j of factor f, or -1 (constant). */
-__global__ void factor_columns_kernel(size_t num_factors, int cols, int num_blocks,
-                                      const int *factor_cols, const int *slot_of_col,
-                                      const int *offset_of_col, int *factor_columns) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= num_factors * cols) {
-    return;
-  }
-  const size_t f = i / cols;
-  const int j = static_cast<int>(i - f * cols);
-  const int base = factor_cols[f * num_blocks + slot_of_col[j]];
-  factor_columns[i] = base < 0 ? -1 : base + offset_of_col[j];
-}
-
-/** Pair problems and flags of one constraint batch. */
-__global__ void constraint_pairs_kernel(size_t num_factors, int rows, const int *factor_problem,
-                                        bool equality, int *pair_problem, int *pair_flags) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= num_factors * rows) {
-    return;
-  }
-  pair_problem[i] = factor_problem[i / rows];
-  pair_flags[i] = kElastic | (equality ? kEquality : 0);
-}
-
-/** Pair problems and flags of bounded components. */
-__global__ void bound_pairs_kernel(size_t n, const int *column, const int *row_problem,
-                                   int *pair_problem, int *pair_flags) {
-  const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (k >= n) {
-    return;
-  }
-  pair_problem[k] = ProblemOf(row_problem, column[k]);
-  pair_flags[k] = kHasMinus;
-}
-
-/** The constraint batch of row i (or of (item, column) entry i with `entries`). */
-__device__ __forceinline__ int SegmentOf(const ConstraintSegment *segments, int num_segments,
-                                         size_t i, bool entries) {
-  int s = 0;
-  while (s + 1 < num_segments &&
-         (entries ? segments[s + 1].entry_begin : segments[s + 1].row_begin) <= i) {
-    ++s;
-  }
-  return s;
-}
-
-/** Right-hand sides of constraint pairs: a·δ <= -c (and -a·δ <= c for equalities). */
-__global__ void constraint_bounds_kernel(size_t n, const float *values, float *b_plus,
-                                         float *b_minus, int *flags) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= n) {
-    return;
-  }
-  // A row with a non-finite value (an unbounded side of a bound batch, c =
-  // -inf) is left out of the QP; the merit function still sees it.
-  const float c = values[i];
-  const bool finite = isfinite(c);
-  b_plus[i] = finite ? -c : 0.f;
-  b_minus[i] = finite ? c : 0.f;
-  int f = flags[i] & (kHasMinus | kElastic | kEquality);
-  if (finite) {
-    f |= kPlusPresent;
-    if (f & kHasMinus) {
-      f |= kMinusPresent;
-    }
-  }
-  flags[i] = f;
-}
-
-/** Right-hand sides of bound pairs: δ <= upper - x, -δ <= x - lower (infinite sides absent). */
-__global__ void bound_bounds_kernel(size_t n, const float *x, const int *value_index,
-                                    const int *bound_index, const float *lower, const float *upper,
-                                    float *b_plus, float *b_minus, int *flags) {
-  const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (k >= n) {
-    return;
-  }
-  const float v = x[value_index[k]];
-  const float hi = upper[bound_index[k]], lo = lower[bound_index[k]];
-  b_plus[k] = hi - v;
-  b_minus[k] = v - lo;
-  int f = kHasMinus;
-  if (isfinite(hi)) {
-    f |= kPlusPresent;
-  }
-  if (isfinite(lo)) {
-    f |= kMinusPresent;
-  }
-  flags[k] = f;
-}
 
 /** row_count[p] += complementarity products of each present row (elastic rows count twice). */
 __global__ void row_count_kernel(size_t num_pairs, const int *flags, const int *pair_problem,
@@ -263,150 +160,19 @@ __global__ void row_count_kernel(size_t num_pairs, const int *flags, const int *
   WarpAdd(row_count, p, static_cast<float>(n));
 }
 
-/** y[i] = a_i · v over the rows of every constraint batch. */
-__global__ void products_kernel(size_t num_rows, const ConstraintSegment *segments,
-                                int num_segments, const float *a, const float *v, float *y) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= num_rows) {
-    return;
-  }
-  const ConstraintSegment &g = segments[SegmentOf(segments, num_segments, i, false)];
-  const size_t local = i - g.row_begin;
-  const float *row = a + g.jacobian_offset + local * g.cols;
-  const int *col = g.factor_columns + (local / g.rows) * g.cols;
-  float sum = 0.f;
-  for (int j = 0; j < g.cols; ++j) {
-    if (col[j] >= 0) {
-      sum += row[j] * v[col[j]];
-    }
-  }
-  y[i] = sum;
-}
-
-/**
- * The system's Jacobian slots of every constraint row := √W a. Slot row i of a
- * batch is row r of its item t, which holds factor order[t]: it receives that
- * factor's row r.
- */
-__global__ void weighted_slots_kernel(size_t num_rows, const ConstraintSegment *segments,
-                                      int num_segments, const float *a, const float *weight,
-                                      float *system_jacobians) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= num_rows) {
-    return;
-  }
-  const ConstraintSegment &g = segments[SegmentOf(segments, num_segments, i, false)];
-  const size_t slot = i - g.row_begin;
-  const size_t t = slot / g.rows;
-  const size_t f = g.order != nullptr ? static_cast<size_t>(g.order[t]) : t;
-  const size_t local = f * g.rows + (slot - t * g.rows);
-  float *J = system_jacobians + g.system_jacobian_offset + slot * g.cols;
-  const float s = sqrtf(weight[g.row_begin + local]);
-  const float *row = a + g.jacobian_offset + local * g.cols;
-  // An inactive row (weight 0) is not read: its Jacobian may be non-finite (the infinite
-  // side of a one-sided bound, numerically differentiated), and 0 * NaN would poison H.
-  for (int j = 0; j < g.cols; ++j) {
-    J[j] = s > 0.f ? s * row[j] : 0.f;
-  }
-}
-
-/** rhs[col] += Σ_rows A[item, row, j] u[row] per (item, column) entry (one atomic per entry). */
-__global__ void scatter_kernel(size_t num_entries, const ConstraintSegment *segments,
-                               int num_segments, const float *a, const float *u, float *rhs) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= num_entries) {
-    return;
-  }
-  const ConstraintSegment &g = segments[SegmentOf(segments, num_segments, i, true)];
-  const size_t local = i - g.entry_begin;
-  const int col = g.factor_columns[local];
-  if (col < 0) {
-    return;
-  }
-  const size_t t = local / g.cols;
-  const int j = static_cast<int>(local - t * g.cols);
-  float sum = 0.f;
-  for (int r = 0; r < g.rows; ++r) {
-    const size_t row = t * g.rows + r;
-    const float ur = u[g.row_begin + row];
-    if (ur != 0.f) {  // inactive rows (u = 0) are not read, as in the weighted slots
-      sum += a[g.jacobian_offset + row * g.cols + j] * ur;
-    }
-  }
-  if (sum != 0.f) {
-    atomicAdd(rhs + col, sum);
-  }
-}
-
-/** Violation of every constraint row into its subproblem's sum and max. */
-__global__ void violation_kernel(size_t num_rows, const ConstraintSegment *segments,
-                                 int num_segments, const float *values, float *sum, float *max) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  int p = -1;
-  float v = 0.f, m = 0.f;
-  if (i < num_rows) {
-    const ConstraintSegment &g = segments[SegmentOf(segments, num_segments, i, false)];
-    const float c = values[i];
-    const bool equality = g.equality != 0;
-    p = g.factor_problem[(i - g.row_begin) / g.rows];
-    // NaN, +inf, or an infinite equality value: the sum becomes non-finite (a
-    // failure); an inequality at -inf always holds.
-    if (isnan(c) || (isinf(c) && (equality || c > 0.f))) {
-      v = fabsf(c);
-    } else {
-      v = equality ? fabsf(c) : fmaxf(c, 0.f);
-      m = v;
-    }
-  }
-  WarpAdd(sum, p, v);
-  WarpMaxNonNegative(max, p, m);
-}
-
-/** y[k] = v[column[k]] for bound pairs. */
-__global__ void bound_products_kernel(size_t n, const int *column, const float *v, float *y) {
-  const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (k < n) {
-    y[k] = v[column[k]];
-  }
-}
-
-/** out[column[k]] += in[k] (bounds: one pair per column). */
-__global__ void bound_scatter_kernel(size_t n, const int *column, const float *in, float *out) {
-  const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (k < n) {
-    out[column[k]] += in[k];
-  }
-}
-
-/** Multipliers() of one batch := z of its rows. */
-__global__ void multipliers_kernel(size_t n, const int *flags, const float *z, float *multipliers) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= n) {
-    return;
-  }
-  // Plus row: z >= 0 of a·δ <= b (c <= 0); equalities: the free multiplier.
-  const float value = (flags[i] & kPlusPresent) ? z[2 * i] : 0.f;
-  multipliers[i] = isfinite(value) ? value : 0.f;
-}
-
-// ---------------------------------------------------------------------------
-// Interior-point kernels
-// ---------------------------------------------------------------------------
-
 /**
  * Interior-point start of the running subproblems: centred rows, elastic rows
  * dual feasible (z + w = M); the others keep their rows (multipliers, active set).
  */
 __global__ void qp_start_kernel(size_t num_pairs, const int *flags, const int *pair_problem,
-                                const int *status, int running, const float *b_plus,
-                                const float *b_minus, const float *penalty, float *s, float *z,
-                                float *t, float *w) {
+                                const int *active, const float *b_plus, const float *b_minus,
+                                const float *penalty, float *s, float *z, float *t, float *w) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i >= 2 * num_pairs) {
     return;
   }
   const size_t pair = i / 2;
-  if (status[pair_problem[pair]] != running) {
+  if (active[pair_problem[pair]] == 0) {
     return;
   }
   const float M = penalty[pair_problem[pair]];
@@ -449,15 +215,14 @@ __global__ void qp_start_kernel(size_t num_pairs, const int *flags, const int *p
  * new right-hand sides at δ = 0.
  */
 __global__ void qp_warm_start_kernel(size_t num_pairs, const int *flags, const int *pair_problem,
-                                     const int *status, int running, const float *b_plus,
-                                     const float *b_minus, const float *penalty, float *s, float *z,
-                                     float *t, float *w) {
+                                     const int *active, const float *b_plus, const float *b_minus,
+                                     const float *penalty, float *s, float *z, float *t, float *w) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i >= 2 * num_pairs) {
     return;
   }
   const size_t pair = i / 2;
-  if (status[pair_problem[pair]] != running) {
+  if (active[pair_problem[pair]] == 0) {
     return;
   }
   const float M = penalty[pair_problem[pair]];
@@ -497,6 +262,10 @@ __global__ void qp_warm_start_kernel(size_t num_pairs, const int *flags, const i
     w[i] = 1.f;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Residuals, weights and the average complementarity
+// ---------------------------------------------------------------------------
 
 /**
  * One pair's residuals at the QP iterate, Q = s/z + t/w, the pair weight
@@ -566,24 +335,65 @@ __global__ void qp_residual_kernel(size_t num_pairs, const int *flags, const int
  * Per subproblem: μ = sum / rows; the QP is done once μ <= tolerance (not
  * before the first direction) or when the subproblem is not running.
  */
-__global__ void qp_mu_kernel(size_t num_problems, const float *row_count, const int *status,
-                             int running, float tolerance, bool first, float *mu, int *done,
-                             float *alpha, float *num_running) {
+__global__ void qp_mu_kernel(size_t num_problems, const float *row_count, const int *active,
+                             float tolerance, bool first, float *mu, int *outcome, float *alpha,
+                             float *num_running) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (p >= num_problems) {
     return;
   }
   mu[p] = row_count[p] > 0.f ? mu[p] / row_count[p] : 0.f;
-  if (status[p] != running) {
-    done[p] = 1;
+  if (active[p] == 0) {
+    outcome[p] = kConverged;
   }
-  if (!first && done[p] == 0 && !(mu[p] > tolerance)) {
-    done[p] = 1;
+  if (!first && outcome[p] == kRunning && !(mu[p] > tolerance)) {
+    outcome[p] = kConverged;
   }
   alpha[p] = 1.f;
-  if (done[p] == 0) {
+  if (outcome[p] == kRunning) {
     atomicAdd(num_running, 1.f);
   }
+}
+
+// ---------------------------------------------------------------------------
+// The normal equations and the direction's base right-hand side
+// ---------------------------------------------------------------------------
+
+/** damping[col] = ε + λ of the column's subproblem (the bound rows' weights are added after). */
+__global__ void damping_kernel(size_t n, const int *row_problem, const float *lambda,
+                               float regularization, float *damping) {
+  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (i < n) {
+    damping[i] = regularization + lambda[ProblemOf(row_problem, i)];
+  }
+}
+
+/** rhs = -g - H d - (ε + λ) d (H d in `hd`): the direction's right-hand side before Aᵀu. */
+__global__ void qp_base_rhs_kernel(size_t n, const int *row_problem, const float *lambda,
+                                   float regularization, const float *neg_gradient, const float *hd,
+                                   const float *d, float *rhs) {
+  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  const float damping = regularization + lambda[ProblemOf(row_problem, i)];
+  rhs[i] = neg_gradient[i] - hd[i] - damping * d[i];
+}
+
+// ---------------------------------------------------------------------------
+// Directions: predictor, centring, corrector, row steps
+// ---------------------------------------------------------------------------
+
+/** Predictor right-hand sides: -s z, -t w. */
+__global__ void qp_predictor_kernel(size_t num_pairs, const int *flags, const float *s,
+                                    const float *z, const float *t, const float *w, float *rsz,
+                                    float *rtw) {
+  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (i >= 2 * num_pairs) {
+    return;
+  }
+  rsz[i] = -s[i] * z[i];
+  rtw[i] = (flags[i / 2] & kElastic) ? -t[i] * w[i] : 0.f;
 }
 
 /**
@@ -635,31 +445,19 @@ __global__ void qp_terms_kernel(size_t num_pairs, const int *flags, const float 
   u[pair] = acc;
 }
 
-/** Non-finite entries of the solved direction mark their subproblem's QP as failed (zeroed). */
+/** Non-finite entries of the solved direction stop their subproblem's QP (zeroed). */
 __global__ void qp_check_direction_kernel(size_t n, const int *row_problem, float *direction,
-                                          int *done) {
+                                          int *outcome) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (i >= n || isfinite(direction[i])) {
     return;
   }
   // A QP still running failed; a finished one keeps its step (its later directions are not used).
-  int &d = done[ProblemOf(row_problem, i)];
-  if (d == 0) {
-    d = 2;
+  int &o = outcome[ProblemOf(row_problem, i)];
+  if (o == kRunning) {
+    o = kStopped;
   }
   direction[i] = 0.f;
-}
-
-/** rhs = -g - H d - (ε + λ) d (H d in `hd`): the direction's right-hand side before Aᵀu. */
-__global__ void qp_base_rhs_kernel(size_t n, const int *row_problem, const float *lambda,
-                                   float regularization, const float *neg_gradient, const float *hd,
-                                   const float *d, float *rhs) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= n) {
-    return;
-  }
-  const float damping = regularization + lambda[ProblemOf(row_problem, i)];
-  rhs[i] = neg_gradient[i] - hd[i] - damping * d[i];
 }
 
 /** One pair's row steps; returns its step to the boundary (1: no limit), marks a failure. */
@@ -667,7 +465,7 @@ __device__ float QpRowStepsPair(size_t pair, const int *flags, const int *pair_p
                                 const float *dy, const float *s, const float *z, const float *t,
                                 const float *w, const float *rt, const float *rsz, const float *rtw,
                                 const float *rhl, const float *q, float *ds, float *dz, float *dt,
-                                float *dw, int *done) {
+                                float *dw, int *outcome) {
   const int f = flags[pair];
   const bool elastic = f & kElastic;
   float a = 1.f;
@@ -717,9 +515,9 @@ __device__ float QpRowStepsPair(size_t pair, const int *flags, const int *pair_p
     }
   }
   if (bad) {
-    int &d = done[pair_problem[pair]];
-    if (d == 0) {  // a finished QP keeps its step
-      d = 2;
+    int &o = outcome[pair_problem[pair]];
+    if (o == kRunning) {  // a finished QP keeps its step
+      o = kStopped;
     }
     return 1.f;
   }
@@ -731,13 +529,13 @@ __global__ void qp_row_steps_kernel(size_t num_pairs, const int *flags, const in
                                     const float *dy, const float *s, const float *z, const float *t,
                                     const float *w, const float *rt, const float *rsz,
                                     const float *rtw, const float *rhl, const float *q, float *ds,
-                                    float *dz, float *dt, float *dw, float *alpha, int *done) {
+                                    float *dz, float *dt, float *dw, float *alpha, int *outcome) {
   const size_t pair = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   float a = 1.f;
   int p = -1;
   if (pair < num_pairs) {
     a = QpRowStepsPair(pair, flags, pair_problem, dy, s, z, t, w, rt, rsz, rtw, rhl, q, ds, dz, dt,
-                       dw, done);
+                       dw, outcome);
     p = pair_problem[pair];
   }
   WarpMinStep(alpha, p, a);
@@ -804,40 +602,23 @@ __global__ void qp_corrector_kernel(size_t num_pairs, const int *flags, const in
   rtw[i] = (flags[i / 2] & kElastic) ? sm - t[i] * w[i] - dt[i] * dw[i] : 0.f;
 }
 
-/** Predictor right-hand sides: -s z, -t w. */
-__global__ void qp_predictor_kernel(size_t num_pairs, const int *flags, const float *s,
-                                    const float *z, const float *t, const float *w, float *rsz,
-                                    float *rtw) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= 2 * num_pairs) {
-    return;
-  }
-  rsz[i] = -s[i] * z[i];
-  rtw[i] = (flags[i / 2] & kElastic) ? -t[i] * w[i] : 0.f;
-}
+// ---------------------------------------------------------------------------
+// The step
+// ---------------------------------------------------------------------------
 
-/** A failure in the first interior-point iteration: the QP has no step (done 3). */
-__global__ void qp_first_failure_kernel(size_t num_problems, int *done) {
+/** A failure in the first interior-point iteration: the QP has no step (QpOutcome::kFailed). */
+__global__ void qp_first_failure_kernel(size_t num_problems, int *outcome) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p < num_problems && done[p] == 2) {
-    done[p] = 3;
+  if (p < num_problems && outcome[p] == kStopped) {
+    outcome[p] = kFailed;
   }
 }
 
 /** The step length of each subproblem: 0.99 of the boundary step, 0 when done or failed. */
-__global__ void qp_final_alpha_kernel(size_t num_problems, const int *done, float *alpha) {
+__global__ void qp_final_alpha_kernel(size_t num_problems, const int *outcome, float *alpha) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (p < num_problems) {
-    alpha[p] = done[p] != 0 ? 0.f : 0.99f * alpha[p];
-  }
-}
-
-/** damping[col] = ε + λ of the column's subproblem (the bound rows' weights are added after). */
-__global__ void damping_kernel(size_t n, const int *row_problem, const float *lambda,
-                               float regularization, float *damping) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) {
-    damping[i] = regularization + lambda[ProblemOf(row_problem, i)];
+    alpha[p] = outcome[p] != kRunning ? 0.f : 0.99f * alpha[p];
   }
 }
 
@@ -868,6 +649,10 @@ __global__ void qp_update_rows_kernel(size_t num_pairs, const int *pair_problem,
   w[i] += a * dw[i];
 }
 
+// ---------------------------------------------------------------------------
+// Merit weights
+// ---------------------------------------------------------------------------
+
 /** ν[p] = max(ν[p], 1.1 max |z| + 1e-3) over the elastic (constraint) rows of p. */
 __global__ void merit_weight_kernel(size_t num_pairs, const int *flags, const int *pair_problem,
                                     const float *z, float *nu) {
@@ -885,518 +670,228 @@ __global__ void merit_weight_kernel(size_t num_pairs, const int *flags, const in
   WarpMaxNonNegative(nu, p, v);
 }
 
-/** Clamps the bounded components of the non-constant states into [lower, upper]. */
-__global__ void clamp_kernel(size_t n, const int *value_index, const int *bound_index,
-                             const float *lower, const float *upper, float *x) {
-  const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (k >= n) {
-    return;
-  }
-  float &v = x[value_index[k]];
-  v = fminf(fmaxf(v, lower[bound_index[k]]), upper[bound_index[k]]);
-}
-
-/** The bounds of a box-bounded state batch. */
-const BoxBoundedStates &Bounds(const StateBatch *batch) {
-  return *dynamic_cast<const BoxBoundedStates *>(batch);
-}
-
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// ConstraintRows
-// ---------------------------------------------------------------------------
-
-void ConstraintRows::SetUp(cudaStream_t stream, const Problem &problem, const LinearSystem &system,
-                           const ProblemPartition &partition, int num_cols) {
-  problem_ = &problem;
-  batches_.clear();
-  bounds_.clear();
-  num_pairs_ = num_constraint_rows_ = num_entries_ = 0;
-  const auto &residual_batches = problem.GetResidualBatches();
-  is_constraint_.assign(residual_batches.size(), false);
-  is_objective_.assign(residual_batches.size(), true);
-
-  HessianStructureBuilder columns;
-  columns.ResolveColumns(stream, problem, num_cols);
-
-  // Constraint batches (with the subproblem of every factor): their rows in natural factor order.
-  std::vector<ConstraintBatchState> found = FindConstraintBatches(stream, problem, true);
-  size_t system_jacobian = 0, a_offset = 0;
-  size_t next = 0;
-  for (size_t i = 0; i < residual_batches.size(); ++i) {
-    FactorBatch *fb = residual_batches[i].GetFactorBatch();
-    const size_t n = fb->NumActiveFactors(), m = fb->ResidualsSize();
-    const std::vector<size_t> sizes = fb->StateSizes();
-    const size_t cols = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
-    if (next < found.size() && found[next].residual_batch == i) {
-      is_constraint_[i] = true;
-      is_objective_[i] = false;
-      batches_.emplace_back();
-      Batch &b = batches_.back();
-      b.found = std::move(found[next++]);
-      if (n > 0) {
-        std::vector<int> slot_of_col, offset_of_col;
-        for (size_t k = 0; k < sizes.size(); ++k) {
-          for (size_t o = 0; o < sizes[k]; ++o) {
-            slot_of_col.push_back(static_cast<int>(k));
-            offset_of_col.push_back(static_cast<int>(o));
-          }
-        }
-        dvector<int> d_slot(slot_of_col), d_offset(offset_of_col);
-        const HessianBatchLayout &layout = columns.Layout()[i];
-        b.factor_columns.resize(n * cols);
-        factor_columns_kernel<<<Blocks(n * cols), kThreads, 0, stream>>>(
-            n, static_cast<int>(cols), layout.num_blocks,
-            columns.FactorCols().data() + layout.col_offset, d_slot.data(), d_offset.data(),
-            b.factor_columns.data());
-        THROW_ON_CUDA_ERROR(cudaGetLastError());
-        // The temporaries are freed at scope end: finish their use first.
-        THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-      }
-      ConstraintSegment &g = b.segment;
-      g.row_begin = num_pairs_;
-      g.entry_begin = num_entries_;
-      g.jacobian_offset = a_offset;
-      g.system_jacobian_offset = system_jacobian;
-      g.factor_columns = b.factor_columns.data();
-      g.factor_problem = b.found.factor_problem.data();
-      g.order = system.Layout().evaluation_order[i];
-      g.rows = static_cast<int>(m);
-      g.cols = static_cast<int>(cols);
-      g.equality = b.found.batch->Kind() == ConstraintKind::kEquality ? 1 : 0;
-      num_pairs_ += n * m;
-      num_entries_ += n * cols;
-      a_offset += n * m * cols;
-    }
-    system_jacobian += n * m * cols;
-  }
-  num_constraint_rows_ = num_pairs_;
-
-  // Box-bounded components of the free states.
-  const auto &state_batches = problem.GetStateBatches();
-  int first_column = 0;
-  for (size_t sb = 0; sb < state_batches.size(); ++sb) {
-    const StateBatch *batch = state_batches[sb];
-    const int dim = static_cast<int>(batch->TangentSize());
-    if (HasBoxBounds(batch)) {
-      dvector<int> column_offsets;
-      ComputeStateColumnOffsets(stream, first_column, batch, column_offsets);
-      std::vector<int> host_columns(column_offsets.size());
-      if (!host_columns.empty()) {
-        THROW_ON_CUDA_ERROR(cudaMemcpyAsync(host_columns.data(), column_offsets.data(),
-                                            host_columns.size() * sizeof(int),
-                                            cudaMemcpyDeviceToHost, stream));
-      }
-      std::vector<int> component_offsets(dim);
-      const int *offsets = Bounds(batch).BoundedComponentOffsets();
-      if (offsets != nullptr) {
-        THROW_ON_CUDA_ERROR(cudaMemcpyAsync(component_offsets.data(), offsets, dim * sizeof(int),
-                                            cudaMemcpyDeviceToHost, stream));
-      } else {
-        std::iota(component_offsets.begin(), component_offsets.end(), 0);
-      }
-      THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-      std::vector<int> column, value_index, bound_index;
-      const int ambient = static_cast<int>(batch->AmbientSize());
-      for (size_t s = 0; s < batch->NumActiveStates(); ++s) {
-        if (host_columns[s] < 0) {
-          continue;
-        }
-        for (int k = 0; k < dim; ++k) {
-          if (component_offsets[k] < 0) {
-            continue;
-          }
-          column.push_back(host_columns[s] + k);
-          value_index.push_back(static_cast<int>(s) * ambient + component_offsets[k]);
-          bound_index.push_back(static_cast<int>(s) * dim + k);
-        }
-      }
-      if (!column.empty()) {
-        bounds_.emplace_back();
-        BoundSegment &seg = bounds_.back();
-        seg.state_batch = sb;
-        seg.pair_offset = num_pairs_;
-        seg.count = column.size();
-        seg.column = dvector<int>(column);
-        seg.value_index = dvector<int>(value_index);
-        seg.bound_index = dvector<int>(bound_index);
-        num_pairs_ += column.size();
-      }
-    }
-    first_column += static_cast<int>((batch->NumActiveStates() - batch->NumConstStates()) * dim);
-  }
-
-  // Buffers and the per-pair maps.
-  a_.resize(a_offset);
-  values_.resize(num_constraint_rows_);
-  for (auto *v : {&b_plus_, &b_minus_}) {
-    v->resize(num_pairs_);
-  }
-  for (auto *v : {&pair_problem_, &pair_flags_}) {
-    v->resize(num_pairs_);
-  }
-  std::vector<ConstraintSegment> table;
-  for (const Batch &b : batches_) {
-    table.push_back(b.segment);
-    const size_t n = b.found.num_factors * b.segment.rows;
-    if (n == 0) {
-      continue;
-    }
-    constraint_pairs_kernel<<<Blocks(n), kThreads, 0, stream>>>(
-        b.found.num_factors, b.segment.rows, b.found.factor_problem.data(), b.segment.equality != 0,
-        pair_problem_.data() + b.segment.row_begin, pair_flags_.data() + b.segment.row_begin);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-  num_segments_ = static_cast<int>(table.size());
-  segments_ = dvector<ConstraintSegment>(table);
-  for (const BoundSegment &seg : bounds_) {
-    bound_pairs_kernel<<<Blocks(seg.count), kThreads, 0, stream>>>(
-        seg.count, seg.column.data(), partition.RowProblem(),
-        pair_problem_.data() + seg.pair_offset, pair_flags_.data() + seg.pair_offset);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-}
-
-void ConstraintRows::Linearize(cudaStream_t stream, const Problem &problem,
-                               const MinimizerState &state, const MinimizerOptions &options,
-                               NumericDiffJacobianBuilder &numeric_diff) {
-  const auto &state_pointers = state.GetStatePointers();
-  for (const Batch &b : batches_) {
-    if (b.found.num_factors == 0) {
-      continue;
-    }
-    float *values = values_.data() + b.segment.row_begin;
-    float *jacobians = a_.data() + b.segment.jacobian_offset;
-    float const *const *ptrs = state_pointers[b.found.residual_batch].data();
-    const bool numeric = problem.JacobianModeFor(b.found.residual_batch, options.jacobian_mode) ==
-                         JacobianMode::kNumeric;
-    const ConstraintFactorBatchBase *batch = b.found.batch;
-    if (!batch->EvaluateConstraint(values, numeric ? nullptr : jacobians, ptrs, stream)) {
-      throw std::runtime_error(
-          "SequentialQuadraticMinimizer: constraint batch " +
-          std::to_string(b.found.residual_batch) +
-          " failed to evaluate (its EvaluateConstraint() returned false). Fix: check the "
-          "factor's inputs and its Evaluate().");
-    }
-    if (numeric) {
-      numeric_diff.Compute(stream, problem, b.found.residual_batch, state, values, jacobians,
-                           options.numeric_diff_options,
-                           [batch](float *out, float const *const *p, cudaStream_t s) {
-                             return batch->EvaluateConstraint(out, nullptr, p, s);
-                           });
-    }
+void InteriorPointQp::RowVariables::Resize(size_t n) {
+  for (auto *v : {&s, &z, &t, &w}) {
+    v->resize(n);
   }
 }
 
-void ConstraintRows::ClampToBounds(cudaStream_t stream, Problem &problem) const {
-  const auto &state_batches = problem.GetStateBatches();
-  for (const BoundSegment &seg : bounds_) {
-    StateBatch *batch = state_batches[seg.state_batch];
-    clamp_kernel<<<Blocks(seg.count), kThreads, 0, stream>>>(
-        seg.count, seg.value_index.data(), seg.bound_index.data(), Bounds(batch).LowerBounds(),
-        Bounds(batch).UpperBounds(), batch->StateDevicePtr(0));
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
+void InteriorPointQp::RowTerms::Resize(size_t n) {
+  for (auto *v : {&rp, &rt, &rsz, &rtw, &rhl, &q}) {
+    v->resize(n);
   }
 }
-
-void ConstraintRows::ComputeRowBounds(cudaStream_t stream, const MinimizerState &state) {
-  if (num_constraint_rows_ > 0) {
-    constraint_bounds_kernel<<<Blocks(num_constraint_rows_), kThreads, 0, stream>>>(
-        num_constraint_rows_, values_.data(), b_plus_.data(), b_minus_.data(), pair_flags_.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-  for (const BoundSegment &seg : bounds_) {
-    const StateBatch *batch = problem_->GetStateBatches()[seg.state_batch];
-    bound_bounds_kernel<<<Blocks(seg.count), kThreads, 0, stream>>>(
-        seg.count, state.GetStates()[seg.state_batch].data(), seg.value_index.data(),
-        seg.bound_index.data(), Bounds(batch).LowerBounds(), Bounds(batch).UpperBounds(),
-        b_plus_.data() + seg.pair_offset, b_minus_.data() + seg.pair_offset,
-        pair_flags_.data() + seg.pair_offset);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-}
-
-void ConstraintRows::Products(cudaStream_t stream, const float *v, float *y) const {
-  if (num_constraint_rows_ > 0) {
-    products_kernel<<<Blocks(num_constraint_rows_), kThreads, 0, stream>>>(
-        num_constraint_rows_, segments_.data(), num_segments_, a_.data(), v, y);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-  for (const BoundSegment &seg : bounds_) {
-    bound_products_kernel<<<Blocks(seg.count), kThreads, 0, stream>>>(seg.count, seg.column.data(),
-                                                                      v, y + seg.pair_offset);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-}
-
-void ConstraintRows::Scatter(cudaStream_t stream, const float *u, float *rhs) const {
-  if (num_entries_ > 0) {
-    scatter_kernel<<<Blocks(num_entries_), kThreads, 0, stream>>>(num_entries_, segments_.data(),
-                                                                  num_segments_, a_.data(), u, rhs);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-  for (const BoundSegment &seg : bounds_) {
-    bound_scatter_kernel<<<Blocks(seg.count), kThreads, 0, stream>>>(seg.count, seg.column.data(),
-                                                                     u + seg.pair_offset, rhs);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-}
-
-void ConstraintRows::WriteWeightedSlots(cudaStream_t stream, const float *weight,
-                                        float *system_jacobians) const {
-  if (num_constraint_rows_ == 0) {
-    return;
-  }
-  weighted_slots_kernel<<<Blocks(num_constraint_rows_), kThreads, 0, stream>>>(
-      num_constraint_rows_, segments_.data(), num_segments_, a_.data(), weight, system_jacobians);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
-
-void ConstraintRows::AddBoundWeights(cudaStream_t stream, const float *weight,
-                                     float *damping) const {
-  for (const BoundSegment &seg : bounds_) {
-    bound_scatter_kernel<<<Blocks(seg.count), kThreads, 0, stream>>>(
-        seg.count, seg.column.data(), weight + seg.pair_offset, damping);
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-}
-
-void ConstraintRows::Violations(cudaStream_t stream, const float *values, float *sum, float *max,
-                                size_t num_problems) const {
-  Zero(stream, sum, num_problems);
-  Zero(stream, max, num_problems);
-  if (num_constraint_rows_ == 0) {
-    return;
-  }
-  violation_kernel<<<Blocks(num_constraint_rows_), kThreads, 0, stream>>>(
-      num_constraint_rows_, segments_.data(), num_segments_, values, sum, max);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
-
-void ConstraintRows::Evaluate(cudaStream_t stream, const MinimizerState &state,
-                              float *values) const {
-  const auto &state_pointers = state.GetStatePointers();
-  for (const Batch &b : batches_) {
-    if (b.found.num_factors == 0) {
-      continue;
-    }
-    if (!b.found.batch->EvaluateConstraint(values + b.segment.row_begin, nullptr,
-                                           state_pointers[b.found.residual_batch].data(), stream)) {
-      throw std::runtime_error(
-          "SequentialQuadraticMinimizer: constraint batch " +
-          std::to_string(b.found.residual_batch) +
-          " failed to evaluate (its EvaluateConstraint() returned false). Fix: check the "
-          "factor's inputs and its Evaluate().");
-    }
-  }
-}
-
-void ConstraintRows::WriteMultipliers(cudaStream_t stream, const float *z) const {
-  for (const Batch &b : batches_) {
-    const size_t n = b.found.num_factors * b.segment.rows;
-    if (n == 0 || b.found.batch->Multipliers() == nullptr) {
-      continue;
-    }
-    multipliers_kernel<<<Blocks(n), kThreads, 0, stream>>>(
-        n, pair_flags_.data() + b.segment.row_begin, z + 2 * b.segment.row_begin,
-        b.found.batch->Multipliers());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-  }
-}
-
-// ---------------------------------------------------------------------------
-// InteriorPointQp
-// ---------------------------------------------------------------------------
 
 void InteriorPointQp::SetUp(const ConstraintRows &rows, size_t num_cols, size_t num_problems) {
   num_problems_ = num_problems;
   has_rows_ = false;
-  const size_t pairs = rows.NumPairs();
+  const size_t pairs = rows.Pairs().count;
   for (auto *v : {&y_, &dy_, &u_, &weight_}) {
     v->resize(pairs);
   }
-  for (auto *v :
-       {&s_, &z_, &t_, &w_, &ds_, &dz_, &dt_, &dw_, &rp_, &rt_, &rsz_, &rtw_, &rhl_, &q_}) {
-    v->resize(2 * pairs);
-  }
+  row_vars_.Resize(2 * pairs);
+  row_steps_.Resize(2 * pairs);
+  row_terms_.Resize(2 * pairs);
   for (auto *v : {&step_, &rhs_, &base_rhs_, &product_, &direction_, &damping_}) {
     v->resize(num_cols);
   }
   for (auto *v : {&mu_, &mu_aff_, &row_count_, &alpha_}) {
     v->resize(num_problems);
   }
-  done_.resize(num_problems);
+  outcome_.resize(num_problems);
+  d_running_.resize(1);
+  h_running_.resize(1);
+}
+
+void InteriorPointQp::Start(cudaStream_t stream, const ConstraintRows &rows, const QpInputs &inputs,
+                            const QpOptions &options) {
+  const RowPairs pairs = rows.Pairs();
+  Zero(stream, step_.data(), step_.size());
+  THROW_ON_CUDA_ERROR(cudaMemsetAsync(outcome_.data(), 0, num_problems_ * sizeof(int), stream));
+  Zero(stream, row_count_.data(), num_problems_);
+  if (pairs.count == 0) {
+    return;
+  }
+  RowVariables &v = row_vars_;
+  if (options.warm_start && has_rows_) {
+    qp_warm_start_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
+        pairs.count, pairs.flags, pairs.problem, inputs.active, pairs.b_plus, pairs.b_minus,
+        inputs.elastic_penalty, v.s.data(), v.z.data(), v.t.data(), v.w.data());
+  } else {
+    qp_start_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
+        pairs.count, pairs.flags, pairs.problem, inputs.active, pairs.b_plus, pairs.b_minus,
+        inputs.elastic_penalty, v.s.data(), v.z.data(), v.t.data(), v.w.data());
+  }
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  has_rows_ = true;
+  row_count_kernel<<<Blocks(pairs.count), kThreads, 0, stream>>>(pairs.count, pairs.flags,
+                                                                 pairs.problem, row_count_.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+}
+
+void InteriorPointQp::Factorize(cudaStream_t stream, LinearSystem &system,
+                                const ConstraintRows &rows, const QpInputs &inputs,
+                                const QpOptions &options) {
+  const size_t n = step_.size();
+  // The diagonal: ε + λ, plus the bound rows' weights (AssembleWeighted adds those).
+  damping_kernel<<<Blocks(n), kThreads, 0, stream>>>(n, rows.ColumnProblem(), inputs.damping,
+                                                     options.regularization, damping_.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  SystemModifications modifications;
+  modifications.damping = &damping_;
+  modifications.row_active = inputs.row_active;
+  modifications.constraint_term =
+      rows.AssembleWeighted(stream, weight_.data(), system, damping_.data());
+  // One factorization for both directions (predictor and corrector).
+  factored_ = system.Factorize(stream, modifications);
+  // The directions' base right-hand side -g - G d (G = H + (ε + λ)I).
+  system.MultiplyHessian(stream, step_, product_);
+  qp_base_rhs_kernel<<<Blocks(n), kThreads, 0, stream>>>(
+      n, rows.ColumnProblem(), inputs.damping, options.regularization, inputs.neg_gradient,
+      product_.data(), step_.data(), base_rhs_.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
 void InteriorPointQp::Direction(cudaStream_t stream, LinearSystem &system,
-                                const ConstraintRows &rows, const int *row_problem) {
-  const size_t n = step_.size(), pairs = rows.NumPairs();
-  if (pairs > 0) {
-    qp_terms_kernel<<<Blocks(pairs), kThreads, 0, stream>>>(
-        pairs, rows.PairFlags(), s_.data(), z_.data(), t_.data(), w_.data(), rp_.data(), rt_.data(),
-        rsz_.data(), rtw_.data(), q_.data(), rhl_.data(), u_.data());
+                                const ConstraintRows &rows) {
+  const size_t n = step_.size();
+  const RowPairs pairs = rows.Pairs();
+  RowVariables &v = row_vars_, &dv = row_steps_;
+  RowTerms &r = row_terms_;
+  if (pairs.count > 0) {
+    qp_terms_kernel<<<Blocks(pairs.count), kThreads, 0, stream>>>(
+        pairs.count, pairs.flags, v.s.data(), v.z.data(), v.t.data(), v.w.data(), r.rp.data(),
+        r.rt.data(), r.rsz.data(), r.rtw.data(), r.q.data(), r.rhl.data(), u_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
   // rhs = -r_d + Aᵀ(rhl / Q) = (-g - G d) + Aᵀu.
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(rhs_.data(), base_rhs_.data(), n * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream));
-  if (pairs > 0) {
-    rows.Scatter(stream, u_.data(), rhs_.data());
+  if (pairs.count > 0) {
+    rows.MultiplyTransposed(stream, u_.data(), rhs_.data());
   }
   if (!factored_ || !system.Solve(stream, rhs_, direction_)) {
-    // A failed factorization: a NaN direction marks every subproblem's QP as failed below.
+    // A failed factorization: a NaN direction stops every running subproblem's QP below.
     THROW_ON_CUDA_ERROR(
         cudaMemsetAsync(direction_.data(), 0xff, direction_.size() * sizeof(float), stream));
   }
-  qp_check_direction_kernel<<<Blocks(n), kThreads, 0, stream>>>(n, row_problem, direction_.data(),
-                                                                done_.data());
+  qp_check_direction_kernel<<<Blocks(n), kThreads, 0, stream>>>(n, rows.ColumnProblem(),
+                                                                direction_.data(), outcome_.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
-  if (pairs == 0) {
+  if (pairs.count == 0) {
     return;
   }
-  rows.Products(stream, direction_.data(), dy_.data());
-  qp_row_steps_kernel<<<Blocks(pairs), kThreads, 0, stream>>>(
-      pairs, rows.PairFlags(), rows.PairProblem(), dy_.data(), s_.data(), z_.data(), t_.data(),
-      w_.data(), rt_.data(), rsz_.data(), rtw_.data(), rhl_.data(), q_.data(), ds_.data(),
-      dz_.data(), dt_.data(), dw_.data(), alpha_.data(), done_.data());
+  rows.Multiply(stream, direction_.data(), dy_.data());
+  qp_row_steps_kernel<<<Blocks(pairs.count), kThreads, 0, stream>>>(
+      pairs.count, pairs.flags, pairs.problem, dy_.data(), v.s.data(), v.z.data(), v.t.data(),
+      v.w.data(), r.rt.data(), r.rsz.data(), r.rtw.data(), r.rhl.data(), r.q.data(), dv.s.data(),
+      dv.z.data(), dv.t.data(), dv.w.data(), alpha_.data(), outcome_.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
-size_t InteriorPointQp::Solve(cudaStream_t stream, const Problem &problem, LinearSystem &system,
-                              float *system_jacobians, const ConstraintRows &rows,
-                              const int *row_problem, const dvector<float> &neg_gradient,
-                              const float *lambda, const int *status, int running,
-                              const QpSettings &settings, float *d_counter, float *h_counter) {
-  (void)problem;
-  const size_t n = step_.size(), pairs = rows.NumPairs();
+void InteriorPointQp::TakeStep(cudaStream_t stream, const ConstraintRows &rows, bool first) {
+  const size_t n = step_.size();
+  const RowPairs pairs = rows.Pairs();
   const unsigned pb = Blocks(num_problems_);
-  const float *M = settings.elastic_penalty;
-  Zero(stream, step_.data(), n);
-  THROW_ON_CUDA_ERROR(cudaMemsetAsync(done_.data(), 0, num_problems_ * sizeof(int), stream));
-  Zero(stream, row_count_.data(), num_problems_);
-  if (pairs > 0) {
-    if (settings.warm_start && has_rows_) {
-      qp_warm_start_kernel<<<Blocks(2 * pairs), kThreads, 0, stream>>>(
-          pairs, rows.PairFlags(), rows.PairProblem(), status, running, rows.BPlus(), rows.BMinus(),
-          M, s_.data(), z_.data(), t_.data(), w_.data());
-    } else {
-      qp_start_kernel<<<Blocks(2 * pairs), kThreads, 0, stream>>>(
-          pairs, rows.PairFlags(), rows.PairProblem(), status, running, rows.BPlus(), rows.BMinus(),
-          M, s_.data(), z_.data(), t_.data(), w_.data());
-    }
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-    has_rows_ = true;
-    row_count_kernel<<<Blocks(pairs), kThreads, 0, stream>>>(pairs, rows.PairFlags(),
-                                                             rows.PairProblem(), row_count_.data());
+  if (first) {
+    // A QP stopped before its first step has no step at all (kFailed); a later stop keeps the
+    // step it reached (kStopped).
+    qp_first_failure_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, outcome_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
+  qp_final_alpha_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, outcome_.data(), alpha_.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  qp_update_columns_kernel<<<Blocks(n), kThreads, 0, stream>>>(
+      n, rows.ColumnProblem(), alpha_.data(), direction_.data(), step_.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  if (pairs.count > 0) {
+    RowVariables &v = row_vars_, &dv = row_steps_;
+    qp_update_rows_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
+        pairs.count, pairs.problem, alpha_.data(), dv.s.data(), dv.z.data(), dv.t.data(),
+        dv.w.data(), v.s.data(), v.z.data(), v.t.data(), v.w.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
+}
+
+size_t InteriorPointQp::Solve(cudaStream_t stream, LinearSystem &system, const ConstraintRows &rows,
+                              const QpInputs &inputs, const QpOptions &options) {
+  const RowPairs pairs = rows.Pairs();
+  const unsigned pb = Blocks(num_problems_);
+  RowVariables &v = row_vars_, &dv = row_steps_;
+  RowTerms &r = row_terms_;
+  Start(stream, rows, inputs, options);
   size_t k = 0;
-  for (; k < settings.iterations; ++k) {
-    // Residuals, weights, complementarity.
+  for (; k < options.iterations; ++k) {
+    // 1. Residuals, weights, the average complementarity μ; done subproblems stop.
     Zero(stream, mu_.data(), num_problems_);
-    if (pairs > 0) {
-      rows.Products(stream, step_.data(), y_.data());
-      qp_residual_kernel<<<Blocks(pairs), kThreads, 0, stream>>>(
-          pairs, rows.PairFlags(), rows.PairProblem(), rows.BPlus(), rows.BMinus(), y_.data(), M,
-          s_.data(), z_.data(), t_.data(), w_.data(), rp_.data(), rt_.data(), q_.data(),
-          weight_.data(), mu_.data());
+    if (pairs.count > 0) {
+      rows.Multiply(stream, step_.data(), y_.data());
+      qp_residual_kernel<<<Blocks(pairs.count), kThreads, 0, stream>>>(
+          pairs.count, pairs.flags, pairs.problem, pairs.b_plus, pairs.b_minus, y_.data(),
+          inputs.elastic_penalty, v.s.data(), v.z.data(), v.t.data(), v.w.data(), r.rp.data(),
+          r.rt.data(), r.q.data(), weight_.data(), mu_.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     }
-    Zero(stream, d_counter, 1);
-    qp_mu_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, row_count_.data(), status, running,
-                                              settings.tolerance, k == 0, mu_.data(), done_.data(),
-                                              alpha_.data(), d_counter);
+    Zero(stream, d_running_.data(), 1);
+    qp_mu_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, row_count_.data(), inputs.active,
+                                              options.tolerance, k == 0, mu_.data(),
+                                              outcome_.data(), alpha_.data(), d_running_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     // A converging call stops once every subproblem's QP is done (a read-back
     // every other iteration); real time runs the full budget.
-    if (!settings.fixed && k >= 2 && k % 2 == 0) {
-      THROW_ON_CUDA_ERROR(
-          cudaMemcpyAsync(h_counter, d_counter, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (!options.fixed && k >= 2 && k % 2 == 0) {
+      THROW_ON_CUDA_ERROR(cudaMemcpyAsync(h_running_.data(), d_running_.data(), sizeof(float),
+                                          cudaMemcpyDeviceToHost, stream));
       THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-      if (*h_counter == 0.f) {
+      if (h_running_[0] == 0.f) {
         break;
       }
     }
-    // The normal equations H + (ε + λ)I + AᵀWA: the constraint rows as the
-    // added term (their slots carry √W a), the bound rows' W and ε + λ as the
-    // damping.
-    SystemModifications modifications;
-    modifications.damping = &damping_;
-    modifications.row_active = settings.row_active;
-    if (rows.NumConstraintRows() > 0) {
-      rows.WriteWeightedSlots(stream, weight_.data(), system_jacobians);
-      system.AssembleConstraintTerm(stream, system_jacobians, rows.IsConstraint());
-      modifications.constraint_term = true;
-    }
-    damping_kernel<<<Blocks(n), kThreads, 0, stream>>>(n, row_problem, lambda,
-                                                       settings.regularization, damping_.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-    rows.AddBoundWeights(stream, weight_.data(), damping_.data());
-    // One factorization for both solves (predictor and corrector).
-    factored_ = system.Factorize(stream, modifications);
-    // -g - G d of the direction's right-hand side (G = H + (ε + λ)I).
-    system.MultiplyHessian(stream, step_, product_);
-    qp_base_rhs_kernel<<<Blocks(n), kThreads, 0, stream>>>(
-        n, row_problem, lambda, settings.regularization, neg_gradient.data(), product_.data(),
-        step_.data(), base_rhs_.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-    // Predictor.
-    if (pairs > 0) {
-      qp_predictor_kernel<<<Blocks(2 * pairs), kThreads, 0, stream>>>(
-          pairs, rows.PairFlags(), s_.data(), z_.data(), t_.data(), w_.data(), rsz_.data(),
-          rtw_.data());
+    // 2. The normal equations, factored once.
+    Factorize(stream, system, rows, inputs, options);
+    // 3. The predictor (affine scaling) direction, Mehrotra's centring from it, the corrector.
+    if (pairs.count > 0) {
+      qp_predictor_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
+          pairs.count, pairs.flags, v.s.data(), v.z.data(), v.t.data(), v.w.data(), r.rsz.data(),
+          r.rtw.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     }
-    Direction(stream, system, rows, row_problem);
-    if (pairs > 0) {
-      // Mehrotra's centring from the affine step, then the corrector.
+    Direction(stream, system, rows);
+    if (pairs.count > 0) {
       Zero(stream, mu_aff_.data(), num_problems_);
-      qp_affine_mu_kernel<<<Blocks(pairs), kThreads, 0, stream>>>(
-          pairs, rows.PairFlags(), rows.PairProblem(), alpha_.data(), s_.data(), z_.data(),
-          t_.data(), w_.data(), ds_.data(), dz_.data(), dt_.data(), dw_.data(), mu_aff_.data());
+      qp_affine_mu_kernel<<<Blocks(pairs.count), kThreads, 0, stream>>>(
+          pairs.count, pairs.flags, pairs.problem, alpha_.data(), v.s.data(), v.z.data(),
+          v.t.data(), v.w.data(), dv.s.data(), dv.z.data(), dv.t.data(), dv.w.data(),
+          mu_aff_.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       qp_sigma_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, row_count_.data(), mu_.data(),
                                                    mu_aff_.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
-      qp_corrector_kernel<<<Blocks(2 * pairs), kThreads, 0, stream>>>(
-          pairs, rows.PairFlags(), rows.PairProblem(), mu_aff_.data(), s_.data(), z_.data(),
-          t_.data(), w_.data(), ds_.data(), dz_.data(), dt_.data(), dw_.data(), rsz_.data(),
-          rtw_.data());
+      qp_corrector_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
+          pairs.count, pairs.flags, pairs.problem, mu_aff_.data(), v.s.data(), v.z.data(),
+          v.t.data(), v.w.data(), dv.s.data(), dv.z.data(), dv.t.data(), dv.w.data(), r.rsz.data(),
+          r.rtw.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       Fill(stream, alpha_.data(), num_problems_, 1.f);
-      Direction(stream, system, rows, row_problem);
+      Direction(stream, system, rows);
     }
-    if (k == 0) {
-      // A QP that fails before its first step has no step at all (3); a later failure stops it
-      // with the step it reached (2).
-      qp_first_failure_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, done_.data());
-      THROW_ON_CUDA_ERROR(cudaGetLastError());
-    }
-    qp_final_alpha_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, done_.data(), alpha_.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-    qp_update_columns_kernel<<<Blocks(n), kThreads, 0, stream>>>(n, row_problem, alpha_.data(),
-                                                                 direction_.data(), step_.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
-    if (pairs > 0) {
-      qp_update_rows_kernel<<<Blocks(2 * pairs), kThreads, 0, stream>>>(
-          pairs, rows.PairProblem(), alpha_.data(), ds_.data(), dz_.data(), dt_.data(), dw_.data(),
-          s_.data(), z_.data(), t_.data(), w_.data());
-      THROW_ON_CUDA_ERROR(cudaGetLastError());
-    }
+    // 4. The step.
+    TakeStep(stream, rows, k == 0);
   }
   return k;
 }
 
 void InteriorPointQp::MeritWeights(cudaStream_t stream, const ConstraintRows &rows,
                                    float *nu) const {
+  const RowPairs pairs = rows.Pairs();
   Zero(stream, nu, num_problems_);
-  if (rows.NumPairs() == 0) {
+  if (pairs.count == 0) {
     return;
   }
-  merit_weight_kernel<<<Blocks(rows.NumPairs()), kThreads, 0, stream>>>(
-      rows.NumPairs(), rows.PairFlags(), rows.PairProblem(), z_.data(), nu);
+  merit_weight_kernel<<<Blocks(pairs.count), kThreads, 0, stream>>>(
+      pairs.count, pairs.flags, pairs.problem, row_vars_.z.data(), nu);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
