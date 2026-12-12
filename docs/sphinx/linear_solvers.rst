@@ -21,7 +21,55 @@ of ``MinimizerOptions`` decide how this system is formed and solved:
   supernodal sparse Cholesky factorization; the Schur complement always uses
   it for its reduced system.
 
-This page explains how to choose, then how the two main pieces work.
+This page explains what the minimizers build and factor, how to choose, then
+how the two main pieces work.
+
+.. _linear-system-working-matrix:
+
+===============================================================================
+The working matrix
+===============================================================================
+
+The minimizers keep :math:`H` as it was assembled and never change it. What a
+solve factors is the **working matrix**
+
+.. math::
+
+   N = S\,(H + C)\,S + \operatorname{diag}(d), \qquad \text{masked by } m,
+
+with
+
+- :math:`H = J^T J` and :math:`b = -J^T f`: the Gauss-Newton Hessian and
+  right-hand side of the factors at the current states, assembled from their
+  per-factor Jacobian blocks once per linearization.
+- :math:`C`: the **constraint term**, :math:`J^T J` of the constraint residual
+  batches, assembled separately and included only by
+  :ref:`SequentialQuadraticMinimizer <sqp>`. Its interior point writes the
+  constraint rows :math:`a_i` weighted by the current interior-point weights,
+  :math:`\sqrt{W_i}\,a_i`, into their Jacobian slots, so :math:`C = A^T W A`.
+  :math:`W` changes at every interior-point iteration and :math:`H` does not,
+  so only the constraint rows are assembled again, and :math:`H` stays
+  available alone (the products :math:`H x` of the QP residuals).
+- :math:`S`: the column scale of ``ColumnScaling::HessianDiagonal``
+  (:math:`S_{jj} = 1/\sqrt{H_{jj}}`), or the identity.
+- :math:`d`: added to the diagonal: Levenberg-Marquardt's damping
+  :math:`\lambda \max(\operatorname{diag}(S H S), \text{min\_diagonal})`;
+  for the interior point its regularization, damping and the weights of the
+  bound rows.
+- :math:`m`: the mask; a column with :math:`m_j = 0` gets a zero row and
+  column and a unit diagonal, so its step is 0. The augmented Lagrangian holds
+  the states at an active box bound this way.
+
+Every solve goes through the same steps. Once per problem structure, the
+pattern of :math:`H` is built and the solver analyzes it. Per linearization,
+:math:`H` and :math:`b` are assembled (and :math:`C`, when used). Per working
+matrix, :math:`N` is written straight into the solver's storage and factored.
+Then any number of solves use that factorization. A new damping, mask or
+constraint term needs a new factorization, not a new assembly. The interior
+point solves twice per factorization (predictor and corrector), and the
+augmented Lagrangian's active-bound refinement factors again with a larger
+mask. With the Schur complement the factored matrix is the reduced system of
+:math:`N` (below).
 
 ===============================================================================
 Choosing
@@ -120,7 +168,7 @@ solver exploits throughout: it works on supervariables (the columns of one
 state) and on dense panels of :math:`L`.
 
 -------------------------------------------------------------------------------
-Setup: symbolic analysis (``Initialize``)
+Setup: symbolic analysis (``Analyze``)
 -------------------------------------------------------------------------------
 
 Run once per sparsity pattern (every ``minimize`` call, unless
@@ -161,11 +209,12 @@ camera system with 700 poses, 10 ms for a full bundle adjustment with 10 000
 landmarks) and grows to about 60 ms for 40 000 poses.
 
 -------------------------------------------------------------------------------
-Numeric phase (``Solve``)
+Numeric phase (``Factorize`` and ``Solve``)
 -------------------------------------------------------------------------------
 
-Every solve factors the current values and solves; nothing is synchronized
-with the host unless safety checks are on:
+The first solve after a factorization factors the current values and solves
+in one program; nothing is synchronized with the host unless safety checks
+are on:
 
 1. **Assembly.** The lower triangle of :math:`PAP^T` is scattered into the
    panels and the right-hand side is permuted.
@@ -189,9 +238,14 @@ with the host unless safety checks are on:
    factor kernel solves it backward right away, and it has no backward step.
 
 The analysis compiles these steps into a fixed list of kernel launches (which
-panels take warps, which panels have a backward step); every solve replays
-it, each kernel starting its prologue while its predecessor finishes (on GPUs
-with programmatic dependent launch, compute capability 9.0 and newer).
+panels take warps, which panels have a backward step); every factoring solve
+replays it, each kernel starting its prologue while its predecessor finishes
+(on GPUs with programmatic dependent launch, compute capability 9.0 and
+newer). A second solve with the same factorization replays the same schedule
+without the factorization: one launch per level substitutes forward with the
+stored panels (each panel's rows below its diagonal block update the
+right-hand side of the panels below, as reductions), then the backward
+launches run as before.
 
 **Small panels.** A level with at least 256 panels of at most 32 rows (diagonal
 block plus the rows below it) gives each of them one warp instead of a CTA, in

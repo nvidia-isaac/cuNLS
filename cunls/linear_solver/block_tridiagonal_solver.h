@@ -33,7 +33,7 @@ namespace cunls {
  * Within a subproblem, the unknowns of stage k form one block; factors may
  * only couple the same or adjacent stages, so the matrix of each subproblem
  * is block tridiagonal with blocks D_k (stage k) and C_k (stages k, k+1).
- * Initialize checks this and fails (false, with a logged error) otherwise.
+ * Analyze checks this and fails (false, with a logged error) otherwise.
  *
  * Solve: block Cholesky (the Riccati recursion of LQR) per subproblem,
  * S_0 = D_0, W_k = L_{k-1}^{-1} C_{k-1}, S_k = D_k - W_kᵀ W_k = L_k L_kᵀ,
@@ -43,9 +43,9 @@ namespace cunls {
  * synchronization: the solve can be captured in a CUDA graph. A non-positive
  * pivot (a singular system) is counted on the device and replaced by a tiny
  * positive one. With safety checks enabled (MinimizerOptions::
- * disable_safety_checks = false) Solve reads the count back and fails, so the
- * minimizer throws; with them disabled (the default; required for CUDA-graph
- * capture) the solve stays free of host synchronization.
+ * disable_safety_checks = false) the factoring Solve reads the count back and
+ * fails, so the minimizer throws; with them disabled (the default; required
+ * for CUDA-graph capture) the solve stays free of host synchronization.
  *
  * Known gaps (measured on an RTX PRO 5000 Blackwell):
  *
@@ -67,37 +67,48 @@ namespace cunls {
  */
 class BlockTridiagonalSolver : public SparseLinearSolver {
  public:
-  using SparseLinearSolver::Initialize;  // the BSR overloads: block storage is not supported
-
-  bool Initialize(cudaStream_t stream, const Problem &problem, const CSRSparseMatrix &spd_matrix,
-                  const dvector<float> &rhs, dvector<float> &result) override;
-
-  void DisableSafetyChecks() override { safety_checks_enabled_ = false; }
+  /** @brief `safety_checks`: read the count of non-positive pivots back after a factorization. */
+  explicit BlockTridiagonalSolver(bool safety_checks = true) : safety_checks_(safety_checks) {}
 
   /** @brief Largest stage block size supported (one warp per subproblem). */
   static constexpr int kMaxStageSize = 32;
 
   /**
-   * @brief The stage blocks: P*K*m*m D blocks, then as many C blocks; the
-   * entry map sends each CSR entry of the pattern to its block slot, or -1
+   * @brief The stage layout from the problem's stages and partition, and the
+   * entry map of the CSR pattern (a BSR pattern is rejected). Synchronizes.
+   */
+  bool Analyze(cudaStream_t stream, const Problem &problem,
+               const SparsityPattern &pattern) override;
+
+  /**
+   * @brief The stage blocks, zeroed: P*K*m*m D blocks, then as many C blocks;
+   * the entry map sends each CSR entry of the pattern to its block slot, or -1
    * for an entry not stored (the lower block C_{k-1}ᵀ of a row).
    */
-  SolverMatrixStorage MatrixStorage() override { return {blocks_.data(), entry_slot_.data()}; }
+  SolverMatrixStorage MatrixStorage(cudaStream_t stream) override;
 
-  /** @brief Zeroes the blocks the solve reads (the D blocks only for K = 1). */
-  void ClearMatrixStorage(cudaStream_t stream) override;
+  /**
+   * @brief Marks the stored blocks for factorization: the next Solve() factors
+   * them in the same kernel as its substitutions. `row_active` is not used.
+   */
+  bool Factorize(cudaStream_t stream, const int *row_active) override;
 
-  /** @brief Factors the blocks in MatrixStorage() and solves (see the class comment). */
-  /** @brief The two block substitutions with the factors of the last SolveStoredMatrix(). */
-  bool SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
-                     dvector<float> &result) override;
-
-  bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                         dvector<float> &result) override;
+  /**
+   * @brief The first call after Factorize() factors and solves in one kernel
+   * (with safety checks, then reads the count of non-positive pivots back);
+   * later calls run the two block substitutions with the stored factors.
+   */
+  bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) override;
 
  private:
+  /** @brief The fused factorization and substitutions (block_tridiagonal_kernel). */
+  bool FactorAndSolve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &result);
+
+  /** @brief The substitutions alone (block_tridiagonal_solve_kernel). */
+  bool SubstituteOnly(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &result);
+
   int num_problems_ = 0;  ///< P
-  int num_sms_ = 1;       ///< SMs of the device (Initialize); P > 16 SMs packs warps per block
+  int num_sms_ = 1;       ///< SMs of the device (Analyze); P > 16 SMs packs warps per block
   int num_stages_ = 0;    ///< K (the largest stage index + 1)
   int stage_size_ = 0;    ///< m (the largest stage block)
   size_t num_rows_ = 0;
@@ -109,8 +120,9 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
   dvector<int> stage_sizes_;
   dvector<float> blocks_;      ///< P*K*m*m D blocks (then L), P*K*m*m C blocks (then W).
   dvector<float> vectors_;     ///< P*K*m right-hand side, then solution.
-  dvector<int> num_singular_;  ///< Non-positive pivots of the last Solve.
-  bool safety_checks_enabled_ = true;
+  dvector<int> num_singular_;  ///< Non-positive pivots of the last factorization.
+  bool safety_checks_ = true;  ///< See SparseLinearSolverConfig::safety_checks.
+  bool factored_ = false;      ///< blocks_ hold the factors of the stored matrix.
 };
 
 }  // namespace cunls

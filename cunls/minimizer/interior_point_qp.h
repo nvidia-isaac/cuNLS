@@ -47,7 +47,7 @@ struct ConstraintSegment {
   size_t system_jacobian_offset = 0;    ///< First Jacobian float in the system's buffer.
   const int *factor_columns = nullptr;  ///< [f * cols + j]: global column, or -1 (constant).
   const int *factor_problem = nullptr;  ///< [f]: subproblem.
-  /// The system's evaluation order of the batch (LinearSystem::EvaluationOrder;
+  /// The system's evaluation order of the batch (JacobianLayout::evaluation_order;
   /// slot t holds factor order[t]), or null for the natural order.
   const int *order = nullptr;
   int rows = 0;      ///< Rows per factor.
@@ -72,7 +72,7 @@ struct ConstraintSegment {
  * Jacobians s·∂c; numerically differentiated for kNumeric batches) into the
  * rows' own buffers; the system build skips them. Their Jacobian slots in the
  * system's buffer receive the interior point's weighted rows √W·a
- * (WriteWeightedSlots) for the added term of the normal equations.
+ * (WriteWeightedSlots) for the constraint term of the normal equations.
  */
 class ConstraintRows {
  public:
@@ -82,7 +82,7 @@ class ConstraintRows {
    *
    * @param stream CUDA stream.
    * @param problem The problem (its partition set, PrepareStatePointers done).
-   * @param system The linear system (Initialize() done: EvaluationOrder()).
+   * @param system The linear system (Initialize() done: Layout()).
    * @param partition The subproblem maps (Build() done).
    * @param num_cols Free tangent columns.
    */
@@ -126,7 +126,7 @@ class ConstraintRows {
 
   /**
    * @brief Writes √W·a into the constraint batches' Jacobian slots of the
-   * system's buffer (W per pair), for LinearSystem::SetAddedTerm.
+   * system's buffer (W per pair), for LinearSystem::AssembleConstraintTerm.
    */
   void WriteWeightedSlots(cudaStream_t stream, const float *weight, float *system_jacobians) const;
 
@@ -207,6 +207,9 @@ struct QpSettings {
   float regularization = 1e-6f;  ///< ε added to the diagonal.
   bool fixed = false;            ///< Real time: every iteration, no read-back.
   bool warm_start = false;       ///< Start from the previous QP's rows.
+  /// One int per column, or null for all: the columns of the subproblems still
+  /// iterating (SystemModifications::row_active).
+  const dvector<int> *row_active = nullptr;
 };
 
 /**
@@ -222,7 +225,7 @@ struct QpSettings {
  * the linear system), b = -g its right-hand side and λ_p a per-subproblem
  * damping. Constraint rows are elastic (an l1 penalty elastic_penalty on their
  * violation), bounds hard. Each iteration assembles the normal equations
- * H + (ε + λ)I + AᵀQ⁻¹A (the constraint rows as the linear system's added term,
+ * H + (ε + λ)I + AᵀQ⁻¹A (the constraint rows as the linear system's constraint term,
  * the bound rows and ε + λ as its damping) and solves them twice (predictor and
  * corrector). Every decision (step length, completion) is per subproblem.
  */
@@ -273,15 +276,16 @@ class InteriorPointQp {
 
  private:
   /**
-   * @brief One direction: rhs = base + Aᵀu, solve (`again`: with the
-   * factorization of the predictor, LinearSystem::SolveAgain), row steps, step
-   * to the boundary.
+   * @brief One direction: rhs = base + Aᵀu, solved with the iteration's
+   * factorization (a failed one gives a NaN direction), row steps, step to
+   * the boundary.
    */
   void Direction(cudaStream_t stream, LinearSystem &system, const ConstraintRows &rows,
-                 const int *row_problem, bool again);
+                 const int *row_problem);
 
   size_t num_problems_ = 0;
   bool has_rows_ = false;
+  bool factored_ = false;  ///< The iteration's LinearSystem::Factorize() succeeded.
   // Per pair.
   dvector<float> y_, dy_, u_, weight_;
   // Per row (2 per pair).

@@ -50,6 +50,7 @@
 #include "cunls/minimizer/problem.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
+#include "tests/solver_matrix.h"
 
 namespace cunls {
 namespace {
@@ -395,10 +396,17 @@ void CheckRandomSystem(int P, int K) {
   dvector<float> rhs(system.rhs), result(std::vector<float>(system.n, 0.f));
   CudaStream stream;
   BlockTridiagonalSolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), system.problem, system.csr, rhs, result));
-  ASSERT_TRUE(solver.Solve(stream.GetStream(), system.csr, rhs, result));
-  std::vector<float> x(system.n);
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, system.problem, system.csr));
+  ASSERT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, result));
+  // A second solve substitutes with the factor of the first (another kernel).
+  dvector<float> again(std::vector<float>(system.n, 0.f));
+  ASSERT_TRUE(solver.Solve(stream.GetStream(), rhs, again));
+  std::vector<float> x(system.n), x_again(system.n);
   result.CopyToHost(x.data(), x.size());
+  again.CopyToHost(x_again.data(), x_again.size());
+  for (size_t i = 0; i < system.n; ++i) {
+    EXPECT_NEAR(x_again[i], x[i], 1e-5f * (1.f + std::fabs(x[i]))) << "M " << M << " entry " << i;
+  }
   for (int pp = 0; pp < P; ++pp) {
     const auto expected = system.Reference(pp);
     for (size_t i = 0; i < expected.size(); ++i) {
@@ -423,14 +431,13 @@ double SolveMicroseconds(int P, int K) {
   RandomSystem<M> system(P, K, 3);
   dvector<float> rhs(system.rhs), result(std::vector<float>(system.n, 0.f));
   CudaStream stream;
-  Solver solver;
-  solver.DisableSafetyChecks();
-  EXPECT_TRUE(solver.Initialize(stream.GetStream(), system.problem, system.csr, rhs, result));
+  Solver solver(/*safety_checks=*/false);
+  EXPECT_TRUE(test_utils::Analyze(stream.GetStream(), solver, system.problem, system.csr));
   std::vector<double> us;
   for (int i = 0; i < 23; ++i) {
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     const auto t0 = std::chrono::steady_clock::now();
-    solver.Solve(stream.GetStream(), system.csr, rhs, result);
+    test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, result);
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     if (i >= 3) {
       us.push_back(

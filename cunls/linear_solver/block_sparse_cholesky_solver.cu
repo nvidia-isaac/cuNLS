@@ -63,7 +63,7 @@ struct Args {
   const Run *runs;        ///< Update runs of all panels.
   const int *relmap;      ///< Target positions of the runs' rows.
   const int *perm;        ///< Permuted column -> original column.
-  const int *row_active;  ///< SetRowActivity(), or null for all rows.
+  const int *row_active;  ///< Factorize()'s row_active, or null for all rows.
   const float *original;  ///< Per column of an updated panel: A's diagonal entry.
   float *factor;          ///< The panels of L.
   float *diagonal;        ///< The panels' L_D (column-major, reciprocals on the diagonal).
@@ -75,7 +75,7 @@ struct Args {
 };
 
 /**
- * Whether any column of a panel is a needed row (SparseLinearSolver::SetRowActivity; always
+ * Whether any column of a panel is a needed row (SparseLinearSolver::Factorize's row_active; always
  * without row activity). Every thread of the CTA (kWarp false) or of the warp calls it.
  */
 template <bool kWarp>
@@ -87,11 +87,11 @@ __device__ bool PanelActive(const Panel &panel, const Args &args) {
 }
 
 /**
- * Programmatic dependent launch (sm_90 and newer; SolveStoredMatrix launches the program's
- * kernels with it): a kernel starts while its predecessor still runs and reads in its prologue
- * only what that predecessor does not write (the plan, the relative map, and in the backward
- * pass the factor). Here it waits for the predecessor to finish. Before sm_90 the kernels run
- * in order and this does nothing.
+ * Programmatic dependent launch (sm_90 and newer; FactorAndSolve and SubstituteOnly launch the
+ * program's kernels with it): a kernel starts while its predecessor still runs and reads in its
+ * prologue only what that predecessor does not write (the plan, the relative map, and in the
+ * backward pass the factor). Here it waits for the predecessor to finish. Before sm_90 the kernels
+ * run in order and this does nothing.
  */
 __device__ __forceinline__ void AwaitPredecessor() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -307,6 +307,39 @@ __device__ void WarpTriangularSolve(const float (*ld)[kPad], int w, float *v) {
 }
 
 /**
+ * The forward substitution of one factored panel with rows below (a CTA task of a
+ * substitution-only solve, FactorKernel<true>): z_p = L_D^{-1} y_p from the stored L_D, then
+ * y[rows of the task] -= (B L_D^{-T}) z_p from the stored panel. Every CTA of a panel solves
+ * for z_p redundantly; the one with row_begin 0 stores it. `ld` and `z` are shared memory.
+ */
+__device__ void ForwardTask(const Args &args, const Task &task, const Panel &info,
+                            float (*ld)[kPad], float *z) {
+  const int col = info.col, w = info.width, h = info.height;
+  const int t = threadIdx.x;
+  LoadDiagonal(args.diagonal + info.diagonal_offset, w, ld);
+  if (t < w) {
+    z[t] = args.y[col + t];
+  }
+  __syncthreads();
+  if (t < 32) {
+    WarpTriangularSolve<false>(ld, w, z);
+  }
+  __syncthreads();
+  if (task.row_begin == 0 && t < w) {
+    args.x[col + t] = z[t];
+  }
+  const int end = min(h - w, task.row_begin + kR);
+  const float *panel = args.factor + info.offset + w;
+  for (int r = task.row_begin + t; r < end; r += kThreads) {
+    float dot = 0.f;
+    for (int c = 0; c < w; ++c) {
+      dot += panel[static_cast<int64_t>(c) * h + r] * z[c];
+    }
+    atomicAdd(args.y + args.below_rows[info.rows_offset + r], -dot);
+  }
+}
+
+/**
  * One CTA per (panel, 64 below rows) of a level: factors the stacked panel
  * [D; B; y_pᵀ] (D the diagonal block, B the CTA's rows below it, y_p the
  * panel's part of the forward-substitution vector): L_D = chol(D), B L_D^{-T}
@@ -318,12 +351,18 @@ __device__ void WarpTriangularSolve(const float (*ld)[kPad], int w, float *v) {
  * below finished in earlier levels. A root (no rows below) instead solves
  * L_Dᵀ x_p = z_p right away and stores x_p: it has no backward task.
  *
+ * kSubstitute (a solve with the stored factors): a panel with rows below takes its
+ * forward step from the stored factor (ForwardTask); a root factors again, from its
+ * storage, which still holds A with the updates of the panels below (a root writes nothing
+ * back), so roots keep no L_D.
+ *
  * Blocked by 16 columns: one warp factors the 16 x 16 diagonal block in
  * groups of 4 columns (a lane per row), a thread per row solves the rows below it, and
  * the trailing columns take the rank-16 update, 3 x 7 outputs per thread
  * with the 16 multipliers of its columns in registers. The upper triangle of
  * D takes garbage that is never read.
  */
+template <bool kSubstitute>
 __global__ void __launch_bounds__(kThreads) FactorKernel(Args args, const Task *tasks, int) {
   constexpr int kRows = kW + kR;  // stacked rows, plus y_pᵀ
   constexpr int kB = 16;          // column block
@@ -347,6 +386,13 @@ __global__ void __launch_bounds__(kThreads) FactorKernel(Args args, const Task *
     return;
   }
   AwaitPredecessor();
+  if constexpr (kSubstitute) {
+    if (!root) {
+      ForwardTask(args, task, panel_info, tile, tile[kW]);
+      StartSuccessor();
+      return;
+    }
+  }
   {
     // Lanes along rows (coalesced), all loads in flight before the stores.
     const int i = t % kRows, j0 = t / kRows;
@@ -845,11 +891,45 @@ __device__ void FactorPanelByWarp(const Panel &info, const Args &args, float *l_
 }
 
 /**
- * FactorKernel for small panels, one warp each (FactorPanelByWarp, sized by the panel's width
- * up to W, the widest of the launch: the kernel's registers): an idle panel (row_active) is
- * skipped, an idle root gets its zero solution.
+ * The forward substitution of one small factored panel with rows below (the warp version of
+ * ForwardTask): lane i holds row i of the stored panel (L_D above the width, B L_D^{-T}
+ * below) column by column; z_j comes by a shuffle as in FactorPanelByWarp, the rows below
+ * accumulate their product with z_p and subtract it from their targets in y.
  */
 template <int W>
+__device__ void ForwardPanelByWarp(const Panel &info, const Args &args) {
+  const int col = info.col, w = info.width, h = info.height;
+  const int lane = threadIdx.x % 32;
+  const float *d = args.diagonal + info.diagonal_offset;
+  const float *panel = args.factor + info.offset;
+  float y_own = lane < w ? args.y[col + lane] : 0.f;
+  float below_dot = 0.f;
+#pragma unroll 1
+  for (int j = 0; j < w; ++j) {
+    const float scale = __shfl_sync(kFullMask, lane < w ? d[j * w + lane] : 0.f, j);
+    const float zj = __shfl_sync(kFullMask, y_own, j) * scale;
+    if (lane == j) {
+      args.x[col + j] = zj;
+    }
+    if (lane > j && lane < w) {
+      y_own -= d[j * w + lane] * zj;
+    } else if (lane >= w && lane < h) {
+      below_dot += panel[static_cast<int64_t>(j) * h + lane] * zj;
+    }
+  }
+  if (lane >= w && lane < h) {
+    atomicAdd(args.y + args.below_rows[info.rows_offset + lane - w], -below_dot);
+  }
+}
+
+/**
+ * FactorKernel for small panels, one warp each (FactorPanelByWarp, sized by the panel's width
+ * up to W, the widest of the launch: the kernel's registers): an idle panel (row_active) is
+ * skipped, an idle root gets its zero solution. kSubstitute as in FactorKernel: a panel with
+ * rows below substitutes forward with its stored factor (ForwardPanelByWarp), a root factors
+ * again.
+ */
+template <int W, bool kSubstitute>
 __global__ void __launch_bounds__(32 * kWarpsPerBlock)
     FactorKernelByWarp(Args args, const Task *tasks, int count) {
   __shared__ float l_root[kWarpsPerBlock][W * (W + 1)];  // a root's columns of L, per warp
@@ -862,6 +942,13 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlock)
     return;
   }
   AwaitPredecessor();
+  if constexpr (kSubstitute) {
+    if (info.height > info.width) {
+      ForwardPanelByWarp<W>(info, args);
+      StartSuccessor();
+      return;
+    }
+  }
   float *own = l_root[threadIdx.x / 32];
   if (W == 8 || info.width <= 8) {
     FactorPanelByWarp<8>(info, args, own);
@@ -998,14 +1085,20 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlock)
 using KernelFn = void (*)(Args, const Task *, int);
 
 /** The kernel of a launch: its phase and executor (a CTA per task, or a warp of a width). */
-KernelFn KernelOf(const Launch &launch) {
+KernelFn KernelOf(const Launch &launch, bool substitute) {
   const int w = launch.warp_width;
   switch (launch.phase) {
     case Phase::kFactor:
-      return w == 0    ? FactorKernel
-             : w == 8  ? FactorKernelByWarp<8>
-             : w == 16 ? FactorKernelByWarp<16>
-                       : FactorKernelByWarp<32>;
+      if (substitute) {
+        return w == 0    ? FactorKernel<true>
+               : w == 8  ? FactorKernelByWarp<8, true>
+               : w == 16 ? FactorKernelByWarp<16, true>
+                         : FactorKernelByWarp<32, true>;
+      }
+      return w == 0    ? FactorKernel<false>
+             : w == 8  ? FactorKernelByWarp<8, false>
+             : w == 16 ? FactorKernelByWarp<16, false>
+                       : FactorKernelByWarp<32, false>;
     case Phase::kUpdate:
       return w == 0    ? UpdateKernel
              : w == 8  ? UpdateKernelByWarp<8>
@@ -1075,17 +1168,20 @@ SupervariableGraph FindSupervariableGraph(cudaStream_t stream, const CSRSparseMa
 
 }  // namespace
 
-BlockSparseCholeskySolver::BlockSparseCholeskySolver() : failure_(1), failure_host_(1) {}
+BlockSparseCholeskySolver::BlockSparseCholeskySolver(bool safety_checks)
+    : safety_checks_(safety_checks), failure_(1), failure_host_(1) {}
 
-bool BlockSparseCholeskySolver::Initialize(cudaStream_t stream, const Problem & /*problem*/,
-                                           const CSRSparseMatrix &spd_matrix,
-                                           const dvector<float> &rhs, dvector<float> &result) {
-  const size_t n = spd_matrix.NumRows();
-  if (rhs.size() != n || result.size() != n) {
-    LogError("BlockSparseCholeskySolver: matrix size {} does not match rhs {} / result {}", n,
-             rhs.size(), result.size());
+bool BlockSparseCholeskySolver::Analyze(cudaStream_t stream, const Problem & /*problem*/,
+                                        const SparsityPattern &pattern) {
+  if (pattern.csr == nullptr) {
+    LogError(
+        "BlockSparseCholeskySolver::Analyze: needs a scalar CSR pattern (got a BSR or no "
+        "pattern)");
     return false;
   }
+  const CSRSparseMatrix &spd_matrix = *pattern.csr;
+  const size_t n = spd_matrix.NumRows();
+  factored_ = false;
   const SupervariableGraph graph = FindSupervariableGraph(stream, spd_matrix);
   plan_ = internal::AnalyzeCholesky(static_cast<int>(n), graph.start, graph.adjacency_offsets,
                                     graph.adjacency);
@@ -1171,21 +1267,82 @@ bool BlockSparseCholeskySolver::Initialize(cudaStream_t stream, const Problem & 
   return true;
 }
 
-SolverMatrixStorage BlockSparseCholeskySolver::MatrixStorage() {
-  if (wide_assembly_) return {factor_.data(), nullptr, assembly_dst64_.data()};
+SolverMatrixStorage BlockSparseCholeskySolver::MatrixStorage(cudaStream_t stream) {
+  if (factor_.size() > 0) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(factor_.data(), 0, factor_.size() * sizeof(float), stream));
+  }
+  if (wide_assembly_) {
+    return {factor_.data(), nullptr, assembly_dst64_.data()};
+  }
   return {factor_.data(), assembly_dst_.data(), nullptr};
 }
 
-void BlockSparseCholeskySolver::ClearMatrixStorage(cudaStream_t stream) {
-  if (factor_.size() == 0) return;
-  THROW_ON_CUDA_ERROR(cudaMemsetAsync(factor_.data(), 0, factor_.size() * sizeof(float), stream));
+bool BlockSparseCholeskySolver::Factorize(cudaStream_t, const int *row_active) {
+  // Factored by the next Solve(), fused with its forward substitution (the plan's program).
+  row_active_ = row_active;
+  factored_ = false;
+  return true;
 }
 
-bool BlockSparseCholeskySolver::SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                                                  dvector<float> &result) {
+bool BlockSparseCholeskySolver::Solve(cudaStream_t stream, const dvector<float> &rhs,
+                                      dvector<float> &x) {
+  if (rhs.size() != static_cast<size_t>(plan_.n) || x.size() != static_cast<size_t>(plan_.n)) {
+    LogError(
+        "BlockSparseCholeskySolver::Solve: rhs / x size does not match the system (got {} "
+        "/ {}, expected {})",
+        rhs.size(), x.size(), plan_.n);
+    return false;
+  }
+  if (plan_.n == 0) {
+    return true;
+  }
+  if (!factored_) {
+    factored_ = true;
+    return FactorAndSolve(stream, rhs, x);
+  }
+  return SubstituteOnly(stream, rhs, x);
+}
+
+bool BlockSparseCholeskySolver::SubstituteOnly(cudaStream_t stream, const dvector<float> &rhs,
+                                               dvector<float> &result) {
   const auto &plan = plan_;
   const int n = plan.n;
-  if (n == 0) return true;
+  PermuteKernel<<<Blocks(n), kThreads, 0, stream>>>(n, perm_.data(), rhs.data(), work_.data(),
+                                                    nullptr, nullptr, nullptr);
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  // The program without its updates: the factor launches substitute forward with the stored
+  // factors (roots factor again, from storage), the backward launches as after a factorization.
+  const Args args{panels_.data(),   below_rows_.data(), runs_.data(),     relmap_.data(),
+                  perm_.data(),     row_active_,        original_.data(), factor_.data(),
+                  diagonal_.data(), work_.data(),       solution_.data(), accumulator_.data(),
+                  counter_.data(),  failure_.data()};
+  cudaLaunchAttribute overlap = {};
+  overlap.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  overlap.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config = {};
+  config.stream = stream;
+  config.attrs = &overlap;
+  config.numAttrs = 1;
+  for (const Launch &launch : plan.program) {
+    if (launch.phase == Phase::kUpdate) {
+      continue;
+    }
+    const bool warp = launch.warp_width != 0;
+    config.gridDim = dim3(warp ? WarpBlocks(launch.num_tasks) : launch.num_tasks);
+    config.blockDim = dim3(warp ? 32 * kWarpsPerBlock : kThreads);
+    THROW_ON_CUDA_ERROR(cudaLaunchKernelEx(&config, KernelOf(launch, true), args,
+                                           tasks_.data() + launch.first_task, launch.num_tasks));
+  }
+  UnpermuteKernel<<<Blocks(n), kThreads, 0, stream>>>(n, perm_.data(), solution_.data(),
+                                                      result.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  return true;
+}
+
+bool BlockSparseCholeskySolver::FactorAndSolve(cudaStream_t stream, const dvector<float> &rhs,
+                                               dvector<float> &result) {
+  const auto &plan = plan_;
+  const int n = plan.n;
   if (safety_checks_) {
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(failure_.data(), 0, sizeof(int), stream));
   }
@@ -1212,7 +1369,7 @@ bool BlockSparseCholeskySolver::SolveStoredMatrix(cudaStream_t stream, const dve
     const bool warp = launch.warp_width != 0;
     config.gridDim = dim3(warp ? WarpBlocks(launch.num_tasks) : launch.num_tasks);
     config.blockDim = dim3(warp ? 32 * kWarpsPerBlock : kThreads);
-    THROW_ON_CUDA_ERROR(cudaLaunchKernelEx(&config, KernelOf(launch), args,
+    THROW_ON_CUDA_ERROR(cudaLaunchKernelEx(&config, KernelOf(launch, false), args,
                                            tasks_.data() + launch.first_task, launch.num_tasks));
   }
   UnpermuteKernel<<<Blocks(n), kThreads, 0, stream>>>(n, perm_.data(), solution_.data(),

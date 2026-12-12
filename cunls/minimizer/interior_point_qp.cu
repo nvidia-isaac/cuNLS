@@ -939,7 +939,7 @@ void ConstraintRows::SetUp(cudaStream_t stream, const Problem &problem, const Li
       g.system_jacobian_offset = system_jacobian;
       g.factor_columns = b.factor_columns.data();
       g.factor_problem = b.found.factor_problem.data();
-      g.order = system.EvaluationOrder(i);
+      g.order = system.Layout().evaluation_order[i];
       g.rows = static_cast<int>(m);
       g.cols = static_cast<int>(cols);
       g.equality = b.found.batch->Kind() == ConstraintKind::kEquality ? 1 : 0;
@@ -1209,7 +1209,7 @@ void InteriorPointQp::SetUp(const ConstraintRows &rows, size_t num_cols, size_t 
 }
 
 void InteriorPointQp::Direction(cudaStream_t stream, LinearSystem &system,
-                                const ConstraintRows &rows, const int *row_problem, bool again) {
+                                const ConstraintRows &rows, const int *row_problem) {
   const size_t n = step_.size(), pairs = rows.NumPairs();
   if (pairs > 0) {
     qp_terms_kernel<<<Blocks(pairs), kThreads, 0, stream>>>(
@@ -1223,9 +1223,7 @@ void InteriorPointQp::Direction(cudaStream_t stream, LinearSystem &system,
   if (pairs > 0) {
     rows.Scatter(stream, u_.data(), rhs_.data());
   }
-  const bool solved =
-      again ? system.SolveAgain(stream, rhs_, direction_) : system.Solve(stream, rhs_, direction_);
-  if (!solved) {
+  if (!factored_ || !system.Solve(stream, rhs_, direction_)) {
     // A failed factorization: a NaN direction marks every subproblem's QP as failed below.
     THROW_ON_CUDA_ERROR(
         cudaMemsetAsync(direction_.data(), 0xff, direction_.size() * sizeof(float), stream));
@@ -1302,16 +1300,20 @@ size_t InteriorPointQp::Solve(cudaStream_t stream, const Problem &problem, Linea
     // The normal equations H + (ε + λ)I + AᵀWA: the constraint rows as the
     // added term (their slots carry √W a), the bound rows' W and ε + λ as the
     // damping.
-    system.ClearModifications();
+    SystemModifications modifications;
+    modifications.damping = &damping_;
+    modifications.row_active = settings.row_active;
     if (rows.NumConstraintRows() > 0) {
       rows.WriteWeightedSlots(stream, weight_.data(), system_jacobians);
-      system.SetAddedTerm(stream, system_jacobians, rows.IsConstraint());
+      system.AssembleConstraintTerm(stream, system_jacobians, rows.IsConstraint());
+      modifications.constraint_term = true;
     }
     damping_kernel<<<Blocks(n), kThreads, 0, stream>>>(n, row_problem, lambda,
                                                        settings.regularization, damping_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     rows.AddBoundWeights(stream, weight_.data(), damping_.data());
-    system.SetDamping(&damping_);
+    // One factorization for both solves (predictor and corrector).
+    factored_ = system.Factorize(stream, modifications);
     // -g - G d of the direction's right-hand side (G = H + (ε + λ)I).
     system.MultiplyHessian(stream, step_, product_);
     qp_base_rhs_kernel<<<Blocks(n), kThreads, 0, stream>>>(
@@ -1325,7 +1327,7 @@ size_t InteriorPointQp::Solve(cudaStream_t stream, const Problem &problem, Linea
           rtw_.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     }
-    Direction(stream, system, rows, row_problem, false);
+    Direction(stream, system, rows, row_problem);
     if (pairs > 0) {
       // Mehrotra's centring from the affine step, then the corrector.
       Zero(stream, mu_aff_.data(), num_problems_);
@@ -1342,7 +1344,7 @@ size_t InteriorPointQp::Solve(cudaStream_t stream, const Problem &problem, Linea
           rtw_.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       Fill(stream, alpha_.data(), num_problems_, 1.f);
-      Direction(stream, system, rows, row_problem, true);
+      Direction(stream, system, rows, row_problem);
     }
     qp_final_alpha_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, done_.data(), alpha_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());

@@ -209,8 +209,8 @@ struct SequentialQuadraticMinimizerSummary {
  *      see SequentialQuadraticMinimizerOptions::initial_damping), by a
  *      primal-dual interior point (Mehrotra predictor-corrector) on the
  *      problem's own linear system: H is assembled once per SQP iteration, the
- *      weighted constraint rows AᵀQ⁻¹A are its added term
- *      (LinearSystem::SetAddedTerm) in every interior-point iteration, and H d
+ *      weighted constraint rows AᵀQ⁻¹A are its constraint term
+ *      (LinearSystem::AssembleConstraintTerm) in every interior-point iteration, and H d
  *      comes from the assembled H. Linearized constraint rows are elastic
  *      (SequentialQuadraticMinimizerOptions::elastic_penalty), so the QP
  *      always has a solution; bounds are hard;

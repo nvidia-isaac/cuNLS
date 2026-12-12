@@ -423,13 +423,14 @@ bool Fail(const std::string &msg) {
 
 }  // namespace
 
-bool BlockTridiagonalSolver::Initialize(cudaStream_t stream, const Problem &problem,
-                                        const CSRSparseMatrix &spd_matrix,
-                                        const dvector<float> &rhs, dvector<float> &result) {
-  num_rows_ = spd_matrix.NumRows();
-  if (rhs.size() != num_rows_ || result.size() != num_rows_) {
-    return Fail("rhs / result size does not match the matrix");
+bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem,
+                                     const SparsityPattern &pattern) {
+  if (pattern.csr == nullptr) {
+    return Fail("Analyze needs a scalar CSR pattern (got a BSR or no pattern)");
   }
+  const CSRSparseMatrix &spd_matrix = *pattern.csr;
+  num_rows_ = spd_matrix.NumRows();
+  factored_ = false;
   const auto &batches = problem.GetStateBatches();
   const auto &stage_ids = problem.StateStages();
   const auto &problem_ids = problem.StateProblemIds();
@@ -532,18 +533,38 @@ bool BlockTridiagonalSolver::Initialize(cudaStream_t stream, const Problem &prob
   return true;
 }
 
-void BlockTridiagonalSolver::ClearMatrixStorage(cudaStream_t stream) {
+SolverMatrixStorage BlockTridiagonalSolver::MatrixStorage(cudaStream_t stream) {
   // The C blocks are read only with several stages.
   const size_t used = num_stages_ > 1 ? blocks_.size() : blocks_.size() / 2;
-  THROW_ON_CUDA_ERROR(cudaMemsetAsync(blocks_.data(), 0, used * sizeof(float), stream));
+  if (used > 0) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(blocks_.data(), 0, used * sizeof(float), stream));
+  }
+  return {blocks_.data(), entry_slot_.data()};
 }
 
-bool BlockTridiagonalSolver::SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
-                                           dvector<float> &result) {
-  if (rhs.size() != num_rows_ || result.size() != num_rows_) {
-    return Fail("rhs / result size does not match the system the solver was initialized for");
+bool BlockTridiagonalSolver::Factorize(cudaStream_t, const int *) {
+  // Factored by the next Solve(), fused with its substitutions (one kernel).
+  factored_ = false;
+  return true;
+}
+
+bool BlockTridiagonalSolver::Solve(cudaStream_t stream, const dvector<float> &rhs,
+                                   dvector<float> &x) {
+  if (rhs.size() != num_rows_ || x.size() != num_rows_) {
+    return Fail("rhs / x size does not match the system the solver was analyzed for");
   }
-  if (num_rows_ == 0) return true;
+  if (num_rows_ == 0) {
+    return true;
+  }
+  if (!factored_) {
+    factored_ = true;
+    return FactorAndSolve(stream, rhs, x);
+  }
+  return SubstituteOnly(stream, rhs, x);
+}
+
+bool BlockTridiagonalSolver::SubstituteOnly(cudaStream_t stream, const dvector<float> &rhs,
+                                            dvector<float> &result) {
   const size_t c_offset = blocks_.size() / 2;
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(vectors_.data(), 0, vectors_.size() * sizeof(float), stream));
   gather_rhs_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(rhs.data(), row_slot_.data(),
@@ -558,12 +579,8 @@ bool BlockTridiagonalSolver::SolveFactored(cudaStream_t stream, const dvector<fl
   return true;
 }
 
-bool BlockTridiagonalSolver::SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                                               dvector<float> &result) {
-  if (rhs.size() != num_rows_ || result.size() != num_rows_) {
-    return Fail("rhs / result size does not match the system the solver was initialized for");
-  }
-  if (num_rows_ == 0) return true;
+bool BlockTridiagonalSolver::FactorAndSolve(cudaStream_t stream, const dvector<float> &rhs,
+                                            dvector<float> &result) {
   const size_t c_offset = blocks_.size() / 2;
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(vectors_.data(), 0, vectors_.size() * sizeof(float), stream));
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(num_singular_.data(), 0, sizeof(int), stream));
@@ -581,7 +598,7 @@ bool BlockTridiagonalSolver::SolveStoredMatrix(cudaStream_t stream, const dvecto
   scatter_solution_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(
       vectors_.data(), row_slot_.data(), num_rows_, result.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
-  if (safety_checks_enabled_) {
+  if (safety_checks_) {
     int num_singular = 0;
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(&num_singular, num_singular_.data(), sizeof(int),
                                         cudaMemcpyDeviceToHost, stream));

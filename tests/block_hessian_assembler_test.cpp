@@ -68,6 +68,7 @@
 #include "cunls/state/se3_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 #include "tests/bsr_expansion.h"
+#include "tests/solver_matrix.h"
 #include "tests/utils.h"
 
 namespace cunls {
@@ -87,36 +88,32 @@ void CopyDevice(cudaStream_t stream, const dvector<T> &src, dvector<T> &dst) {
 }
 
 /**
- * @brief Backend that never solves and keeps the working left-hand side in H's
- * own layout.
+ * @brief Backend that never solves and keeps the working matrix in H's own
+ * layout.
  *
- * Initialize() copies the pattern it receives (CSR, or BSR when block storage
- * is accepted) and exposes its values as MatrixStorage() with the identity
- * entry map, so NormalEquations::WriteWorkingLhsToSolver() -- the production
- * path -- leaves the scaled, damped and masked LHS readable as a matrix.
- * Declining block storage is what puts assembly on the scalar CSR path; cuDSS
- * is the only real backend that declines it and is absent when cunls is built
- * with CUNLS_ENABLE_CUDSS=OFF, so the comparisons use this instead.
+ * Analyze() copies the pattern it receives (CSR, or BSR when block patterns
+ * are accepted) and exposes its values as MatrixStorage() with the identity
+ * entry map, so NormalEquations::Factorize() -- the production path -- leaves
+ * the scaled, damped and masked working matrix readable as a matrix.
+ * Declining block patterns is what puts assembly on the scalar CSR path;
+ * cuDSS is the only real backend that declines them and is absent when cunls
+ * is built with CUNLS_ENABLE_CUDSS=OFF, so the comparisons use this instead.
  */
 class CaptureSolver : public SparseLinearSolver {
  public:
-  using SparseLinearSolver::Initialize;
-  using SparseLinearSolver::Solve;
+  /** @param block_pattern Whether to accept block patterns (AcceptsBlockPattern()). */
+  explicit CaptureSolver(bool block_pattern) : block_pattern_(block_pattern) {}
 
-  /** @param block_storage Whether to accept block storage (SupportsBlockStorage()). */
-  explicit CaptureSolver(bool block_storage) : block_storage_(block_storage) {}
-
-  bool Initialize(cudaStream_t stream, const Problem &, const CSRSparseMatrix &matrix,
-                  const dvector<float> &, dvector<float> &) override {
-    CopyDevice(stream, matrix.row_offsets, csr_.row_offsets);
-    CopyDevice(stream, matrix.col_ids, csr_.col_ids);
-    csr_.values.resize(matrix.values.size());
-    values_ = &csr_.values;
-    return true;
-  }
-  bool SupportsBlockStorage() const override { return block_storage_; }
-  bool Initialize(cudaStream_t stream, const Problem &, const BSRSparseMatrix &matrix,
-                  const dvector<float> &, dvector<float> &) override {
+  bool AcceptsBlockPattern() const override { return block_pattern_; }
+  bool Analyze(cudaStream_t stream, const Problem &, const SparsityPattern &pattern) override {
+    if (pattern.csr != nullptr) {
+      CopyDevice(stream, pattern.csr->row_offsets, csr_.row_offsets);
+      CopyDevice(stream, pattern.csr->col_ids, csr_.col_ids);
+      csr_.values.resize(pattern.csr->values.size());
+      values_ = &csr_.values;
+      return true;
+    }
+    const BSRSparseMatrix &matrix = *pattern.bsr;
     CopyDevice(stream, matrix.row_offsets, bsr_.row_offsets);
     CopyDevice(stream, matrix.col_ids, bsr_.col_ids);
     bsr_.values.resize(matrix.values.size());
@@ -126,29 +123,29 @@ class CaptureSolver : public SparseLinearSolver {
     values_ = &bsr_.values;
     return true;
   }
-  SolverMatrixStorage MatrixStorage() override {
-    return {values_ != nullptr ? values_->data() : nullptr, nullptr, nullptr};
-  }
-  void ClearMatrixStorage(cudaStream_t stream) override {
-    if (values_ != nullptr && !values_->empty()) {
+  SolverMatrixStorage MatrixStorage(cudaStream_t stream) override {
+    if (values_ == nullptr) {
+      return {};
+    }
+    if (!values_->empty()) {
       THROW_ON_CUDA_ERROR(
           cudaMemsetAsync(values_->data(), 0, values_->size() * sizeof(float), stream));
     }
+    return {values_->data(), nullptr, nullptr};
   }
-  bool SolveStoredMatrix(cudaStream_t, const dvector<float> &, dvector<float> &) override {
-    return false;
-  }
+  bool Factorize(cudaStream_t, const int *) override { return true; }
+  bool Solve(cudaStream_t, const dvector<float> &, dvector<float> &) override { return false; }
 
-  /** @brief The working LHS in scalar storage (after WriteWorkingLhsToSolver). */
+  /** @brief The working matrix in scalar storage (after Factorize()). */
   const CSRSparseMatrix &Csr() const { return csr_; }
-  /** @brief The working LHS in block storage (after WriteWorkingLhsToSolver). */
+  /** @brief The working matrix in block storage (after Factorize()). */
   const BSRSparseMatrix &Bsr() const { return bsr_; }
 
  private:
-  bool block_storage_;
+  bool block_pattern_;
   CSRSparseMatrix csr_;
   BSRSparseMatrix bsr_;
-  dvector<float> *values_ = nullptr;  ///< The values of the layout Initialize() received.
+  dvector<float> *values_ = nullptr;  ///< The values of the layout Analyze() received.
 };
 
 /**
@@ -169,7 +166,7 @@ class SystemBuilder {
   explicit SystemBuilder(const MinimizerOptions &options)
       : SystemBuilder(options, CreateSparseLinearSolver(options.sparse_linear_solver_type,
                                                         options.sparse_linear_solver_config)
-                                   ->SupportsBlockStorage()) {}
+                                   ->AcceptsBlockPattern()) {}
 
   /**
    * @brief Builds with scalar CSR storage.
@@ -189,22 +186,19 @@ class SystemBuilder {
     state_.Recreate(stream, problem);
     internal::BuildSystem(stream, problem, state_, options_, system_, scratch_);
     system_.step.resize(system_.rhs.size());
-    if (!Equations().PrepareSolver(stream, problem, system_.rhs, system_.step)) {
-      throw std::runtime_error("SystemBuilder: the capture solver rejected the system");
-    }
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   }
 
   /** @brief The working left-hand side (scaled, damped as declared) in block storage. */
   const BSRSparseMatrix &LhsBSR(cudaStream_t stream) {
-    Equations().WriteWorkingLhsToSolver(stream);
+    Equations().Factorize(stream, system_.modifications);
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
     return capture_->Bsr();
   }
 
   /** @brief The working left-hand side (scaled, damped as declared), as CSR. */
   const CSRSparseMatrix &HessianAsCSR(cudaStream_t stream) {
-    Equations().WriteWorkingLhsToSolver(stream);
+    Equations().Factorize(stream, system_.modifications);
     if (!Equations().UsesBlockStorage()) {
       THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
       return capture_->Csr();
@@ -232,6 +226,8 @@ class SystemBuilder {
     for (size_t i = 0; i < a.size(); ++i) out += static_cast<double>(a[i]) * b[i];
     return static_cast<float>(out);
   }
+  /** @brief The modifications the working matrix is written with (damping, mask, scale). */
+  SystemModifications &Modifications() { return system_.modifications; }
   NormalEquations &Equations() { return static_cast<NormalEquations &>(*system_.linear_system); }
   bool UsesBlockStorage() const {
     return static_cast<const NormalEquations &>(*system_.linear_system).UsesBlockStorage();
@@ -922,8 +918,8 @@ TEST(HessianStorageTest, BlockDiagonalOpsMatchScalar) {
   // 1. Diagonal extraction.
   dvector<float> csr_diag;
   dvector<float> bsr_diag;
-  scalar.Equations().ExtractScaledHessianDiagonal(s, csr_diag);
-  block.Equations().ExtractScaledHessianDiagonal(s, bsr_diag);
+  scalar.Equations().HessianDiagonal(s, csr_diag);
+  block.Equations().HessianDiagonal(s, bsr_diag);
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
 
   std::vector<float> expected_diag(csr_diag.size());
@@ -941,8 +937,8 @@ TEST(HessianStorageTest, BlockDiagonalOpsMatchScalar) {
   for (float &v : expected_diag) v *= kLambda;
   dvector<float> damping(expected_diag.size());
   damping.CopyFromHost(expected_diag.data(), expected_diag.size());
-  scalar.Equations().SetDamping(&damping);
-  block.Equations().SetDamping(&damping);
+  scalar.Modifications().damping = &damping;
+  block.Modifications().damping = &damping;
 
   SystemSnapshot expected = Snapshot(scalar, s);
   SystemSnapshot actual = Snapshot(block, s);
@@ -992,12 +988,12 @@ TEST(HessianStorageTest, PcgAgreesBetweenStorages) {
   dvector<float> x_bsr(n);
 
   BlockSparsePCGSolver csr_solver(pcg_options);
-  ASSERT_TRUE(csr_solver.Initialize(s, data->problem, csr, rhs, x_csr));
-  ASSERT_TRUE(csr_solver.Solve(s, csr, rhs, x_csr));
+  ASSERT_TRUE(test_utils::Analyze(s, csr_solver, data->problem, csr));
+  ASSERT_TRUE(test_utils::SolveMatrix(s, csr_solver, csr, rhs, x_csr));
 
   BlockSparsePCGSolver bsr_solver(pcg_options);
-  ASSERT_TRUE(bsr_solver.Initialize(s, data->problem, block.LhsBSR(s), rhs, x_bsr));
-  ASSERT_TRUE(bsr_solver.Solve(s, block.LhsBSR(s), rhs, x_bsr));
+  ASSERT_TRUE(test_utils::Analyze(s, bsr_solver, data->problem, block.LhsBSR(s)));
+  ASSERT_TRUE(test_utils::SolveMatrix(s, bsr_solver, block.LhsBSR(s), rhs, x_bsr));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
 
   std::vector<float> a(n);
@@ -1023,85 +1019,6 @@ TEST(HessianStorageTest, PcgAgreesBetweenStorages) {
   for (size_t i = 0; i < n; i++) {
     ASSERT_NEAR(a[i], b[i], tol) << "solution mismatch at " << i;
   }
-}
-
-/**
- * @brief SolveStoredMatrix reads the pattern Initialize() received, even after a
- * matrix-taking Solve with another matrix of that pattern that no longer exists.
- */
-TEST(HessianStorageTest, PcgStoredSolveOutlivesSolveMatrix) {
-  auto data = MakePoseGraph(256, /*fix_first_pose=*/true);
-  CudaStream stream;
-  cudaStream_t s = stream.GetStream();
-  SystemBuilder block;
-  block.Build(s, data->problem);
-  CSRSparseMatrix csr;
-  dvector<int> expand_scratch;
-  test_utils::ExpandBSRToCSR(s, block.LhsBSR(s), csr, expand_scratch);
-  const size_t n = block.Rhs().size();
-  dvector<float> rhs(n);
-  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(rhs.data(), block.Rhs().data(), n * sizeof(float),
-                                      cudaMemcpyDeviceToDevice, s));
-  BlockSparsePCGOptions pcg_options;
-  pcg_options.block_size = 6;
-  pcg_options.max_iterations = 500;
-  pcg_options.relative_tolerance = 1e-4f;
-  BlockSparsePCGSolver solver(pcg_options);
-  dvector<float> x_direct(n), x_stored(n);
-  ASSERT_TRUE(solver.Initialize(s, data->problem, csr, rhs, x_direct));
-  {
-    CSRSparseMatrix other;  // same pattern, destroyed before the stored solve
-    test_utils::ExpandBSRToCSR(s, block.LhsBSR(s), other, expand_scratch);
-    ASSERT_TRUE(solver.Solve(s, other, rhs, x_direct));
-    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
-  }
-  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(solver.MatrixStorage().values, csr.values.data(),
-                                      csr.values.size() * sizeof(float), cudaMemcpyDeviceToDevice,
-                                      s));
-  ASSERT_TRUE(solver.SolveStoredMatrix(s, rhs, x_stored));
-  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
-  std::vector<float> a(n), b(n);
-  x_direct.CopyToHost(a.data(), n);
-  x_stored.CopyToHost(b.data(), n);
-  // PCG's reductions are not bitwise reproducible: agree to the requested tolerance.
-  const float tol = 1e-3f * std::max(MaxAbs(a), 1e-6f);
-  for (size_t i = 0; i < n; i++) ASSERT_NEAR(a[i], b[i], tol) << "solution mismatch at " << i;
-}
-
-/**
- * @brief A matrix-taking Solve with another pattern rebuilds the solver's layout for it, so
- * SolveStoredMatrix (the storage of Initialize()) must refuse instead of mixing the two.
- */
-TEST(HessianStorageTest, PcgStoredSolveRefusedAfterPatternChange) {
-  auto small = MakePoseGraph(64, /*fix_first_pose=*/true);
-  auto large = MakePoseGraph(128, /*fix_first_pose=*/true);
-  CudaStream stream;
-  cudaStream_t s = stream.GetStream();
-  SystemBuilder a, b;
-  a.Build(s, small->problem);
-  b.Build(s, large->problem);
-  CSRSparseMatrix csr_a, csr_b;
-  dvector<int> scratch;
-  test_utils::ExpandBSRToCSR(s, a.LhsBSR(s), csr_a, scratch);
-  test_utils::ExpandBSRToCSR(s, b.LhsBSR(s), csr_b, scratch);
-  const size_t na = a.Rhs().size(), nb = b.Rhs().size();
-  ASSERT_NE(na, nb);
-  dvector<float> rhs_a(na), rhs_b(nb), x_a(na), x_b(nb);
-  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(rhs_a.data(), a.Rhs().data(), na * sizeof(float),
-                                      cudaMemcpyDeviceToDevice, s));
-  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(rhs_b.data(), b.Rhs().data(), nb * sizeof(float),
-                                      cudaMemcpyDeviceToDevice, s));
-  BlockSparsePCGOptions pcg_options;
-  pcg_options.block_size = 6;
-  BlockSparsePCGSolver solver(pcg_options);
-  ASSERT_TRUE(solver.Initialize(s, small->problem, csr_a, rhs_a, x_a));
-  ASSERT_TRUE(solver.SolveStoredMatrix(s, rhs_a, x_a));
-  ASSERT_TRUE(solver.Solve(s, csr_b, rhs_b, x_b));
-  EXPECT_FALSE(solver.SolveStoredMatrix(s, rhs_a, x_a));
-  EXPECT_FALSE(solver.SolveStoredMatrix(s, rhs_b, x_b));
-  ASSERT_TRUE(solver.Initialize(s, small->problem, csr_a, rhs_a, x_a));  // stored solves resume
-  EXPECT_TRUE(solver.SolveStoredMatrix(s, rhs_a, x_a));
-  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
 }
 
 /**
@@ -1139,12 +1056,12 @@ TEST(HessianStorageTest, FirstPcgIterationAgreesBetweenStorages) {
   dvector<float> x_csr(n);
   dvector<float> x_bsr(n);
   BlockSparsePCGSolver csr_solver(pcg_options);
-  ASSERT_TRUE(csr_solver.Initialize(s, data->problem, csr, rhs, x_csr));
-  ASSERT_TRUE(csr_solver.Solve(s, csr, rhs, x_csr));
+  ASSERT_TRUE(test_utils::Analyze(s, csr_solver, data->problem, csr));
+  ASSERT_TRUE(test_utils::SolveMatrix(s, csr_solver, csr, rhs, x_csr));
 
   BlockSparsePCGSolver bsr_solver(pcg_options);
-  ASSERT_TRUE(bsr_solver.Initialize(s, data->problem, block.LhsBSR(s), rhs, x_bsr));
-  ASSERT_TRUE(bsr_solver.Solve(s, block.LhsBSR(s), rhs, x_bsr));
+  ASSERT_TRUE(test_utils::Analyze(s, bsr_solver, data->problem, block.LhsBSR(s)));
+  ASSERT_TRUE(test_utils::SolveMatrix(s, bsr_solver, block.LhsBSR(s), rhs, x_bsr));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
 
   std::vector<float> a(n);
@@ -1334,7 +1251,7 @@ void ExpectDenseBackendAgreesAcrossLayouts(SparseLinearSolver &solver, Problem &
   // before the scalar copy is expanded from it, so both layouts hold the same
   // matrix and the comparison stays about the scatter.
   dvector<float> damping(1e-2f, n);
-  builder.Equations().SetDamping(&damping);
+  builder.Modifications().damping = &damping;
 
   const BSRSparseMatrix &bsr = builder.LhsBSR(s);
   CSRSparseMatrix csr;
@@ -1353,10 +1270,11 @@ void ExpectDenseBackendAgreesAcrossLayouts(SparseLinearSolver &solver, Problem &
   // solvable by this backend at all, the failure should point at the fixture
   // rather than at the block scatter under test.
   Problem empty;
-  ASSERT_TRUE(solver.Initialize(s, empty, csr, rhs, x_scalar));
-  ASSERT_TRUE(solver.Solve(s, csr, rhs, x_scalar)) << "reference (scalar CSR) solve failed";
-  ASSERT_TRUE(solver.Initialize(s, empty, bsr, rhs, x_block));
-  ASSERT_TRUE(solver.Solve(s, bsr, rhs, x_block)) << "block (BSR) solve failed";
+  ASSERT_TRUE(test_utils::Analyze(s, solver, empty, csr));
+  ASSERT_TRUE(test_utils::SolveMatrix(s, solver, csr, rhs, x_scalar))
+      << "reference (scalar CSR) solve failed";
+  ASSERT_TRUE(test_utils::Analyze(s, solver, empty, bsr));
+  ASSERT_TRUE(test_utils::SolveMatrix(s, solver, bsr, rhs, x_block)) << "block (BSR) solve failed";
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
 
   std::vector<float> block_host(n);

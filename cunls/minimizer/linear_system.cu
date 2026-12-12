@@ -18,27 +18,12 @@
 #include <stdexcept>
 
 #include "cunls/minimizer/linear_system.h"
-#include "cunls/minimizer/sparse_matrix.h"
 
 namespace cunls {
 
-void LinearSystem::ExtractScaledHessianDiagonal(cudaStream_t stream,
-                                                dvector<float> &diagonal) const {
-  ExtractHessianDiagonal(stream, diagonal);
-  if (column_scale_ == nullptr || diagonal.empty()) return;
-  ElementwiseMultiplyInPlace(stream, diagonal.data(), column_scale_->data(), diagonal.size());
-  ElementwiseMultiplyInPlace(stream, diagonal.data(), column_scale_->data(), diagonal.size());
-}
-
-void LinearSystem::SetAddedTerm(cudaStream_t, const float *, const std::vector<bool> &) {
+void LinearSystem::AssembleConstraintTerm(cudaStream_t, const float *, const std::vector<bool> &) {
   throw std::logic_error(
-      "LinearSystem::SetAddedTerm: this linear system has no assembled Hessian (got "
-      "SchurComplement, expected Assembled). Fix: use LinearSystemType::Assembled.");
-}
-
-void LinearSystem::MultiplyHessian(cudaStream_t, const dvector<float> &, dvector<float> &) const {
-  throw std::logic_error(
-      "LinearSystem::MultiplyHessian: this linear system has no assembled Hessian (got "
+      "LinearSystem::AssembleConstraintTerm: this linear system has no assembled Hessian (got "
       "SchurComplement, expected Assembled). Fix: use LinearSystemType::Assembled.");
 }
 

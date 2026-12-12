@@ -460,32 +460,18 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   merit_scratch_.resize(max_residuals + ResidualBatchWorkspaceNumFloats(max_factors));
 
   // The objective's system at the current states (sizes the shared helpers'
-  // buffers), and the solver's analysis with a damping and an added term (the
-  // pattern already covers the constraint batches, residual batches of the
-  // problem).
+  // buffers; the solver analyzed the pattern, which covers the constraint
+  // batches too, in SetUpStructure).
   Zero(stream, system_.factor_jacobians.data(), system_.factor_jacobians.size());
   Zero(stream, system_.residuals.data(), system_.residuals.size());
   internal::BuildSystem(stream, problem, current_, base, system_, scratch_, &rows_.IsObjective());
-  Fill(stream, neg_gradient_.data(), num_free, options_.regularization);  // the damping, here
-  system_.linear_system->ClearModifications();
-  system_.linear_system->SetDamping(&neg_gradient_);
   system_.step.resize(system_.rhs.size());
-  if (!system_.linear_system->PrepareSolver(stream, problem, system_.rhs, system_.step)) {
-    const std::string msg =
-        "SequentialQuadraticMinimizer::Initialize: the linear solver rejected the system (see the "
-        "log for its reason). Fix: check the problem (Problem::FindStructureError), or choose "
-        "another base_options.sparse_linear_solver_type.";
-    LogError(msg);
-    throw std::runtime_error(msg);
-  }
-  // One added term now, so that its buffer exists before a real-time call is
-  // captured in a CUDA graph (the interior point sets it every iteration).
+  // One constraint term now, so that its buffer exists before a real-time call
+  // is captured in a CUDA graph (the interior point assembles it every iteration).
   if (rows_.NumConstraintRows() > 0) {
-    system_.linear_system->SetAddedTerm(stream, system_.factor_jacobians.data(),
-                                        rows_.IsConstraint());
+    system_.linear_system->AssembleConstraintTerm(stream, system_.factor_jacobians.data(),
+                                                  rows_.IsConstraint());
   }
-  system_.linear_system->ClearModifications();
-  system_.linear_system->SetRowActivity(num_problems_ > 1 ? &row_active_ : nullptr);
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   structure_.problem = &problem;
   structure_.signature = SizeSignature(problem);
@@ -617,6 +603,7 @@ SequentialQuadraticMinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaS
   qp.regularization = options_.regularization;
   qp.fixed = fixed;
   qp.warm_start = options_.qp_warm_start;
+  qp.row_active = num_problems_ > 1 ? &row_active_ : nullptr;
   LinearSystem &linear = *system_.linear_system;
   const int *row_problem = partition_.RowProblem();
   const size_t line_search_steps = base.max_line_search_steps;

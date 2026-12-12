@@ -140,7 +140,7 @@ void ComputeResidualAndJacobian(cudaStream_t stream, const Problem &problem,
     } else if (problem.JacobianModeFor(i, options.jacobian_mode) == JacobianMode::kAnalytic) {
       // Items in the linear system's order (residuals and Jacobians alike);
       // the state pointers are per item (FactorBatch::Evaluate).
-      const int *order = system.linear_system->EvaluationOrder(i);
+      const int *order = system.linear_system->Layout().evaluation_order[i];
       const size_t num_factors = factor_batch->NumActiveFactors();
       float const *const *item_ptrs = ptrs;
       if (order != nullptr && num_factors > 0) {
@@ -179,7 +179,10 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
   // damping), becomes a NaN step: its trial cost is non-finite, so step
   // control rejects it like any other bad step.
   auto solve = [&]() {
-    if (system.linear_system->Solve(stream, system.rhs, system.step)) return true;
+    if (system.linear_system->Factorize(stream, system.modifications) &&
+        system.linear_system->Solve(stream, system.rhs, system.step)) {
+      return true;
+    }
     if (!reject_failed_solve) {
       std::string str =
           "GaussNewtonMinimizer: failed to solve the linear system (the normal equations are "
@@ -199,7 +202,7 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
   };
   if (!solve()) return;
   while (inner.restrict_system &&
-         inner.restrict_system(stream, state, *system.linear_system, system.rhs, &system.step)) {
+         inner.restrict_system(stream, state, system.modifications, system.rhs, &system.step)) {
     if (!solve()) return;
   }
   if (options.column_scaling != ColumnScaling::None && !system.step.empty()) {
@@ -272,7 +275,7 @@ void SetUpStructure(cudaStream_t stream, const Problem &problem, const Minimizer
   }
   system.linear_system->Initialize(stream, problem, static_cast<int>(state_ops.NumReducedStates()),
                                    analytic);
-  const size_t jacobian_floats = system.linear_system->JacobianValuesSize();
+  const size_t jacobian_floats = system.linear_system->Layout().num_values;
   if (system.factor_jacobians.size() != jacobian_floats) {
     system.factor_jacobians.resize(jacobian_floats);
   }
@@ -280,10 +283,9 @@ void SetUpStructure(cudaStream_t stream, const Problem &problem, const Minimizer
 
 std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options) {
   const auto create_solver = [&](SparseLinearSolverType type) {
-    SparseLinearSolverPtr solver =
-        CreateSparseLinearSolver(type, options.sparse_linear_solver_config);
-    if (options.disable_safety_checks) solver->DisableSafetyChecks();
-    return solver;
+    SparseLinearSolverConfig config = options.sparse_linear_solver_config;
+    config.safety_checks = !options.disable_safety_checks;
+    return CreateSparseLinearSolver(type, config);
   };
   switch (options.linear_system) {
     case LinearSystemType::Assembled:
@@ -310,13 +312,13 @@ void BuildSystem(cudaStream_t stream, const Problem &problem, const MinimizerSta
   LinearSystem &linear_system = *system.linear_system;
   linear_system.Assemble(stream, problem, system.factor_jacobians.data(), system.residuals.data(),
                          system.rhs, batches);
-  linear_system.ClearModifications();
+  system.modifications = SystemModifications{};
   if (options.column_scaling != ColumnScaling::None) {
     // H_jj = ||J_{:,j}||^2: scaling by the Hessian diagonal is scaling by the
     // Jacobian column norms.
-    linear_system.ExtractHessianDiagonal(stream, system.column_scale);
+    linear_system.HessianDiagonal(stream, system.column_scale);
     InvertSqrtWithFloorInPlace(stream, system.column_scale);
-    linear_system.SetColumnScale(&system.column_scale);
+    system.modifications.column_scale = &system.column_scale;
     ElementwiseMultiplyInPlace(stream, system.rhs.data(), system.column_scale.data(),
                                system.rhs.size());
   }
@@ -535,17 +537,8 @@ void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
     ComputeCostAsync(stream, problem, current_state_, scratch_, nullptr);
     partition_.SumFactorCosts(stream, scratch_.buffer.data(), partition_.Cost());
     internal::BuildSystem(stream, problem, current_state_, options_, system_, scratch_);
-    UpdateSystem(stream, 0, *system_.linear_system, partition_);
+    UpdateSystem(stream, 0, *system_.linear_system, system_.modifications, partition_);
     system_.step.resize(system_.rhs.size());
-    auto range = profiler_domain_.CreateDomainRange("PerformSymbolicAnalysis");
-    if (!system_.linear_system->PrepareSolver(stream, problem, system_.rhs, system_.step)) {
-      const std::string msg =
-          "Minimizer::Initialize: the linear solver rejected the system (see the log for its "
-          "reason). Fix: check the problem (Problem::FindStructureError), or choose another "
-          "MinimizerOptions::sparse_linear_solver_type.";
-      LogError(msg);
-      throw std::runtime_error(msg);
-    }
   }
   // Set up only once the setup's work has completed.
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
@@ -701,9 +694,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
   // The subclass's update (damping) and the caller's restriction, on the
   // system built at the current states.
   auto update = [&](size_t iteration) {
-    m.UpdateSystem(stream, iteration, *system.linear_system, partition);
+    m.UpdateSystem(stream, iteration, *system.linear_system, system.modifications, partition);
     if (inner.restrict_system) {
-      inner.restrict_system(stream, current, *system.linear_system, system.rhs, nullptr);
+      inner.restrict_system(stream, current, system.modifications, system.rhs, nullptr);
     }
   };
   auto build = [&](size_t iteration) {
@@ -727,9 +720,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
         system.row_active.resize(partition.NumRows());
       }
       partition.ActiveRows(stream, system.row_active.data());
-      system.linear_system->SetRowActivity(&system.row_active);
+      system.modifications.row_active = &system.row_active;
     } else {
-      system.linear_system->SetRowActivity(nullptr);
+      system.modifications.row_active = nullptr;
     }
     {
       auto solve_range = m.profiler_domain_.CreateDomainRange("LinearSolve");

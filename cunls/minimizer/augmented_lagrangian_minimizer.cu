@@ -449,7 +449,8 @@ void AugmentedLagrangianMinimizer::SetOptions(const AugmentedLagrangianMinimizer
 
 bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
                                                     const MinimizerState &state,
-                                                    LinearSystem &system, dvector<float> &rhs,
+                                                    SystemModifications &modifications,
+                                                    dvector<float> &rhs,
                                                     const dvector<float> *step) {
   if (rhs.empty()) return false;
   // mask[column] = 0 for the components at a bound that `direction` pushes outward.
@@ -479,7 +480,7 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
     bound_step_mask_.resize(rhs.size());
     bound_extra_.resize(rhs.size());
     if (bound_count_.size() < 1) bound_count_.resize(1);
-    system.SetMask(&bound_mask_);
+    modifications.mask = &bound_mask_;
     ElementwiseMultiplyInPlace(stream, rhs.data(), bound_mask_.data(), rhs.size());
     return false;
   }
@@ -507,7 +508,7 @@ bool AugmentedLagrangianMinimizer::HoldActiveBounds(cudaStream_t stream,
   // hold_outward_kernel added the newly held components to bound_mask_: the
   // next solve holds them too.
   ElementwiseMultiplyInPlace(stream, rhs.data(), bound_extra_.data(), rhs.size());
-  system.SetMask(&bound_mask_);
+  modifications.mask = &bound_mask_;
   return true;
 }
 
@@ -669,9 +670,10 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     }
   }
-  auto restrict_system = [this](cudaStream_t s, const MinimizerState &state, LinearSystem &system,
-                                dvector<float> &rhs, const dvector<float> *step) {
-    return HoldActiveBounds(s, state, system, rhs, step);
+  auto restrict_system = [this](cudaStream_t s, const MinimizerState &state,
+                                SystemModifications &modifications, dvector<float> &rhs,
+                                const dvector<float> *step) {
+    return HoldActiveBounds(s, state, modifications, rhs, step);
   };
   const size_t final_cap = options_.base_options.max_num_iterations;
 

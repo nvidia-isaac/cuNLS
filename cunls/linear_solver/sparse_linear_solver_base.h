@@ -28,19 +28,30 @@ namespace cunls {
 class Problem;  // forward declaration; defined in cunls/minimizer/problem.h.
 
 /**
+ * @brief The sparsity pattern a solver analyzes (SparseLinearSolver::Analyze):
+ * the upper and lower triangles of a symmetric matrix, as scalar CSR or as
+ * uniform BSR tiles. Exactly one of the two is set; its values are not read.
+ * The solver keeps the pointer: the matrix must outlive the solver's use of it.
+ */
+struct SparsityPattern {
+  const CSRSparseMatrix *csr = nullptr;  ///< Scalar pattern, or null.
+  /// Block pattern, or null; only for solvers that accept it (AcceptsBlockPattern()).
+  const BSRSparseMatrix *bsr = nullptr;
+};
+
+/**
  * @brief Where a solver keeps the matrix it factors (SparseLinearSolver::
- * MatrixStorage()), so the caller writes the matrix there directly instead of
- * handing over a CSR / BSR matrix that the solver copies.
+ * MatrixStorage()): the caller writes the matrix there directly, so no matrix
+ * is copied on the solve path.
  *
- * The caller writes value e of the pattern given to Initialize() (scalar CSR:
+ * The caller writes value e of the pattern given to Analyze() (scalar CSR:
  * entry e; BSR: tile-major value e, tile t = e / b², entry e % b² row-major in
  * the tile) to `values[slot(e)]`, slot(e) = entry_slot[e] (or entry_slot64[e]),
  * skipping slot -1; with both maps null, slot(e) = e (the storage has the
- * pattern's layout). Slots no entry maps to (fill-in, padding) are zeroed by
- * ClearMatrixStorage().
+ * pattern's layout).
  */
 struct SolverMatrixStorage {
-  /** @brief Device storage the next SolveStoredMatrix() reads (and may overwrite). */
+  /** @brief Device storage the next Factorize() reads (and may overwrite). */
   float *values = nullptr;
   /** @brief Per pattern value: its slot in `values`, or -1 (not stored); null: see entry_slot64. */
   const int *entry_slot = nullptr;
@@ -49,190 +60,79 @@ struct SolverMatrixStorage {
 };
 
 /**
- * @brief Base class for solvers of the sparse symmetric system `A x = b`.
+ * @brief A solver of the sparse symmetric positive (semi)definite system A x = b.
  *
- * Derived classes implement specific strategies (supernodal sparse Cholesky,
- * block-tridiagonal Cholesky, cuDSS direct factorization, dense pivoted LDLT /
- * Cholesky / QR, block-Jacobi PCG).
+ * Every backend (supernodal sparse Cholesky, block-tridiagonal Cholesky,
+ * cuDSS, dense LDLT / Cholesky / QR, block-Jacobi PCG) has the same four steps:
  *
- * Every backend has the same contract, so they are interchangeable:
- * Initialize() analyzes the pattern of `A`; MatrixStorage() exposes where the
- * solver keeps the matrix and how each pattern value maps into it;
- * SolveStoredMatrix() factors what was written there and solves. The caller
- * (@ref NormalEquations) writes the working matrix straight into that storage,
- * so no matrix is copied on the solve path. Solve(matrix) is the convenience
- * form that copies a matrix in and solves.
+ *   1. Analyze(pattern): once per sparsity pattern (ordering, storage, the
+ *      entry map).
+ *   2. MatrixStorage(stream): the storage to write A into (zeroed where the
+ *      pattern does not reach) and how each pattern value maps into it.
+ *   3. Factorize(): factors the written A.
+ *   4. Solve(b, x): any number of times with the factorization of step 3.
  *
- * The pattern arrives in one of two layouts, and every backend must accept at
- * least scalar CSR: Initialize is pure virtual for @ref CSRSparseMatrix and
- * defaulted for @ref BSRSparseMatrix.  A backend opts into the block form by
- * overriding @ref SupportsBlockStorage together with the BSR Initialize; one
- * that does not is never handed a BSR matrix. The layout is decided once per
- * problem in @ref NormalEquations, and no conversion between the two ever runs
- * on the solve path.
- *
- * Initialize receives the originating @ref Problem so solvers can adapt
- * to its block / factor-graph structure (e.g.
- * @ref BlockSparsePCGSolver reads each state batch's @c TangentSize to
- * build its block-Jacobi preconditioner without a downcast at the call
- * site).  Solvers that don't care can simply ignore the argument.
+ * Steps 2-4 repeat for every new matrix with the same pattern. Construction
+ * options (SparseLinearSolverConfig) choose the backend's settings, among them
+ * whether a failed factorization is detected by a read-back (safety checks).
  */
 class SparseLinearSolver {
  public:
-  /**
-   * @brief Performs setup work for the linear system.
-   *
-   * Typically runs symbolic analysis of the sparsity pattern; some modes may
-   * also perform an initial numerical factorization. Must be called once
-   * whenever the matrix structure changes, before any call to Solve.
-   *
-   * Both @p rhs and @p result must be pre-allocated with the same number of
-   * elements as the number of rows in @p spd_matrix; the solver does not
-   * resize them.
-   *
-   * @param stream     CUDA stream for asynchronous GPU operations.
-   * @param problem    The originating optimization problem.  Solvers may use
-   *                   its state-batch structure to specialize their setup
-   *                   (e.g. derive a block-Jacobi preconditioner layout).
-   *                   Pass a default-constructed @ref Problem when calling
-   *                   on a raw matrix that wasn't produced by cuNLS factors.
-   * @param spd_matrix The coefficient matrix A in CSR format.
-   * @param rhs        The right-hand side vector b (size must equal matrix
-   *                   rows).
-   * @param result     Output vector x (size must equal matrix rows).
-   * @return true on success, false if a dimension mismatch is detected.
-   */
-  virtual bool Initialize(cudaStream_t stream, const Problem &problem,
-                          const CSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-                          dvector<float> &result) = 0;
-
-  /**
-   * @brief Solves A x = b for a matrix with the pattern given to Initialize().
-   *
-   * The default copies A into MatrixStorage() (ClearMatrixStorage(), then
-   * every value through the entry map) and calls SolveStoredMatrix(); a
-   * solver that can read A where it is may override it. Both @p rhs and
-   * @p result must be pre-allocated with the number of rows of @p spd_matrix.
-   *
-   * @param stream CUDA stream for asynchronous GPU operations.
-   * @param spd_matrix The coefficient matrix A in CSR format.
-   * @param rhs The right-hand side vector b (size must equal matrix rows).
-   * @param result Output vector x (size must equal matrix rows).
-   * @return true on success, false if a dimension mismatch is detected.
-   */
-  virtual bool Solve(cudaStream_t stream, const CSRSparseMatrix &spd_matrix,
-                     const dvector<float> &rhs, dvector<float> &result);
-
-  /**
-   * @brief Whether this backend can consume a block-stored matrix directly.
-   *
-   * The Hessian of a factor graph is naturally block structured, and assembling
-   * it that way keeps one column index per tile instead of one per scalar
-   * entry.  Backends that say yes get the block form.
-   *
-   * Backends that say no are not handed a converted copy — no BSR-to-CSR
-   * expansion runs anywhere on the solve path.  Instead the Hessian is
-   * assembled *natively* in scalar CSR for them (see NormalEquations), which is
-   * their optimum: the block layout's saving is the index array, and
-   * materializing scalar indices for a CSR-only backend would give that saving
-   * straight back plus a per-iteration value permutation.
-   *
-   * The layout is therefore a property of the problem, and this method is a
-   * veto, not a request.  Vetoing costs the block-storage delta only — the
-   * smaller index array and the assembly time that comes with it — never the
-   * much larger block-wise *assembly* win, which is layout-independent and
-   * which every backend gets unconditionally.
-   */
-  virtual bool SupportsBlockStorage() const { return false; }
-
-  /** @brief BSR counterpart of Initialize; only called when supported. */
-  virtual bool Initialize(cudaStream_t /*stream*/, const Problem & /*problem*/,
-                          const BSRSparseMatrix & /*spd_matrix*/, const dvector<float> & /*rhs*/,
-                          dvector<float> & /*result*/) {
-    return false;
-  }
-
-  /** @brief BSR counterpart of Solve (same default); only called when supported. */
-  virtual bool Solve(cudaStream_t stream, const BSRSparseMatrix &spd_matrix,
-                     const dvector<float> &rhs, dvector<float> &result);
-
-  /**
-   * @brief Advisory request to skip post-factorization safety checks.
-   *
-   * The dense backends, BlockSparseCholesky and BlockTridiagonal copy a
-   * device-side status flag back to the host after factorization and
-   * synchronize the stream to detect singular or non-positive-definite
-   * matrices.  Exception: BlockSparseCholesky treats a pivot within 1e-5 of
-   * zero (relative to its diagonal entry) as a rank deficiency and fixes that
-   * unknown at zero, even with the checks on, so a successful solve does not
-   * prove the system was fully constrained.  Skipping that removes a device-to-host
-   * memcpy, a stream synchronization, and (for LDLT) in-kernel pivot checks,
-   * which can be a significant fraction of the solve time for small systems.
-   *
-   * Backends with no such phase — cuDSS, which reports through its own status,
-   * and the PCG solver, which has no factorization — ignore this.  It is a
-   * hint, not a contract; see DenseLinearSolverBase for the implementation.
-   */
-  virtual void DisableSafetyChecks() {}
-
-  /**
-   * @brief Advisory: the rows whose solution the next Solve() calls need.
-   *
-   * @p row_active is a device array of one int per row (nullptr: every row is
-   * needed); row r is needed when row_active[r] != 0. The minimizers declare
-   * the rows of the subproblems still iterating in a partitioned problem
-   * (LinearSystem::SetRowActivity): the solution entries of the other rows
-   * are never used, so a solver may skip their work and leave those entries
-   * unspecified. The rows of a skipped subproblem never couple to needed rows
-   * (subproblems are independent). Kept by pointer until the next call.
-   *
-   * BlockSparseCholeskySolver skips its panels whose rows are all idle
-   * (factorization, updates and substitutions); the other backends ignore it.
-   */
-  virtual void SetRowActivity(const int * /*row_active*/) {}
-
-  /**
-   * @brief The solver's storage of the matrix and the map from the values of
-   * the pattern given to Initialize() into it (see SolverMatrixStorage).
-   * Valid after a successful Initialize() until the next one. The caller
-   * (NormalEquations) writes each system there and calls
-   * SolveStoredMatrix(), so no matrix is copied on the solve path.
-   */
-  virtual SolverMatrixStorage MatrixStorage() = 0;
-
-  /**
-   * @brief Zeroes the storage before the caller writes the pattern's values:
-   * the slots no value maps to (fill-in, padding) must be zero for the solve.
-   * A storage that every value maps to may do nothing. Asynchronous on
-   * `stream`.
-   */
-  virtual void ClearMatrixStorage(cudaStream_t stream) = 0;
-
-  /**
-   * @brief Factors the matrix in MatrixStorage() (written since the last
-   * ClearMatrixStorage()) and solves for `rhs`. The storage may be
-   * overwritten by the factors. Same results and checks as Solve().
-   */
-  virtual bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                                 dvector<float> &result) = 0;
-
-  /**
-   * @brief Solves for another right-hand side with the factors of the last
-   * SolveStoredMatrix() (the matrix unchanged since), without factoring again
-   * (SequentialQuadraticMinimizer's predictor and corrector share one matrix).
-   * Same row activity as that call.
-   *
-   * @return false when the backend keeps no factors (the default): the caller
-   *         then writes the matrix again and calls SolveStoredMatrix(), with
-   *         the same result.
-   */
-  virtual bool SolveFactored(cudaStream_t /*stream*/, const dvector<float> & /*rhs*/,
-                             dvector<float> & /*result*/) {
-    return false;
-  }
-
-  /** @brief Virtual destructor for proper cleanup of derived solver instances.
-   */
   virtual ~SparseLinearSolver() = default;
+
+  /**
+   * @brief Whether the backend reads a BSR pattern (any tile size). A backend
+   * that does not is only ever given scalar CSR: the caller assembles the
+   * matrix natively in that layout (NormalEquations); no conversion runs on
+   * the solve path.
+   */
+  virtual bool AcceptsBlockPattern() const { return false; }
+
+  /**
+   * @brief Symbolic setup for `pattern`: called whenever the sparsity pattern
+   * changes, before MatrixStorage().
+   *
+   * @param stream CUDA stream.
+   * @param problem The problem the matrix comes from: backends may use its
+   *        structure (BlockTridiagonal its stages; BlockSparsePCG its block
+   *        sizes); a default Problem for a matrix of no problem.
+   * @param pattern The pattern (kept by pointer).
+   * @return false if the backend rejects the pattern (the log says why).
+   */
+  virtual bool Analyze(cudaStream_t stream, const Problem &problem,
+                       const SparsityPattern &pattern) = 0;
+
+  /**
+   * @brief The storage the caller writes A into before Factorize(), zeroed
+   * where no pattern value maps (fill-in, padding); see SolverMatrixStorage.
+   * Valid after a successful Analyze() until the next one.
+   */
+  virtual SolverMatrixStorage MatrixStorage(cudaStream_t stream) = 0;
+
+  /**
+   * @brief Factors the matrix written into MatrixStorage().
+   *
+   * @param stream CUDA stream.
+   * @param row_active Device array of one int per row, or nullptr for all: the
+   *        rows whose solution the following Solve() calls need (row r when
+   *        row_active[r] != 0; the minimizers' running subproblems, which never
+   *        couple to the others). A backend may skip the work of the other rows
+   *        and leave their solution entries unspecified (BlockSparseCholesky
+   *        does); kept by pointer until the next Factorize().
+   * @return false on a detected failure (a non-positive pivot with safety
+   *         checks on; the log says which).
+   */
+  virtual bool Factorize(cudaStream_t stream, const int *row_active) = 0;
+
+  /**
+   * @brief Solves A x = b with the factorization of the last Factorize(); may
+   * be called any number of times.
+   *
+   * @param stream CUDA stream.
+   * @param rhs b, one entry per row.
+   * @param[out] x The solution, one entry per row (caller-allocated).
+   * @return false on a detected failure.
+   */
+  virtual bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) = 0;
 };
 }  // namespace cunls

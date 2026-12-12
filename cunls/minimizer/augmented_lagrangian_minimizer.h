@@ -325,7 +325,7 @@ class AugmentedLagrangianMinimizer {
    * Before the solve (`step` null), once the linear system is built and
    * damped: the components that sit at a bound
    * with the steepest-descent direction (the right-hand side) pointing
-   * outward are masked out of the system (LinearSystem::SetMask with
+   * outward are masked out of the system (SystemModifications::mask =
    * bound_mask_; their rhs entries zeroed here), so their step is exactly 0.
    * After a solve (`step` given): a free component the step still pushes
    * through its bound is held too and true asks for another solve (active-set
@@ -334,8 +334,9 @@ class AugmentedLagrangianMinimizer {
    * VectorStateBatch's bounded Plus, which clamps the moved components into
    * the box, the iterates stay feasible.
    */
-  bool HoldActiveBounds(cudaStream_t stream, const MinimizerState &state, LinearSystem &system,
-                        dvector<float> &rhs, const dvector<float> *step);
+  bool HoldActiveBounds(cudaStream_t stream, const MinimizerState &state,
+                        SystemModifications &modifications, dvector<float> &rhs,
+                        const dvector<float> *step);
 
   // Implementation state; the behaviour lives in augmented_lagrangian_minimizer.cu.
   LevenbergMarquardtMinimizer minimizer_;  ///< The inner solver, built from the options.

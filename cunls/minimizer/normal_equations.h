@@ -29,17 +29,15 @@
 namespace cunls {
 
 class Problem;
-class ProblemPartition;
 
 /**
  * @brief The assembled normal equations (LinearSystemType::Assembled).
  *
- * Holds the Hessian `H` as assembled. Before every solve the working
- * left-hand side (H with the declared column scale, damping and mask) is
- * written straight into the solver's own storage
- * (SparseLinearSolver::MatrixStorage(): one pass over H through the solver's
- * entry map) and solved there (SolveStoredMatrix()). H is stored in one of
- * two layouts, chosen once at Initialize():
+ * Holds the Hessian `H` (and the constraint term C) as assembled. Factorize()
+ * writes the working matrix N (see LinearSystem) straight into the solver's
+ * own storage (SparseLinearSolver::MatrixStorage(): one pass over H through
+ * the solver's entry map) and factors it there. H is stored in one of two
+ * layouts, chosen once at Initialize():
  * - **Block (BSR)** when the state tangent dimensions share a common factor and
  *   the solver can read tiles. One column index per dense tile instead of one
  *   per scalar entry, which is bandwidth the solver's SpMV no longer moves.
@@ -58,66 +56,55 @@ class ProblemPartition;
  */
 class NormalEquations : public LinearSystem {
  public:
-  /** @brief Takes ownership of the solver of the working left-hand side (not null). */
+  /** @brief Takes ownership of the solver of the working matrix (not null). */
   explicit NormalEquations(SparseLinearSolverPtr solver);
 
   /**
-   * @brief Derives the sparsity pattern of H and picks the storage layout:
-   * block storage when the tangent sizes share a factor and the solver
-   * accepts it (SparseLinearSolver::SupportsBlockStorage()), scalar CSR
-   * otherwise. Every batch is evaluated in its natural order (`reorderable`
-   * is not used).
+   * @brief Derives the sparsity pattern of H, picks the storage layout (block
+   * storage when the tangent sizes share a factor and the solver accepts it,
+   * SparseLinearSolver::AcceptsBlockPattern(); scalar CSR otherwise) and runs
+   * the solver's analysis on it. Every batch is evaluated in its natural order
+   * (`reorderable` is not used).
    */
   void Initialize(cudaStream_t stream, const Problem &problem, int num_cols,
                   const std::vector<bool> &reorderable) override;
 
-  /** @copydoc LinearSystem::JacobianValuesSize */
-  size_t JacobianValuesSize() const override { return assembler_.JacobianValuesSize(); }
+  /** @brief The assembler's buffer size; the natural order for every batch. */
+  const JacobianLayout &Layout() const override { return layout_; }
 
   /** @brief Assembles `H` and `rhs` = -Jᵀr over `batches` (nullptr: all). */
   void Assemble(cudaStream_t stream, const Problem &problem, const float *jacobians,
                 const float *residuals, dvector<float> &rhs,
                 const std::vector<bool> *batches = nullptr) override;
 
-  /** @copydoc LinearSystem::SetAddedTerm */
-  void SetAddedTerm(cudaStream_t stream, const float *jacobians,
-                    const std::vector<bool> &batches) override;
-
-  /** @copydoc LinearSystem::ExtractHessianDiagonal */
-  void ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const override;
+  /** @brief Assembles C into a second value array laid out like H. */
+  void AssembleConstraintTerm(cudaStream_t stream, const float *jacobians,
+                              const std::vector<bool> &batches) override;
 
   /**
-   * @brief Runs the solver's symbolic setup (SparseLinearSolver::Initialize)
-   * on the pattern of H; the values are written by each Solve().
+   * @brief Writes N (H, C, S, d, m of `modifications`) into the solver's
+   * storage in one pass over H, then SparseLinearSolver::Factorize with the
+   * needed rows.
    */
-  bool PrepareSolver(cudaStream_t stream, const Problem &problem, const dvector<float> &rhs,
-                     dvector<float> &step) override;
+  bool Factorize(cudaStream_t stream, const SystemModifications &modifications) override;
 
-  /** @brief Writes the working left-hand side into the solver's storage and solves with it. */
+  /** @brief SparseLinearSolver::Solve. */
   bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) override;
 
-  /** @copydoc LinearSystem::SolveAgain */
-  bool SolveAgain(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) override;
-
-  /** @brief δᵀHδ per subproblem, from H δ (SpMV) in either layout. */
-  void StepCurvature(cudaStream_t stream, const dvector<float> &step, ProblemPartition &partition,
-                     float *out) const override;
-
-  /** @brief y = H x with the assembled, undamped Hessian, in either layout. */
+  /** @brief y = H x with the assembled, undamped Hessian (SpMV), in either layout. */
   void MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
                        dvector<float> &y) const override;
+
+  /** @copydoc LinearSystem::HessianDiagonal */
+  void HessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const override;
 
   /** @brief True when the block layout is live for the current problem. */
   bool UsesBlockStorage() const { return block_size_ > 1; }
 
-  /**
-   * @brief Writes the working left-hand side (H with the declared scale,
-   * damping and mask) into the solver's MatrixStorage(), one pass over H.
-   * Called by Solve(); public so tests can read the matrix a solver receives.
-   */
-  void WriteWorkingLhsToSolver(cudaStream_t stream);
-
  private:
+  /** @brief Writes N into the solver's MatrixStorage(), one pass over H. */
+  void WriteWorkingMatrix(cudaStream_t stream, const SystemModifications &modifications);
+
   SparseLinearSolverPtr solver_;     ///< Solver of the working left-hand side.
   BlockHessianAssembler assembler_;  ///< Pattern and assembly of H from the factors.
   int block_size_ = 1;               ///< Tile size of the block layout; 1: scalar layout.
@@ -128,13 +115,14 @@ class NormalEquations : public LinearSystem {
   BSRSparseMatrix bsr_hessian_;  ///< Block layout: H as assembled.
   /// Row of each entry of H (scalar layout) or block row of each tile (block layout).
   dvector<int> row_of_entry_;
-  /// Values of the added term C (SetAddedTerm()), laid out like H; sized on first use.
-  dvector<float> added_values_;
+  /// Values of the constraint term C (AssembleConstraintTerm()), laid out like H; sized on
+  /// first use.
+  dvector<float> constraint_values_;
+  JacobianLayout layout_;  ///< Layout(): the assembler's buffer, natural order.
 
-  // Scratch of MultiplyHessian() / StepCurvature().
+  // Scratch of MultiplyHessian().
   mutable cuSPARSEHandle cusparse_handle_;  ///< Scalar-layout SpMV.
   mutable dvector<uint8_t> spmv_buffer_;    ///< cuSPARSE workspace of the SpMV.
-  mutable dvector<float> hessian_step_;     ///< H δ.
 };
 
 }  // namespace cunls

@@ -1205,35 +1205,71 @@ __global__ void BackSubstituteKernel(
   for (int j = 0; j < DE; ++j) step[ecol + j] = u[j];
 }
 
-/** One thread per item: ‖J_f δ_f‖² of its factor f, written at f. */
-__global__ void FactorCurvatureKernel(int num_factors, const BatchGeometry *batches,
-                                      int num_batches, const int *slot_sizes,
-                                      const int *slot_offsets, const int *item_cols,
-                                      const int *evaluation_order,
-                                      const float *__restrict__ jacobians,
-                                      const float *__restrict__ step, float *curvature) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;  // item, so J streams
-  if (i >= num_factors) return;
+/** The scale, mask and damping of `m` for the kernels. */
+Modifiers ModifiersOf(const SystemModifications &m) {
+  auto data = [](const dvector<float> *v) { return v != nullptr ? v->data() : nullptr; };
+  return Modifiers{data(m.column_scale), data(m.mask), data(m.damping)};
+}
+
+/** y += J_fᵀ (J_f x) of every factor (one thread per item, so J streams; atomics into y). */
+__global__ void FactorHessianProductKernel(int num_factors, const BatchGeometry *batches,
+                                           int num_batches, const int *slot_sizes,
+                                           const int *slot_offsets, const int *item_cols,
+                                           const float *__restrict__ jacobians,
+                                           const float *__restrict__ x, float *y) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_factors) {
+    return;
+  }
   const BatchGeometry &batch = batches[FindBatch(batches, num_batches, i)];
   const int item = i - batch.factor_begin;
-  const int g = batch.factor_begin + evaluation_order[i];
   const int m = batch.num_residuals, n = batch.tangent_dim;
   const float *J = jacobians + batch.jacobian_offset + static_cast<long long>(item) * m * n;
   const int *cols = item_cols + batch.col_offset + item * batch.num_slots;
-  float sum = 0.f;
   for (int row = 0; row < m; ++row) {
     float v = 0.f;
     for (int s = 0; s < batch.num_slots; ++s) {
       const int col = cols[s];
-      if (col < 0) continue;
+      if (col < 0) {
+        continue;
+      }
       const int offset = slot_offsets[batch.slot_begin + s];
       for (int c = 0; c < slot_sizes[batch.slot_begin + s]; ++c) {
-        v += J[row * n + offset + c] * step[col + c];
+        v += J[row * n + offset + c] * x[col + c];
       }
     }
-    sum += v * v;
+    if (v == 0.f) {
+      continue;
+    }
+    for (int s = 0; s < batch.num_slots; ++s) {
+      const int col = cols[s];
+      if (col < 0) {
+        continue;
+      }
+      const int offset = slot_offsets[batch.slot_begin + s];
+      for (int c = 0; c < slot_sizes[batch.slot_begin + s]; ++c) {
+        atomicAdd(y + col + c, J[row * n + offset + c] * v);
+      }
+    }
   }
-  curvature[g] = sum;
+}
+
+/** storage[slot[e]] = values[e] for every CSR value of the reduced matrix (-1: not stored). */
+template <typename Slot>
+__global__ void CopyIntoStorageKernel(size_t n, const float *__restrict__ values,
+                                      const Slot *__restrict__ slot, float *__restrict__ storage) {
+  const size_t e = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (e >= n) {
+    return;
+  }
+  if (slot == nullptr) {
+    storage[e] = values[e];
+    return;
+  }
+  const Slot target = slot[e];
+  if (target >= 0) {
+    storage[target] = values[e];
+  }
 }
 
 /**
@@ -1330,6 +1366,22 @@ void SchurSystem::Initialize(cudaStream_t stream, const Problem &problem, int nu
   BuildReducedPattern(stream, scratch);
   BuildReducedCsr(stream, scratch);
   AllocateNumericBuffers(stream, scratch);
+  layout_.num_values = structure_.JacobianValuesSize();
+  layout_.evaluation_order.resize(factors_.reordered.size());
+  for (size_t batch = 0; batch < factors_.reordered.size(); ++batch) {
+    layout_.evaluation_order[batch] =
+        factors_.reordered[batch] ? factors_.evaluation_order.data() + factors_.batch_offsets[batch]
+                                  : nullptr;
+  }
+  SparsityPattern pattern;
+  pattern.csr = &reduced_;
+  if (!solver_->Analyze(stream, problem, pattern)) {
+    const std::string msg =
+        "SchurSystem::Initialize: the solver rejected the reduced system (see the log for its "
+        "reason). Fix: check the problem (Problem::FindStructureError).";
+    LogError(msg);
+    throw std::runtime_error(msg);
+  }
 }
 
 /** Residual batch geometry and slot tables; the landmarks and the retained states, numbered in
@@ -1839,7 +1891,6 @@ void SchurSystem::AllocateNumericBuffers(cudaStream_t stream, const SetupScratch
                  (landmark_dim_ == 3 ? 4 : landmark_dim_));
   reduced_rhs_.resize(num_retained_cols_);
   reduced_step_.resize(num_retained_cols_);
-  factor_curvature_.resize(F);
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   LogMessage(
       "Schur complement: {} landmarks (dim {}), {} retained states ({} columns, dim {} with "
@@ -1882,7 +1933,7 @@ void SchurSystem::Assemble(cudaStream_t stream, const Problem &, const float *ja
   });
 }
 
-void SchurSystem::ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const {
+void SchurSystem::HessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const {
   diagonal.resize(hessian_diagonal_.size());
   if (diagonal.empty()) return;
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(diagonal.data(), hessian_diagonal_.data(),
@@ -1891,8 +1942,7 @@ void SchurSystem::ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &di
 }
 
 void SchurSystem::FormReducedSystem(cudaStream_t stream, const dvector<float> &rhs) {
-  const Modifiers mod{ColumnScale() ? ColumnScale()->data() : nullptr,
-                      Mask() ? Mask()->data() : nullptr, Damping() ? Damping()->data() : nullptr};
+  const Modifiers mod = ModifiersOf(modifications_);
   THROW_ON_CUDA_ERROR(
       cudaMemsetAsync(s_values_.data(), 0, s_values_.size() * sizeof(float), stream));
   if (num_retained_cols_ > 0) {
@@ -1943,10 +1993,9 @@ void SchurSystem::FormReducedSystem(cudaStream_t stream, const dvector<float> &r
   }
 }
 
-bool SchurSystem::PrepareSolver(cudaStream_t stream, const Problem &problem,
-                                const dvector<float> &rhs, dvector<float> &) {
-  FormReducedSystem(stream, rhs);
-  return solver_->Initialize(stream, problem, reduced_, reduced_rhs_, reduced_step_);
+bool SchurSystem::Factorize(cudaStream_t, const SystemModifications &modifications) {
+  modifications_ = modifications;
+  return true;
 }
 
 bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) {
@@ -1954,7 +2003,23 @@ bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(failure_.data(), 0, sizeof(int), stream));
   }
   FormReducedSystem(stream, rhs);
-  if (!solver_->Solve(stream, reduced_, reduced_rhs_, reduced_step_)) return false;
+  // The reduced matrix into the solver's storage, then its factorization and solve.
+  const SolverMatrixStorage storage = solver_->MatrixStorage(stream);
+  const size_t nnz = reduced_.values.size();
+  if (nnz > 0) {
+    if (storage.entry_slot64 != nullptr) {
+      CopyIntoStorageKernel<<<Blocks(nnz), kThreads, 0, stream>>>(
+          nnz, reduced_.values.data(), storage.entry_slot64, storage.values);
+    } else {
+      CopyIntoStorageKernel<<<Blocks(nnz), kThreads, 0, stream>>>(
+          nnz, reduced_.values.data(), storage.entry_slot, storage.values);
+    }
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
+  if (!solver_->Factorize(stream, nullptr) ||
+      !solver_->Solve(stream, reduced_rhs_, reduced_step_)) {
+    return false;
+  }
   step.resize(num_cols_);
   if (num_retained_cols_ > 0) {
     ScatterRetainedKernel<<<Blocks(num_retained_cols_), kThreads, 0, stream>>>(
@@ -1962,8 +2027,7 @@ bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
   if (NumLandmarks() > 0) {
-    const Modifiers mod{ColumnScale() ? ColumnScale()->data() : nullptr,
-                        Mask() ? Mask()->data() : nullptr, Damping() ? Damping()->data() : nullptr};
+    const Modifiers mod = ModifiersOf(modifications_);
     SCHUR_DISPATCH_DIMS(landmark_dim_, pair_block_dim_, {
       BackSubstituteKernel<DE, DP><<<Blocks(NumLandmarks()), kThreads, 0, stream>>>(
           NumLandmarks(), NumPairs(), pairs_.landmark_offsets.data(), pairs_.state.data(),
@@ -1980,21 +2044,19 @@ bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<
   return true;
 }
 
-void SchurSystem::StepCurvature(cudaStream_t stream, const dvector<float> &step,
-                                ProblemPartition &partition, float *out) const {
-  if (NumFactors() > 0) {
-    FactorCurvatureKernel<<<Blocks(NumFactors()), kThreads, 0, stream>>>(
-        NumFactors(), factors_.batches.data(), NumBatches(), factors_.slot_sizes.data(),
-        factors_.slot_offsets.data(), factors_.item_cols.data(), factors_.evaluation_order.data(),
-        jacobians_, step.data(), factor_curvature_.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
+void SchurSystem::MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
+                                  dvector<float> &y) const {
+  y.resize(num_cols_);
+  if (num_cols_ > 0) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(y.data(), 0, y.size() * sizeof(float), stream));
   }
-  partition.SumFactorCosts(stream, factor_curvature_.data(), out);
-}
-
-const int *SchurSystem::EvaluationOrder(size_t batch) const {
-  if (batch >= factors_.reordered.size() || !factors_.reordered[batch]) return nullptr;
-  return factors_.evaluation_order.data() + factors_.batch_offsets[batch];
+  if (NumFactors() == 0) {
+    return;
+  }
+  FactorHessianProductKernel<<<Blocks(NumFactors()), kThreads, 0, stream>>>(
+      NumFactors(), factors_.batches.data(), NumBatches(), factors_.slot_sizes.data(),
+      factors_.slot_offsets.data(), factors_.item_cols.data(), jacobians_, x.data(), y.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
 
 }  // namespace cunls

@@ -27,7 +27,6 @@
 namespace cunls {
 
 class Problem;
-class ProblemPartition;
 
 /**
  * @brief How each iteration's linear system is formed and solved
@@ -50,215 +49,155 @@ enum class LinearSystemType {
 };
 
 /**
+ * @brief The modifications of H that make the working matrix N of a
+ * LinearSystem (see LinearSystem): passed to each LinearSystem::Factorize, so
+ * a factorization depends on its arguments only. The vectors stay owned by
+ * the caller and must outlive the following Solve() calls.
+ */
+struct SystemModifications {
+  /// S: one scale per column, or null for none (ColumnScaling::HessianDiagonal).
+  const dvector<float> *column_scale = nullptr;
+  /// d: one value per column added to the diagonal of S (H + C) S, or null for none (the
+  /// Levenberg-Marquardt damping; the interior point's regularization and bound rows).
+  const dvector<float> *damping = nullptr;
+  /// m: one value per column, or null for none; columns with m = 0 get a zero row and column
+  /// and a unit diagonal, so their step is 0 (the caller zeroes their right-hand side). The
+  /// augmented Lagrangian holds its active bounds this way.
+  const dvector<float> *mask = nullptr;
+  /// One int per column, or null for all: the columns whose step is needed (row r when
+  /// row_active[r] != 0; the subproblems still iterating). The solver may skip the others,
+  /// whose step entries are then unspecified.
+  const dvector<int> *row_active = nullptr;
+  /// Include C, the constraint term of the last AssembleConstraintTerm(), in N.
+  bool constraint_term = false;
+};
+
+/**
+ * @brief Where the minimizer's per-factor Jacobian buffer keeps each residual
+ * batch (LinearSystem::Layout()).
+ */
+struct JacobianLayout {
+  /// Floats of the buffer: the Jacobian blocks of every active factor, batches in problem order.
+  size_t num_values = 0;
+  /// Per residual batch: the order its factors are evaluated in (item t evaluates factor
+  /// order[t]; FactorBatch::Evaluate's factor_ids), or null for the natural order.
+  std::vector<const int *> evaluation_order;
+};
+
+/**
  * @brief The linear system of one minimizer iteration.
  *
- * Created by the minimizer (MinimizerOptions::linear_system); subclasses of
- * Minimizer and InnerSolve::restrict_system receive it to declare their
- * modifications. Not meant to be implemented outside the library.
+ * Created by the minimizer (MinimizerOptions::linear_system); not meant to be
+ * implemented outside the library. Implementations: NormalEquations (the
+ * assembled H, solved by a SparseLinearSolver) and SchurSystem (eliminates the
+ * landmark states and solves the reduced system).
  *
- * The Gauss-Newton system H δ = b at the current states, with H = JᵀJ and
- * b = -Jᵀr from the per-factor Jacobians and residuals, as modified by the
- * minimizer: a column scaling s (solve S H S z = S b), a damping a added to
- * the diagonal of S H S, and a mask m whose zero entries hold their unknowns
- * at 0. The modifications are declared with SetColumnScale(), SetDamping()
- * and SetMask() (by pointer: the vectors stay owned by the caller and must
- * outlive the next Solve()) and applied by Solve(); H itself is never
- * modified, so the damping can be changed and the system solved again
- * without a new Assemble(). Each new linearization starts with
- * ClearModifications().
+ * **The working matrix.** Every solve is with
  *
- * Implementations: NormalEquations (assembles H and hands it to a
- * SparseLinearSolver) and SchurSystem (eliminates the landmark states and
- * solves the reduced system). The minimizer owns one, chosen by
- * MinimizerOptions::linear_system.
+ * @verbatim
+ *   N = S (H + C) S + diag(d),   masked by m
+ * @endverbatim
+ *
+ * - H = JᵀJ, the Gauss-Newton Hessian of the factors at the current states,
+ *   from their per-factor Jacobian blocks: Assemble(), which also gives the
+ *   right-hand side b = -Jᵀr. Assemble may take a subset of the residual
+ *   batches (SequentialQuadraticMinimizer assembles its objective without its
+ *   constraint batches).
+ * - C, the constraint term: JᵀJ of another subset of residual batches, the
+ *   rows their Jacobian slots hold at that moment: AssembleConstraintTerm().
+ *   SequentialQuadraticMinimizer's interior point writes its constraint rows
+ *   weighted by the current interior-point weights, √W a, into those slots,
+ *   so C = AᵀWA. It changes every interior-point iteration while H stays the
+ *   same for the whole QP; keeping the two apart means H is assembled once per
+ *   SQP iteration and only the constraint rows per interior-point iteration,
+ *   and H stays available alone (MultiplyHessian(), the QP's residuals).
+ *   Included only with SystemModifications::constraint_term.
+ * - S, d, m (and the needed rows): SystemModifications, passed to
+ *   Factorize().
+ *
+ * **The steps.** Initialize() once per problem structure (the pattern of H,
+ * the assembly maps, the solver's analysis); per linearization Assemble()
+ * (and AssembleConstraintTerm()); per working matrix Factorize(stream,
+ * modifications); then Solve() any number of times with that factorization.
+ * A new damping, mask or constraint term needs a new Factorize(), not a new
+ * Assemble(): H is never modified.
  */
 class LinearSystem {
  public:
   virtual ~LinearSystem() = default;
 
   /**
-   * @brief Symbolic setup for `problem`: sparsity patterns and maps. Called
-   * whenever the problem's structure changes.
+   * @brief Symbolic setup for `problem`: the sparsity pattern of H, the
+   * assembly maps and the solver's analysis. Called whenever the problem's
+   * structure changes, before anything else.
    *
    * @param stream CUDA stream.
    * @param problem The problem; its free tangent columns are laid out by state
    *        batch (see ComputeStateColumnOffsets).
    * @param num_cols Number of free tangent columns.
    * @param reorderable Per residual batch: whether its Jacobians can be
-   *        evaluated in EvaluationOrder() (analytic Jacobians; numeric
-   *        differentiation keeps the natural order).
+   *        evaluated in a different order (analytic Jacobians; numeric
+   *        differentiation keeps the natural order); see Layout().
+   * @throws std::runtime_error if the solver rejects the pattern.
    */
   virtual void Initialize(cudaStream_t stream, const Problem &problem, int num_cols,
                           const std::vector<bool> &reorderable) = 0;
 
-  /** @brief Floats of the per-factor Jacobian buffer Assemble() reads. */
-  virtual size_t JacobianValuesSize() const = 0;
-
-  /**
-   * @brief The order in which the factors of residual batch `batch` are
-   * evaluated for Assemble() (device array of NumActiveFactors() factor
-   * indices: item t evaluates factor order[t]; FactorBatch::Evaluate's
-   * factor_ids), or nullptr for the natural order. Only for batches marked
-   * reorderable in Initialize().
-   */
-  virtual const int *EvaluationOrder(size_t /*batch*/) const { return nullptr; }
+  /** @brief The layout of the Jacobian buffer Assemble() reads (valid after Initialize()). */
+  virtual const JacobianLayout &Layout() const = 0;
 
   /**
    * @brief Builds H and b = -Jᵀr at the current states.
    *
    * @param stream CUDA stream.
    * @param problem The problem of Initialize().
-   * @param jacobians Per-item row-major Jacobian blocks (items in
-   *        EvaluationOrder()), residual batches concatenated in problem order.
-   *        Kept by pointer: must stay unchanged until the next Assemble().
+   * @param jacobians Per-factor row-major Jacobian blocks (Layout()), residual
+   *        batches concatenated in problem order. Kept by pointer: must stay
+   *        unchanged until the next Assemble().
    * @param residuals Residuals, laid out the same way; kept like `jacobians`.
    * @param[out] rhs b, one entry per free tangent column (unscaled, unmasked).
    * @param batches Residual batches to include (`(*batches)[i]` for batch i),
-   *        or nullptr for all; the others contribute nothing to H and b
-   *        (SequentialQuadraticMinimizer assembles its objective without the
-   *        constraint batches). Only the assembled normal equations accept a
-   *        subset; SchurSystem throws std::invalid_argument.
+   *        or nullptr for all; the others contribute nothing to H and b. Only
+   *        NormalEquations accepts a subset; SchurSystem throws
+   *        std::invalid_argument.
    */
   virtual void Assemble(cudaStream_t stream, const Problem &problem, const float *jacobians,
                         const float *residuals, dvector<float> &rhs,
                         const std::vector<bool> *batches = nullptr) = 0;
 
   /**
-   * @brief Declares an added term C = Σ JᵀJ over the residual batches with
-   * `batches[i]` true, from `jacobians` (laid out as in Assemble()): until
-   * ClearModifications(), Solve() works on S (H + C) S + diag(a) (masked). H
-   * itself is unchanged, so another call replaces C without a new Assemble()
-   * (SequentialQuadraticMinimizer: its constraint rows weighted by the
-   * interior point, once per interior-point iteration, on the objective's H
-   * assembled once per SQP iteration). Assembled immediately; `jacobians` is
-   * not kept.
+   * @brief Builds C = Σ JᵀJ over the residual batches with `batches[i]` true,
+   * from `jacobians` (laid out as in Assemble(); not kept). H is unchanged; a
+   * later call replaces C.
    *
-   * @throws std::logic_error from linear systems without the assembled H (SchurSystem).
+   * @throws std::logic_error from SchurSystem (it has no assembled H).
    */
-  virtual void SetAddedTerm(cudaStream_t stream, const float *jacobians,
-                            const std::vector<bool> &batches);
+  virtual void AssembleConstraintTerm(cudaStream_t stream, const float *jacobians,
+                                      const std::vector<bool> &batches);
 
   /**
-   * @brief y = H x with the H of the last Assemble() (undamped, unscaled, without
-   * the added term).
-   *
-   * @throws std::logic_error from linear systems without the assembled H (SchurSystem).
+   * @brief Factors N for `modifications` (see the class description).
+   * @return false on a detected failure (a singular N with safety checks on).
    */
-  virtual void MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
-                               dvector<float> &y) const;
-
-  /** @brief diag(H), unscaled and undamped, one entry per column. */
-  virtual void ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const = 0;
+  virtual bool Factorize(cudaStream_t stream, const SystemModifications &modifications) = 0;
 
   /**
-   * @brief Prepares the solver for this structure (symbolic factorization),
-   * with the system as currently modified. Called once per structure, after
-   * the first Assemble() and before the first Solve().
+   * @brief Solves N z = rhs with the factorization of the last Factorize();
+   * any number of times.
    *
    * @param stream CUDA stream.
-   * @param problem The problem of Initialize().
-   * @param rhs Right-hand side vector (sizes the solver's setup).
-   * @param step Solution vector (sizes the solver's setup; not written).
-   * @return false if the solver rejects the system.
-   */
-  virtual bool PrepareSolver(cudaStream_t stream, const Problem &problem, const dvector<float> &rhs,
-                             dvector<float> &step) = 0;
-
-  /**
-   * @brief Solves the modified system S H S z + diag(a) z = rhs (masked).
-   *
-   * @param stream CUDA stream.
-   * @param rhs Right-hand side, already scaled and masked by the caller.
-   * @param[out] step z, in scaled coordinates (the caller maps it back).
-   * @return false on a solver failure.
+   * @param rhs The right-hand side, already scaled and masked by the caller.
+   * @param[out] step z, in scaled coordinates (the caller maps it back: δ = S z).
+   * @return false on a detected failure.
    */
   virtual bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) = 0;
 
-  /**
-   * @brief Solve() for another right-hand side of the same system (no
-   * Assemble() or modification since the last Solve()), reusing its
-   * factorization where the solver keeps one
-   * (SparseLinearSolver::SolveFactored); otherwise a full Solve(), with the
-   * same result. The default is Solve().
-   */
-  virtual bool SolveAgain(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) {
-    return Solve(stream, rhs, step);
-  }
+  /** @brief y = H x with the H of the last Assemble() (undamped, unscaled, without C). */
+  virtual void MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
+                               dvector<float> &y) const = 0;
 
-  /**
-   * @brief out[p] = δᵀ H δ over the rows of subproblem p, with the undamped,
-   * unscaled H of the last Assemble() (the curvature term of the
-   * Levenberg-Marquardt model).
-   *
-   * @param stream CUDA stream.
-   * @param step δ, one entry per column, in physical coordinates.
-   * @param partition The subproblems.
-   * @param[out] out Device array of partition.NumProblems() floats.
-   */
-  virtual void StepCurvature(cudaStream_t stream, const dvector<float> &step,
-                             ProblemPartition &partition, float *out) const = 0;
-
-  /**
-   * @brief Column scale s, or nullptr for none. Not copied: the vector must
-   * stay alive, and is read by every later Solve().
-   */
-  void SetColumnScale(const dvector<float> *scale) { column_scale_ = scale; }
-
-  /**
-   * @brief Damping a added to the diagonal of the scaled system, or nullptr
-   * for none. Not copied, as SetColumnScale().
-   */
-  void SetDamping(const dvector<float> *damping) { damping_ = damping; }
-
-  /**
-   * @brief Mask m, or nullptr for none: the unknowns with m = 0 get a zero row
-   * and column and a unit diagonal, so their step is 0 (the caller zeroes
-   * their right-hand side). Not copied, as SetColumnScale().
-   */
-  void SetMask(const dvector<float> *mask) { mask_ = mask; }
-
-  /**
-   * @brief Rows whose step is needed, or nullptr for all: row r is needed
-   * when row_active[r] != 0. The minimizer declares, before each solve, the
-   * rows of the subproblems still iterating (a partitioned problem): the steps
-   * of the others are never taken, so the solver may skip their work, and
-   * their step entries are then unspecified. Not copied, as SetColumnScale().
-   * Not reset by ClearModifications(): it describes the subproblems, not the
-   * system. Implementations forward it to solvers that can skip work
-   * (SparseLinearSolver::SetRowActivity) and may ignore it otherwise.
-   */
-  void SetRowActivity(const dvector<int> *row_active) { row_active_ = row_active; }
-  /** @brief Clears the column scale, damping, mask and added term (a new linearization). */
-  void ClearModifications() {
-    column_scale_ = nullptr;
-    damping_ = nullptr;
-    mask_ = nullptr;
-    added_term_ = false;
-  }
-
-  /** @brief diag(S H S): the diagonal of the scaled, undamped system. */
-  void ExtractScaledHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const;
-
- protected:
-  /** @brief The declared column scale; nullptr for none. */
-  const dvector<float> *ColumnScale() const { return column_scale_; }
-  /** @brief The declared damping; nullptr for none. */
-  const dvector<float> *Damping() const { return damping_; }
-  /** @brief The declared mask; nullptr for none. */
-  const dvector<float> *Mask() const { return mask_; }
-  /** @brief The declared row activity (SetRowActivity()); nullptr: every row is needed. */
-  const dvector<int> *RowActivity() const { return row_active_; }
-  /** @brief Whether SetAddedTerm() declared a term since the last ClearModifications(). */
-  bool HasAddedTerm() const { return added_term_; }
-  /** @brief Marks the added term as declared (implementations of SetAddedTerm()). */
-  void MarkAddedTerm() { added_term_ = true; }
-
- private:
-  const dvector<float> *column_scale_ = nullptr;  ///< See SetColumnScale().
-  const dvector<float> *damping_ = nullptr;       ///< See SetDamping().
-  const dvector<float> *mask_ = nullptr;          ///< See SetMask().
-  const dvector<int> *row_active_ = nullptr;      ///< See SetRowActivity().
-  bool added_term_ = false;                       ///< See SetAddedTerm().
+  /** @brief diag(H), unscaled and undamped, one entry per column. */
+  virtual void HessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const = 0;
 };
 
 }  // namespace cunls

@@ -38,15 +38,23 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 - `interior_point_qp.h` (internal): `ConstraintRows` (constraint rows and bounded components as
   QP row pairs, natural factor order; A and c in its own buffers; products, Aᵀu, the weighted
   rows √W·a written into the constraint batches' Jacobian slots) and `InteriorPointQp` (batched
-  Mehrotra predictor-corrector on the problem's `LinearSystem`: the constraint rows are the added
-  term `SetAddedTerm`, bound rows and ε + λ the damping, H·d by `MultiplyHessian`, the corrector
-  by `SolveAgain`).
+  Mehrotra predictor-corrector on the problem's `LinearSystem`: the constraint rows are its
+  constraint term (`AssembleConstraintTerm`), bound rows and ε + λ the damping, H·d by
+  `MultiplyHessian`, one `Factorize` and two `Solve`s per iteration).
+- `linear_system.h`: `LinearSystem` (Initialize, Layout, Assemble, AssembleConstraintTerm,
+  Factorize, Solve, MultiplyHessian, HessianDiagonal). H is never modified: each `Factorize`
+  takes a `SystemModifications` (column scale S, damping d, mask m, row_active, constraint_term)
+  and factors the working matrix N = S (H + C) S + diag(d), masked by m (header comment and
+  `docs/sphinx/linear_solvers.rst`). The minimizers keep theirs in `MinimizerSystem::
+  modifications`: `BuildSystem` sets the scale, `UpdateSystem` (LM) the damping,
+  `restrict_system` (AL bounds) the mask, the loop the active rows.
 - `normal_equations.h`: `NormalEquations` owns H and its layout (BSR when tangent sizes share a
-  factor and the solver supports it, else CSR; chosen here only) and writes the working LHS
-  (scale, damping, mask, added term) into the solver's `MatrixStorage()` in one kernel. `Assemble`
-  takes an optional subset of residual batches; `SetAddedTerm` assembles a second value array
-  (JᵀJ of a subset) added to H until `ClearModifications`; `SolveAgain` reuses the last
-  factorization (`SparseLinearSolver::SolveFactored`) or refactors.
+  factor and the solver accepts it, else CSR; chosen here only) and writes N into the solver's
+  `MatrixStorage()` in one kernel. `Assemble` takes an optional subset of residual batches;
+  `AssembleConstraintTerm` assembles C (JᵀJ of another subset) into a second value array.
+- `schur_system.h`: `SchurSystem` eliminates the landmarks; `Factorize` only stores the
+  modifications, each `Solve` forms the reduced system of N with its right-hand side, writes it
+  into the solver's storage, factors and solves (no constraint term).
 - `hessian_structure.h` (GPU sparsity), `block_hessian_assembler.h` (one kernel for H and rhs),
   `bsr_matrix.h`, `sparse_matrix.h` (CSR diagonal positions / extraction, SpMV, element-wise
   ops), `minimizer_state.h` (snapshots).
@@ -62,7 +70,7 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
    `FinishTermination` counts them in the final synchronization (none in real time).
 3. With `max_line_search_steps > 0` a non-decreasing step is halved along its direction.
 4. Stopped subproblems take no step and no factorization work: the loop declares the active rows
-   (`ActiveRows` -> `SparseLinearSolver::SetRowActivity`) and BlockSparseCholesky skips the rest.
+   (`ActiveRows` -> `SystemModifications::row_active`) and BlockSparseCholesky skips the rest.
 
 ## Invariants
 
@@ -75,7 +83,7 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   iteration); every buffer is sized by the setup (`SetUp` also creates the added term once), so a
   real-time call after `Initialize` is capturable; constraint values, Jacobians and multipliers
   are in natural factor order (the weighted slots are mapped through
-  `LinearSystem::EvaluationOrder`). Per-subproblem sums use warp-aggregated float atomics, like
+  `JacobianLayout::evaluation_order`). Per-subproblem sums use warp-aggregated float atomics, like
   the Hessian assembly: results are not bit-reproducible run to run (neither are GN / LM).
 - RANSAC uses only `FactorBatch::Evaluate` and `StateBatch::Plus` through their item
   (`factor_ids`) and replica (`num_replicas`) parameters, which every batch must honor. Each

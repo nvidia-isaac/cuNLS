@@ -61,111 +61,91 @@ __global__ void DenseSlotsBSRKernel(const int *__restrict__ row_offsets,
 
 }  // namespace
 
-bool DenseLinearSolverBase::InitializeCommon(cudaStream_t stream, size_t num_rows,
-                                             const dvector<float> &rhs,
-                                             const dvector<float> &result) {
-  if (num_rows != rhs.size()) {
-    LogError("LHS size: {} does not match RHS size: {}", num_rows, rhs.size());
+bool DenseLinearSolverBase::Analyze(cudaStream_t stream, const Problem & /*problem*/,
+                                    const SparsityPattern &pattern) {
+  if ((pattern.csr == nullptr) == (pattern.bsr == nullptr)) {
+    LogError("Dense solver: Analyze needs exactly one of a CSR and a BSR pattern");
     return false;
   }
-  if (num_rows != result.size()) {
-    LogError("LHS size: {} does not match result size: {}", num_rows, result.size());
-    return false;
+  const int n =
+      pattern.csr != nullptr ? static_cast<int>(pattern.csr->NumRows()) : pattern.bsr->NumRows();
+  num_rows_ = static_cast<size_t>(n);
+  if (dense_matrix_.size() != num_rows_ * num_rows_) {
+    dense_matrix_.resize(num_rows_ * num_rows_);
   }
-  const size_t matrix_elements = num_rows * num_rows;
-  if (dense_matrix_.size() != matrix_elements) {
-    dense_matrix_.resize(matrix_elements);
-  }
-  EnsureBuffersSize(stream, num_rows);
-  return true;
-}
-
-bool DenseLinearSolverBase::Initialize(cudaStream_t stream, const Problem & /*problem*/,
-                                       const CSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-                                       dvector<float> &result) {
-  if (!InitializeCommon(stream, spd_matrix.NumRows(), rhs, result)) return false;
+  EnsureBuffersSize(stream, num_rows_);
   // The storage map: entry (row, col) of the pattern is dense element row * n + col.
-  const int n = static_cast<int>(spd_matrix.NumRows());
-  const size_t nnz = spd_matrix.NumNonZeros();
   wide_slots_ = static_cast<size_t>(n) * n > static_cast<size_t>(INT32_MAX);
-  constexpr int kWarpsPerBlock = kScatterThreads / kWarpSize;
-  const int blocks = (n + kWarpsPerBlock - 1) / kWarpsPerBlock;
-  if (wide_slots_) {
-    entry_slot64_.resize(nnz);
-    if (n > 0) {
-      DenseSlotsCSRKernel<int64_t><<<blocks, kScatterThreads, 0, stream>>>(
-          spd_matrix.row_offsets.data(), spd_matrix.col_ids.data(), n, entry_slot64_.data());
+  if (pattern.csr != nullptr) {
+    const CSRSparseMatrix &csr = *pattern.csr;
+    const size_t nnz = csr.NumNonZeros();
+    constexpr int kWarpsPerBlock = kScatterThreads / kWarpSize;
+    const int blocks = (n + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    if (wide_slots_) {
+      entry_slot64_.resize(nnz);
+      if (n > 0) {
+        DenseSlotsCSRKernel<int64_t><<<blocks, kScatterThreads, 0, stream>>>(
+            csr.row_offsets.data(), csr.col_ids.data(), n, entry_slot64_.data());
+      }
+    } else {
+      entry_slot_.resize(nnz);
+      if (n > 0) {
+        DenseSlotsCSRKernel<int><<<blocks, kScatterThreads, 0, stream>>>(
+            csr.row_offsets.data(), csr.col_ids.data(), n, entry_slot_.data());
+      }
     }
   } else {
-    entry_slot_.resize(nnz);
-    if (n > 0) {
-      DenseSlotsCSRKernel<int><<<blocks, kScatterThreads, 0, stream>>>(
-          spd_matrix.row_offsets.data(), spd_matrix.col_ids.data(), n, entry_slot_.data());
+    const BSRSparseMatrix &bsr = *pattern.bsr;
+    const size_t num_values = bsr.values.size();
+    if (wide_slots_) {
+      entry_slot64_.resize(num_values);
+      if (bsr.num_block_rows > 0) {
+        DenseSlotsBSRKernel<int64_t><<<bsr.num_block_rows, kScatterThreads, 0, stream>>>(
+            bsr.row_offsets.data(), bsr.col_ids.data(), bsr.block_size, n, entry_slot64_.data());
+      }
+    } else {
+      entry_slot_.resize(num_values);
+      if (bsr.num_block_rows > 0) {
+        DenseSlotsBSRKernel<int><<<bsr.num_block_rows, kScatterThreads, 0, stream>>>(
+            bsr.row_offsets.data(), bsr.col_ids.data(), bsr.block_size, n, entry_slot_.data());
+      }
     }
   }
   THROW_ON_CUDA_ERROR(cudaGetLastError());
   return true;
 }
 
-bool DenseLinearSolverBase::Initialize(cudaStream_t stream, const Problem & /*problem*/,
-                                       const BSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-                                       dvector<float> &result) {
-  if (!InitializeCommon(stream, static_cast<size_t>(spd_matrix.NumRows()), rhs, result)) {
-    return false;
+SolverMatrixStorage DenseLinearSolverBase::MatrixStorage(cudaStream_t stream) {
+  if (dense_matrix_.size() > 0) {
+    THROW_ON_CUDA_ERROR(
+        cudaMemsetAsync(dense_matrix_.data(), 0, dense_matrix_.size() * sizeof(float), stream));
   }
-  const int n = spd_matrix.NumRows();
-  const size_t num_values = spd_matrix.values.size();
-  wide_slots_ = static_cast<size_t>(n) * n > static_cast<size_t>(INT32_MAX);
   if (wide_slots_) {
-    entry_slot64_.resize(num_values);
-    if (spd_matrix.num_block_rows > 0) {
-      DenseSlotsBSRKernel<int64_t><<<spd_matrix.num_block_rows, kScatterThreads, 0, stream>>>(
-          spd_matrix.row_offsets.data(), spd_matrix.col_ids.data(), spd_matrix.block_size, n,
-          entry_slot64_.data());
-    }
-  } else {
-    entry_slot_.resize(num_values);
-    if (spd_matrix.num_block_rows > 0) {
-      DenseSlotsBSRKernel<int><<<spd_matrix.num_block_rows, kScatterThreads, 0, stream>>>(
-          spd_matrix.row_offsets.data(), spd_matrix.col_ids.data(), spd_matrix.block_size, n,
-          entry_slot_.data());
-    }
+    return {dense_matrix_.data(), nullptr, entry_slot64_.data()};
   }
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-  return true;
-}
-
-SolverMatrixStorage DenseLinearSolverBase::MatrixStorage() {
-  if (wide_slots_) return {dense_matrix_.data(), nullptr, entry_slot64_.data()};
   return {dense_matrix_.data(), entry_slot_.data(), nullptr};
 }
 
-void DenseLinearSolverBase::ClearMatrixStorage(cudaStream_t stream) {
-  if (dense_matrix_.size() == 0) return;
-  THROW_ON_CUDA_ERROR(
-      cudaMemsetAsync(dense_matrix_.data(), 0, dense_matrix_.size() * sizeof(float), stream));
+bool DenseLinearSolverBase::Factorize(cudaStream_t stream, const int * /*row_active*/) {
+  if (num_rows_ == 0) {
+    return true;
+  }
+  return Factor(stream, static_cast<int>(num_rows_));
 }
 
-bool DenseLinearSolverBase::SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                                              dvector<float> &result) {
-  const size_t num_rows = rhs.size();
-  if (num_rows * num_rows != dense_matrix_.size() || result.size() != num_rows) {
-    LogError("Dense solver: rhs / result size does not match the system it was initialized for");
+bool DenseLinearSolverBase::Solve(cudaStream_t stream, const dvector<float> &rhs,
+                                  dvector<float> &x) {
+  if (rhs.size() != num_rows_ || x.size() != num_rows_) {
+    LogError(
+        "Dense solver: rhs / x size does not match the system it was analyzed for (got {} / "
+        "{}, expected {})",
+        rhs.size(), x.size(), num_rows_);
     return false;
   }
-  if (num_rows == 0) return true;
-  return FactorizeAndSolve(stream, static_cast<int>(num_rows), rhs, result);
-}
-
-bool DenseLinearSolverBase::SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
-                                          dvector<float> &result) {
-  const size_t num_rows = rhs.size();
-  if (num_rows * num_rows != dense_matrix_.size() || result.size() != num_rows) {
-    LogError("Dense solver: rhs / result size does not match the system it was initialized for");
-    return false;
+  if (num_rows_ == 0) {
+    return true;
   }
-  if (num_rows == 0) return true;
-  return SolveWithFactors(stream, static_cast<int>(num_rows), rhs, result);
+  return SolveWithFactors(stream, static_cast<int>(num_rows_), rhs, x);
 }
 
 }  // namespace cunls

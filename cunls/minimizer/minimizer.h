@@ -387,14 +387,15 @@ struct InnerSolve {
   /// (otherwise a problem with either is rejected).
   bool constraints_managed = false;
   /// Removes unknowns from the linear system: declares the mask that holds
-  /// them (LinearSystem::SetMask) and zeroes their right-hand side entries,
+  /// them (SystemModifications::mask) and zeroes their right-hand side entries,
   /// so their step is exactly 0. Called every iteration once the system is built (and
   /// updated by the subclass) with `step` null, before the solve; then after
   /// each solve with the solved `step`: returning true asks for another solve
   /// (it removed more unknowns), false keeps the step. `state` holds the
   /// current states. Empty: nothing is removed.
-  std::function<bool(cudaStream_t stream, const MinimizerState &state, LinearSystem &system,
-                     dvector<float> &rhs, const dvector<float> *step)>
+  std::function<bool(cudaStream_t stream, const MinimizerState &state,
+                     SystemModifications &modifications, dvector<float> &rhs,
+                     const dvector<float> *step)>
       restrict_system;
   /// Device array of Problem::NumProblems() ints, written: nonzero where a
   /// subproblem stopped at an iteration cap (max_num_iterations, or its own
@@ -443,8 +444,12 @@ struct MinimizerSystem {
   dvector<float> column_scale;                  ///< S of ColumnScaling::HessianDiagonal.
   dvector<float> step;                          ///< The step δ, one entry per free column.
   /// Per free column: nonzero while its subproblem iterates (partitioned
-  /// problems; LinearSystem::SetRowActivity).
+  /// problems; SystemModifications::row_active).
   dvector<int> row_active;
+  /// What the next solve changes in H: the column scale (BuildSystem()), the
+  /// subclass's damping (UpdateSystem), the caller's mask (restrict_system)
+  /// and the active rows; LinearSystem::Factorize() reads it.
+  SystemModifications modifications;
 };
 
 /** @brief Scratch buffers and read-back slots. */
@@ -453,7 +458,7 @@ struct MinimizerScratch {
   dvector<float> d_scalars;              ///< Device scalars: totals and read-back slots.
   PinnedVector<float> h_scalars;         ///< Host mirror of d_scalars.
   dvector<float> d_partials;             ///< Reduction partials.
-  dvector<float *> item_state_pointers;  ///< State pointers in LinearSystem::EvaluationOrder().
+  dvector<float *> item_state_pointers;  ///< State pointers in JacobianLayout::evaluation_order.
   dvector<unsigned int> d_termination_counts;       ///< Subproblems per TerminationReason.
   PinnedVector<unsigned int> h_termination_counts;  ///< Host mirror of d_termination_counts.
 };
@@ -616,15 +621,18 @@ class Minimizer {
    *
    * Called once per iteration, after the Gauss-Newton system for the current
    * states has been assembled into `system`. Gauss-Newton leaves it as is;
-   * Levenberg-Marquardt declares its damping (LinearSystem::SetDamping).
+   * Levenberg-Marquardt declares its damping (SystemModifications::damping).
    *
    * @param stream CUDA stream; enqueue only, do not synchronize.
    * @param iteration 0 on the first iteration of this Minimize() call.
-   * @param system The linear system; its damping may be declared.
+   * @param system The assembled linear system (H and its diagonal); read only.
+   * @param modifications The modifications of the coming solve: its column
+   *        scale is set; the subclass may set the damping.
    * @param partition Subproblems, with the outcome of the previous
    *        iteration's steps (ProblemPartition::Outcome); read only.
    */
-  virtual void UpdateSystem(cudaStream_t stream, size_t iteration, LinearSystem &system,
+  virtual void UpdateSystem(cudaStream_t stream, size_t iteration, const LinearSystem &system,
+                            SystemModifications &modifications,
                             const ProblemPartition &partition) = 0;
 
   /**

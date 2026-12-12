@@ -202,7 +202,7 @@ void BatchMatchesIndividualSolves(Kind kind, SparseLinearSolverType solver) {
 class ProblemPartitionTest : public ::testing::TestWithParam<Kind> {};
 
 // Also with BlockSparseCholesky, which skips the panels of the subproblems
-// that stopped iterating (LinearSystem::SetRowActivity): the subproblems start
+// that stopped iterating (SystemModifications::row_active): the subproblems start
 // at different distances, so they finish at different iterations.
 TEST_P(ProblemPartitionTest, BatchMatchesIndividualSolves) {
   for (auto solver :

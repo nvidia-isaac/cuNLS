@@ -295,10 +295,11 @@ bounds. Each iteration, for every subproblem:
    by a Mehrotra predictor-corrector interior point. Its normal equations
    :math:`H + \lambda I + A^\top Q^{-1} A` go through the problem's own linear
    solver (``base_options.sparse_linear_solver_type``): the constraint rows
-   are added to the objective's :math:`H` in every interior-point iteration,
-   the bound rows land on the diagonal, and the predictor's factorization is
-   reused for the corrector where the solver keeps it (cuDSS, the dense
-   solvers, ``BlockTridiagonal``). Constraint rows are **elastic**: violating
+   are the constraint term :math:`C` of the
+   :ref:`working matrix <linear-system-working-matrix>`, assembled in every
+   interior-point iteration beside the objective's :math:`H`, the bound rows
+   land on the diagonal, and the predictor and the corrector solve with one
+   factorization. Constraint rows are **elastic**: violating
    a linearized row costs ``elastic_penalty`` per unit, so the QP has a
    solution even where the linearization has no feasible step; bounds are
    hard;

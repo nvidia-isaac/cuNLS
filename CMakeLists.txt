@@ -202,6 +202,7 @@ if(BUILD_TESTING)
     nls_tests
     tests/utils.cpp
     tests/bsr_expansion.cu
+    tests/solver_matrix.cu
     tests/factor_batch_test.cpp
     tests/problem_test.cpp
     tests/termination_test.cpp

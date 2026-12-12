@@ -20,7 +20,7 @@
  * @brief Expands a block Hessian into scalar CSR, for tests only.
  *
  * cuNLS never needs this: a solver that cannot read tiles reports
- * SupportsBlockStorage() == false and is handed scalar CSR directly, so no
+ * AcceptsBlockPattern() == false and is handed scalar CSR directly, so no
  * conversion happens on any path. It lives here rather than in the library
  * because its only purpose is to make the two storage layouts directly
  * comparable in the equivalence tests.

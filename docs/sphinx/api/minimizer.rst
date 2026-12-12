@@ -1185,8 +1185,9 @@ More robust than Gauss-Newton when the initial guess is far from the solution.
 **Purpose:** Sequential quadratic programming over the constraint batches
 (:code:`ConstraintFactorBatchBase`, read through :code:`EvaluateConstraint`)
 and the box bounds of the states: per iteration a batched interior-point QP
-on the problem's own :code:`LinearSystem` (:code:`SetAddedTerm`,
-:code:`SolveAgain`), an :math:`\ell_1` merit line search and per-subproblem
+on the problem's own :code:`LinearSystem` (the constraint rows as its
+constraint term, see :ref:`linear-system-working-matrix`; one factorization
+for the predictor and the corrector), an :math:`\ell_1` merit line search and per-subproblem
 control on the device (header
 :code:`cunls/minimizer/sequential_quadratic_minimizer.h`). See :ref:`sqp`.
 
@@ -1570,7 +1571,7 @@ The layout is chosen automatically, with no user-facing switch. Block storage
 requires a tile edge dividing every state's tangent dimension (the gcd of
 the tangent sizes; see :code:`ChooseHessianBlockSize` in
 ``cunls/minimizer/bsr_matrix.h``) **and** a solver that reports
-:code:`SparseLinearSolver::SupportsBlockStorage`. When either does not hold —
+:code:`SparseLinearSolver::AcceptsBlockPattern`. When either does not hold —
 a gcd of one, or a backend such as cuDSS that needs CSR anyway — the minimizer
 falls back to scalar CSR with no behavioural change. No conversion is ever
 performed on the solver path; the fallback is assembled natively in CSR.

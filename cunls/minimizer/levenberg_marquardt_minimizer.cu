@@ -23,6 +23,7 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/sparse_matrix.h"
 
 namespace cunls {
 namespace {
@@ -179,7 +180,8 @@ LevenbergMarquardtMinimizer::LevenbergMarquardtMinimizer(
     : Minimizer(BaseOptions(options)), options_(options) {}
 
 void LevenbergMarquardtMinimizer::UpdateSystem(cudaStream_t stream, size_t iteration,
-                                               LinearSystem &system,
+                                               const LinearSystem &system,
+                                               SystemModifications &modifications,
                                                const ProblemPartition &partition) {
   const size_t num_problems = partition.NumProblems();
   const bool first = iteration == 0;
@@ -189,13 +191,19 @@ void LevenbergMarquardtMinimizer::UpdateSystem(cudaStream_t stream, size_t itera
     quality_.resize(num_problems);
     diag_weight_.resize(num_problems);
     matrix_weight_.resize(num_problems);
-    if (Options().column_scaling != ColumnScaling::None) {
-      system.ExtractHessianDiagonal(stream, unscaled_diagonal_);
+    step_product_.resize(partition.NumRows());
+    if (modifications.column_scale != nullptr) {
+      unscaled_diagonal_.resize(partition.NumRows());
     }
   }
   // The damping λ_p max(diag(S H S), min_diagonal) of the rows of subproblem
   // p, with λ updated in the same pass.
-  system.ExtractScaledHessianDiagonal(stream, scaled_diagonal_);
+  system.HessianDiagonal(stream, scaled_diagonal_);
+  if (modifications.column_scale != nullptr) {
+    const float *s = modifications.column_scale->data();
+    ElementwiseMultiplyInPlace(stream, scaled_diagonal_.data(), s, scaled_diagonal_.size());
+    ElementwiseMultiplyInPlace(stream, scaled_diagonal_.data(), s, scaled_diagonal_.size());
+  }
   damping_.resize(scaled_diagonal_.size());
   const size_t n = std::max(scaled_diagonal_.size(), num_problems);
   damping_kernel<<<Blocks(n), kThreads, 0, stream>>>(
@@ -207,7 +215,7 @@ void LevenbergMarquardtMinimizer::UpdateSystem(cudaStream_t stream, size_t itera
       next_lambda_.data(), scaled_diagonal_.data(), damping_.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
   std::swap(lambda_, next_lambda_);
-  system.SetDamping(&damping_);
+  modifications.damping = &damping_;
 }
 
 void LevenbergMarquardtMinimizer::ClassifySteps(cudaStream_t stream, const LinearSystem &system,
@@ -222,11 +230,12 @@ void LevenbergMarquardtMinimizer::ClassifySteps(cudaStream_t stream, const Linea
   // whose step is zero.
   const dvector<float> *hessian_diagonal = &scaled_diagonal_;
   if (Options().column_scaling != ColumnScaling::None) {
-    system.ExtractHessianDiagonal(stream, unscaled_diagonal_);
+    system.HessianDiagonal(stream, unscaled_diagonal_);
     hessian_diagonal = &unscaled_diagonal_;
   }
   partition.SumRows(stream, step.data(), nullptr, hessian_diagonal->data(), diag_weight_.data());
-  system.StepCurvature(stream, step, partition, matrix_weight_.data());
+  system.MultiplyHessian(stream, step, step_product_);
+  partition.SumRows(stream, step.data(), step_product_.data(), nullptr, matrix_weight_.data());
   const MinimizerOptions &base = Options();
   classify_kernel<<<Blocks(n), kThreads, 0, stream>>>(
       n, partition.Cost(), partition.NewCost(), partition.StepSquared(), diag_weight_.data(),

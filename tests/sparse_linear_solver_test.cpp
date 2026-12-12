@@ -27,9 +27,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +40,7 @@
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
 #include "cunls/minimizer/problem.h"
+#include "tests/solver_matrix.h"
 #include "tests/utils.h"
 
 namespace cunls {
@@ -185,14 +188,14 @@ TEST(SparseLinearSolverTest, Solve) {
     cuDSSLinearSolver solver(cudss_solver_options);
     {
       profiler::ScopedRange range("Warm up");
-      solver.Initialize(stream.GetStream(), Problem(), input_matrix, rhs, result);
-      solver.Solve(stream.GetStream(), input_matrix, rhs, result);
+      test_utils::Analyze(stream.GetStream(), solver, Problem(), input_matrix);
+      test_utils::SolveMatrix(stream.GetStream(), solver, input_matrix, rhs, result);
       THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     }
 
     {
       profiler::ScopedRange range("Solve");
-      solver.Solve(stream.GetStream(), input_matrix, rhs, result);
+      test_utils::SolveMatrix(stream.GetStream(), solver, input_matrix, rhs, result);
       THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     }
   }
@@ -306,8 +309,8 @@ TEST(SparseLinearSolverTest, BlockSparsePCGSolve) {
   opts.relative_tolerance = 1e-5f;
   opts.max_iterations = 500;
   BlockSparsePCGSolver solver(opts);
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), mat, rhs, result));
-  ASSERT_TRUE(solver.Solve(stream.GetStream(), mat, rhs, result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), mat));
+  ASSERT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, mat, rhs, result));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
 
   std::vector<float> x(matrix_size);
@@ -327,5 +330,82 @@ TEST(SparseLinearSolverTest, BlockSparsePCGSolve) {
   EXPECT_GT(solver.LastIterations(), 0);
   EXPECT_LE(solver.LastIterations(), opts.max_iterations);
 }
+
+/** Every backend but BlockTridiagonal (which needs stages): one Factorize(), several Solve(). */
+class RepeatedSolveTest : public ::testing::TestWithParam<SparseLinearSolverType> {};
+
+TEST_P(RepeatedSolveTest, SolvesSeveralRightHandSidesWithOneFactorization) {
+  // Symmetric, diagonally dominant band of half-width 4 (block size 3 divides n).
+  constexpr int n = 60, band = 4;
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<float> u(-1.f, 1.f);
+  std::vector<float> dense(n * n, 0.f);
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j <= std::min(n - 1, i + band); ++j) {
+      dense[i * n + j] = dense[j * n + i] = u(rng);
+    }
+  }
+  for (int i = 0; i < n; ++i) dense[i * n + i] = 2.f * band + 1.f + std::fabs(u(rng));
+  std::vector<int> row_ptr{0}, col_idx;
+  std::vector<float> values;
+  for (int i = 0; i < n; ++i) {
+    for (int j = std::max(0, i - band); j <= std::min(n - 1, i + band); ++j) {
+      col_idx.push_back(j);
+      values.push_back(dense[i * n + j]);
+    }
+    row_ptr.push_back(static_cast<int>(col_idx.size()));
+  }
+  CSRSparseMatrix matrix;
+  test_utils::CreateCSRSparseMatrix(row_ptr, col_idx, values, matrix);
+
+  SparseLinearSolverConfig config;
+  config.block_sparse_pcg_options.block_size = 3;
+  config.block_sparse_pcg_options.relative_tolerance = 1e-6f;
+  config.block_sparse_pcg_options.max_iterations = 200;
+  SparseLinearSolverPtr solver = CreateSparseLinearSolver(GetParam(), config);
+  CudaStream stream;
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), *solver, Problem(), matrix));
+  test_utils::WriteMatrix(stream.GetStream(), *solver, matrix);
+  ASSERT_TRUE(solver->Factorize(stream.GetStream(), nullptr));
+  for (int k = 0; k < 3; ++k) {
+    std::vector<float> b(n);
+    for (float &v : b) v = u(rng);
+    dvector<float> rhs(b), x(n);
+    ASSERT_TRUE(solver->Solve(stream.GetStream(), rhs, x)) << "solve " << k;
+    std::vector<float> host(n);
+    x.CopyToHost(host.data(), n);
+    double num = 0.0, den = 0.0;
+    for (int i = 0; i < n; ++i) {
+      double r = -b[i];
+      for (int j = 0; j < n; ++j) r += static_cast<double>(dense[i * n + j]) * host[j];
+      num += r * r;
+      den += static_cast<double>(b[i]) * b[i];
+    }
+    EXPECT_LT(std::sqrt(num / den), 1e-5) << "solve " << k;  // NaN fails
+  }
+}
+
+/** The backends of RepeatedSolveTest (cuDSS only when built in). */
+std::vector<SparseLinearSolverType> RepeatedSolveBackends() {
+  std::vector<SparseLinearSolverType> types = {
+      SparseLinearSolverType::DenseLDLT, SparseLinearSolverType::DenseCholesky,
+      SparseLinearSolverType::DenseQR, SparseLinearSolverType::BlockSparsePCG,
+      SparseLinearSolverType::BlockSparseCholesky};
+#ifdef CUNLS_ENABLE_CUDSS
+  types.push_back(SparseLinearSolverType::cuDSS);
+#endif
+  return types;
+}
+
+/** The test name of a backend. */
+std::string BackendName(const ::testing::TestParamInfo<SparseLinearSolverType> &info) {
+  static const char *const kNames[] = {
+      "cuDSS",          "DenseLDLT",        "DenseCholesky",      "DenseQR",
+      "BlockSparsePCG", "BlockTridiagonal", "BlockSparseCholesky"};
+  return kNames[static_cast<int>(info.param)];
+}
+
+INSTANTIATE_TEST_SUITE_P(Backends, RepeatedSolveTest, ::testing::ValuesIn(RepeatedSolveBackends()),
+                         BackendName);
 
 }  // namespace cunls

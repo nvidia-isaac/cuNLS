@@ -44,6 +44,7 @@
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
 #include "cunls/minimizer/problem.h"
+#include "tests/solver_matrix.h"
 #include "tests/utils.h"
 
 namespace cunls {
@@ -607,12 +608,12 @@ TEST(StreamBoundHandleTest, CudssSolverSolvesOnAnotherStream) {
     CudaStream b;
     SparseLinearSolverPtr solver =
         CreateSparseLinearSolver(SparseLinearSolverType::cuDSS, SparseLinearSolverConfig{});
-    ASSERT_TRUE(solver->Initialize(a.GetStream(), Problem(), matrix, rhs, result));
+    ASSERT_TRUE(test_utils::Analyze(a.GetStream(), *solver, Problem(), matrix));
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(a.GetStream()));
     for (CudaStream *stream : {&b, &a}) {
       THROW_ON_CUDA_ERROR(
           cudaMemsetAsync(result.data(), 0, n * sizeof(float), stream->GetStream()));
-      ASSERT_TRUE(solver->Solve(stream->GetStream(), matrix, rhs, result));
+      ASSERT_TRUE(test_utils::SolveMatrix(stream->GetStream(), *solver, matrix, rhs, result));
       THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream->GetStream()));
       std::vector<float> x(n);
       result.CopyToHost(x.data(), n);

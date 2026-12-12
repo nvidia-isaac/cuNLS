@@ -124,14 +124,12 @@ class SchurSystem : public LinearSystem {
   void Initialize(cudaStream_t stream, const Problem &problem, int num_cols,
                   const std::vector<bool> &reorderable) override;
 
-  size_t JacobianValuesSize() const override { return structure_.JacobianValuesSize(); }
-
   /**
-   * @brief For a reorderable batch with landmark factors: its landmark
-   * factors in the pose-major order of their pairs (then its other factors),
-   * so the pair passes stream the Jacobians.
+   * @brief The Jacobian buffer; a reorderable batch with landmark factors is
+   * evaluated with its landmark factors in the pose-major order of their pairs
+   * (then its other factors), so the pair passes stream the Jacobians.
    */
-  const int *EvaluationOrder(size_t batch) const override;
+  const JacobianLayout &Layout() const override { return layout_; }
 
   /** @brief rhs = -Jᵀr, diag(H) and the landmark blocks D, one pass over the factors. */
   /** @copydoc LinearSystem::Assemble; `batches` must be nullptr (throws otherwise). */
@@ -139,18 +137,29 @@ class SchurSystem : public LinearSystem {
                 const float *residuals, dvector<float> &rhs,
                 const std::vector<bool> *batches = nullptr) override;
 
-  void ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const override;
+  /** @copydoc LinearSystem::HessianDiagonal */
+  void HessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const override;
 
-  /** @brief Forms S and runs the backend's symbolic setup on it. */
-  bool PrepareSolver(cudaStream_t stream, const Problem &problem, const dvector<float> &rhs,
-                     dvector<float> &step) override;
+  /**
+   * @brief Keeps the modifications (S, d, m; the needed rows and the
+   * constraint term are not used). The elimination forms S's reduced matrix
+   * together with its right-hand side, so the next Solve() forms and factors
+   * it.
+   */
+  bool Factorize(cudaStream_t stream, const SystemModifications &modifications) override;
 
-  /** @brief Eliminates, solves S x_r = g and back-substitutes the landmarks. */
+  /**
+   * @brief Eliminates the landmarks (the reduced matrix with the
+   * modifications of the last Factorize(), and g from `rhs`), writes the
+   * reduced matrix into the solver's storage, factors it, solves S x_r = g and
+   * back-substitutes the landmarks. Every call forms and factors the reduced
+   * system again (same matrix: same result).
+   */
   bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) override;
 
-  /** @brief δᵀHδ per subproblem as Σ over factors of ‖J_f δ_f‖². */
-  void StepCurvature(cudaStream_t stream, const dvector<float> &step, ProblemPartition &partition,
-                     float *out) const override;
+  /** @brief y = Σ over factors of J_fᵀ (J_f x): H x without forming H. */
+  void MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
+                       dvector<float> &y) const override;
 
  private:
   /// Temporaries shared by the setup phases (defined in the implementation).
@@ -173,7 +182,7 @@ class SchurSystem : public LinearSystem {
   /** @brief The per-solve buffers. */
   void AllocateNumericBuffers(cudaStream_t stream, const SetupScratch &scratch);
 
-  /** @brief Builds S and g from the current Jacobians and declared modifications. */
+  /** @brief Builds S and g from the current Jacobians and the modifications of Factorize(). */
   void FormReducedSystem(cudaStream_t stream, const dvector<float> &rhs);
 
   /** @brief Per residual batch and per factor: where its Jacobians, slots and landmark are. */
@@ -235,6 +244,8 @@ class SchurSystem : public LinearSystem {
 
   SparseLinearSolverPtr solver_;       ///< Solver of the reduced system.
   bool check_failures_ = false;        ///< See the constructor.
+  SystemModifications modifications_;  ///< Of the last Factorize().
+  JacobianLayout layout_;              ///< Layout() (Initialize()).
   HessianStructureBuilder structure_;  ///< Layout and per-(factor, slot) columns.
 
   int num_cols_ = 0;           ///< Free columns of the full system.
@@ -254,8 +265,7 @@ class SchurSystem : public LinearSystem {
   CSRSparseMatrix reduced_;           ///< S, full scalar CSR, for the solver.
   dvector<float> reduced_rhs_;        ///< g.
   dvector<float> reduced_step_;       ///< x_r.
-  mutable dvector<float> factor_curvature_;  ///< Per factor ‖J_f δ_f‖² (StepCurvature()).
-  dvector<int> failure_;                     ///< Nonzero: a landmark block failed to factor.
+  dvector<int> failure_;              ///< Nonzero: a landmark block failed to factor.
 };
 
 }  // namespace cunls

@@ -209,7 +209,7 @@ class ProblemPartition {
   /**
    * @brief row_active[r] = Active()[subproblem of row r] for every row of the
    * reduced system (NumRows() ints): the rows whose step is still needed
-   * (LinearSystem::SetRowActivity). Only with a partition (NumProblems() > 1).
+   * (SystemModifications::row_active). Only with a partition (NumProblems() > 1).
    */
   void ActiveRows(cudaStream_t stream, int *row_active) const;
 

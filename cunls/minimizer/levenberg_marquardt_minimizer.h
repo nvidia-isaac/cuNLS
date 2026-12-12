@@ -187,11 +187,11 @@ class LevenbergMarquardtMinimizer : public Minimizer {
    * @brief Sets every subproblem's λ to initial_lambda on iteration 0, and
    * otherwise updates it from the outcome of the previous step (see the class
    * comment); then declares the damping λ_p max(diag(S H S), min_diagonal)
-   * of the rows of subproblem p (LinearSystem::SetDamping; S the column
+   * of the rows of subproblem p (SystemModifications::damping; S the column
    * scale).
    */
-  void UpdateSystem(cudaStream_t stream, size_t iteration, LinearSystem &system,
-                    const ProblemPartition &partition) override;
+  void UpdateSystem(cudaStream_t stream, size_t iteration, const LinearSystem &system,
+                    SystemModifications &modifications, const ProblemPartition &partition) override;
 
   /** @brief A failed solve is a rejected step: λ grows until the system factors. */
   bool RejectsFailedSolves() const override { return true; }
@@ -213,6 +213,8 @@ class LevenbergMarquardtMinimizer : public Minimizer {
   dvector<float> unscaled_diagonal_;
   /// Per row: λ max(diag(S H S), min_diagonal), declared to the system by pointer.
   dvector<float> damping_;
+  /// Per row: H δ of the classified step (ClassifySteps(), for δᵀ H δ).
+  dvector<float> step_product_;
 };
 
 }  // namespace cunls

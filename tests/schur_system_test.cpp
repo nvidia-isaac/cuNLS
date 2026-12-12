@@ -346,7 +346,8 @@ class SchurSystemTest : public ::testing::TestWithParam<std::tuple<Variant, Colu
 
 /**
  * Same rhs, Hessian diagonal and damped (and masked) step as the assembled
- * system, and the same step curvature.
+ * system (also from a second Solve() with the same factorization), and the
+ * same H x.
  */
 TEST_P(SchurSystemTest, MatchesAssembledSystem) {
   const auto [variant, scaling] = GetParam();
@@ -363,10 +364,15 @@ TEST_P(SchurSystemTest, MatchesAssembledSystem) {
   ASSERT_EQ(n, bundle.NumColumns());
   EXPECT_LT(RelativeError(ToHost(schur.system.rhs), ToHost(assembled.system.rhs)), 1e-5);
   dvector<float> diagonal_a, diagonal_s;
-  assembled.system.linear_system->ExtractScaledHessianDiagonal(stream, diagonal_a);
-  schur.system.linear_system->ExtractScaledHessianDiagonal(stream, diagonal_s);
-  const std::vector<float> diagonal = ToHost(diagonal_a);
+  assembled.system.linear_system->HessianDiagonal(stream, diagonal_a);
+  schur.system.linear_system->HessianDiagonal(stream, diagonal_s);
+  // diag(S H S), as Levenberg-Marquardt damps it.
+  std::vector<float> diagonal = ToHost(diagonal_a);
   EXPECT_LT(RelativeError(ToHost(diagonal_s), diagonal), 1e-5);
+  if (scaling != ColumnScaling::None) {
+    const std::vector<float> scale = ToHost(assembled.system.column_scale);
+    for (size_t i = 0; i < n; ++i) diagonal[i] *= scale[i] * scale[i];
+  }
 
   // LM-like damping, and a mask holding a few pose and point coordinates.
   std::vector<float> damping(n), mask(n, 1.f);
@@ -377,19 +383,23 @@ TEST_P(SchurSystemTest, MatchesAssembledSystem) {
     std::vector<std::vector<float>> steps;
     for (BuiltSystem *built : {&assembled, &schur}) {
       LinearSystem &system = *built->system.linear_system;
-      system.SetDamping(&d_damping);
-      system.SetMask(masked ? &d_mask : nullptr);
+      SystemModifications modifications = built->system.modifications;  // the column scale
+      modifications.damping = &d_damping;
+      modifications.mask = masked ? &d_mask : nullptr;
       dvector<float> rhs(n);
       std::vector<float> host_rhs = ToHost(built->system.rhs);
       if (masked) {
         for (size_t i = 0; i < n; ++i) host_rhs[i] *= mask[i];
       }
       rhs.CopyFromHost(host_rhs.data(), n);
-      dvector<float> step(n);
-      ASSERT_TRUE(system.PrepareSolver(stream, problem, rhs, step));
+      dvector<float> step(n), again(n);
+      ASSERT_TRUE(system.Factorize(stream, modifications));
       ASSERT_TRUE(system.Solve(stream, rhs, step));
+      ASSERT_TRUE(system.Solve(stream, rhs, again));
       THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
       steps.push_back(ToHost(step));
+      // The Schur complement forms S again (atomics, so not bitwise).
+      EXPECT_LT(RelativeError(ToHost(again), steps.back()), 1e-5) << "masked " << masked;
     }
     EXPECT_LT(RelativeError(steps[1], steps[0]), 2e-3) << "masked " << masked;
     if (masked) {
@@ -401,21 +411,15 @@ TEST_P(SchurSystemTest, MatchesAssembledSystem) {
     }
   }
 
-  // δᵀHδ per subproblem.
-  ProblemPartition partition;
-  MinimizerState state;
-  state.Recreate(stream, problem);
-  partition.Build(stream, problem, state, n);
-  std::vector<float> host_step(n);
+  // H x.
+  std::vector<float> host_x(n);
   std::mt19937 rng(3);
   std::normal_distribution<float> g;
-  for (float &v : host_step) v = g(rng);
-  const size_t np = problem.NumProblems();
-  dvector<float> step(host_step), curvature(2 * np);
-  assembled.system.linear_system->StepCurvature(stream, step, partition, curvature.data());
-  schur.system.linear_system->StepCurvature(stream, step, partition, curvature.data() + np);
-  const std::vector<float> c = ToHost(curvature);
-  for (size_t p = 0; p < np; ++p) EXPECT_NEAR(c[np + p], c[p], 1e-4f * c[p]) << "subproblem " << p;
+  for (float &v : host_x) v = g(rng);
+  dvector<float> x(host_x), y_a, y_s;
+  assembled.system.linear_system->MultiplyHessian(stream, x, y_a);
+  schur.system.linear_system->MultiplyHessian(stream, x, y_s);
+  EXPECT_LT(RelativeError(ToHost(y_s), ToHost(y_a)), 1e-5);
 }
 
 INSTANTIATE_TEST_SUITE_P(Variants, SchurSystemTest,

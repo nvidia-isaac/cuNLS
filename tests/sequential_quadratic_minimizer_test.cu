@@ -549,9 +549,8 @@ struct ConstrainedChains {
 class SqpSolverTest : public ::testing::TestWithParam<SparseLinearSolverType> {};
 
 // The same constrained chains with every linear solver: the solutions agree
-// with the dense LDLT reference (which keeps no factors: every solve
-// refactors), so the solvers that reuse their factorization for the
-// interior point's corrector (LinearSystem::SolveAgain) give the same steps.
+// with the dense LDLT reference, whatever each backend's factorization and
+// second solve per interior-point iteration (predictor and corrector).
 TEST_P(SqpSolverTest, SolutionsAgreeWithTheDenseReference) {
   const SparseLinearSolverType type = GetParam();
   if (type == SparseLinearSolverType::cuDSS && !test_utils::kCuDSSEnabled) {

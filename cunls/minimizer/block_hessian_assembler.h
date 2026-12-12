@@ -106,7 +106,7 @@ class BlockHessianAssembler {
    * separate value array laid out like the pattern of Initialize() (the
    * Hessian passed there gives `row_offsets`): `values` is zeroed first and
    * holds the result; no right-hand side. Used for a term added to the
-   * Hessian without reassembling it (LinearSystem::SetAddedTerm).
+   * Hessian without reassembling it (LinearSystem::AssembleConstraintTerm).
    *
    * @param stream CUDA stream.
    * @param jacobian_values Per-factor Jacobian blocks, as Assemble().

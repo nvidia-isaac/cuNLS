@@ -43,8 +43,7 @@ __global__ void check_diagonal_kernel(const float *__restrict__ matrix, int n, i
 
 }  // namespace
 
-bool DenseQRSolver::FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
-                                      dvector<float> &result) {
+bool DenseQRSolver::Factor(cudaStream_t stream, int n) {
   auto cusolver = static_cast<cusolverDnHandle_t>(cusolver_handle_.GetHandle(stream));
 
   // 1. QR factorization: A = Q R (in-place, R in upper triangle, Householder
@@ -53,7 +52,7 @@ bool DenseQRSolver::FactorizeAndSolve(cudaStream_t stream, int n, const dvector<
                                            workspace_.data(), static_cast<int>(workspace_.size()),
                                            dev_info_.data()));
 
-  if (safety_checks_enabled_) {
+  if (safety_checks_) {
     // 2. Check R's diagonal for rank deficiency. geqrf always sets devInfo = 0
     //    on success, so we must explicitly inspect the diagonal of R.
     check_diagonal_kernel<<<1, 256, 0, stream>>>(dense_matrix_.data(), n, n, kDiagonalEpsilonAbs,
@@ -72,7 +71,7 @@ bool DenseQRSolver::FactorizeAndSolve(cudaStream_t stream, int n, const dvector<
     }
   }
 
-  return SolveWithFactors(stream, n, rhs, result);
+  return true;
 }
 
 bool DenseQRSolver::SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
