@@ -3,10 +3,22 @@
 Problem assembly, normal equations, and the GN / LM / augmented-Lagrangian / SQP / RANSAC loops.
 User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 
+## Layout
+
+- top level: `minimizer.h` (the `Minimizer` interface, options, summary, the GN / LM loop),
+  `problem_partition.h` (subproblems, step control), `device_reduction.h`;
+- `problem/`: the problem a minimizer solves (`Problem`, residual batches, Jacobian modes,
+  numeric differentiation, state snapshots);
+- `linear_system/`: the linear system of an iteration (normal equations, Schur complement,
+  Hessian structure and assembly, BSR / CSR helpers);
+- `unconstrained/`: Gauss-Newton and Levenberg-Marquardt;
+- `constrained/`: the augmented Lagrangian and SQP (with its interior-point QP);
+- `ransac/`: the RANSAC minimizers and their internals.
+
 ## Files
 
-- `problem.h`: `Problem` (non-owning graph of states and factors; `FindStructureError` returns the
-  first structural problem with its fix). `residual_batch.h`: `ResidualBatch` (factor + loss),
+- `problem/problem.h`: `Problem` (non-owning graph of states and factors; `FindStructureError` returns the
+  first structural problem with its fix). `problem/residual_batch.h`: `ResidualBatch` (factor + loss),
   `EvaluateFactorCosts`.
 - `minimizer.h`: `TerminationReason` (ordered by severity; `Infeasible` for the constrained
   minimizers), `MinimizerOptions`, `MinimizerSummary` (one summary for every minimizer:
@@ -23,13 +35,13 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   solver; it accepts constraint batches and bounds, `Minimize` rejects them for GN / LM);
   `internal::SetUpStructure` / `BuildSystem` also serve tests (`BuildSystem` takes an optional
   subset of residual batches: the others are neither evaluated nor assembled).
-- `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h` (per-subproblem λ, fused
+- `unconstrained/gauss_newton_minimizer.h`, `unconstrained/levenberg_marquardt_minimizer.h` (per-subproblem λ, fused
   λ-update + damping kernel; all LM state lives there).
 - `problem_partition.h`: `ProblemPartition` (subproblem maps and sums, the device step decision
   `StepControl`, deterministic reductions, one-subproblem fast paths); `ComputeFactorProblemIds`;
   `internal::FindConstraintBatches` / `RejectConstraintLosses`, the constraint-batch discovery the
   AL and the SQP share.
-- `augmented_lagrangian_minimizer.h`: AL outer loop (a `Minimizer`) around its private LM; finds
+- `constrained/augmented_lagrangian_minimizer.h`: AL outer loop (a `Minimizer`) around its private LM; finds
   constraint batches by type; per-subproblem penalties and stopping on the device. The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
@@ -37,37 +49,37 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   reasons (`control_kernel` records them: the inner solve's convergence reason when feasible
   after a converged full solve, Infeasible at the penalty cap, the inner NonFinite*;
   `finish_reasons_kernel` MaxIterations) and `SubproblemViolations()`.
-- `sequential_quadratic_minimizer.h`: `SequentialQuadraticMinimizer` (a `Minimizer`; its status
+- `constrained/sequential_quadratic_minimizer.h`: `SequentialQuadraticMinimizer` (a `Minimizer`; its status
   array holds `TerminationReason` values, NotDetermined while running). Per SQP iteration: `BuildSystem` of the objective batches only (H,
   -g), the constraint rows through `ConstraintFactorBatchBase::EvaluateConstraint` (numeric
   Jacobians through `NumericDiffJacobianBuilder::Compute`'s function argument), the QP, an l1
   merit line search, `control_kernel` (per-subproblem status, damping = the curvature the model
   missed along the accepted step, elastic penalty growth). Never calls `Evaluate()` on a
   constraint batch.
-- `interior_point_qp.h` (internal): `ConstraintRows` (constraint rows and bounded components as
+- `constrained/interior_point_qp.h` (internal): `ConstraintRows` (constraint rows and bounded components as
   QP row pairs, natural factor order; A and c in its own buffers; products, Aᵀu, the weighted
   rows √W·a written into the constraint batches' Jacobian slots) and `InteriorPointQp` (batched
   Mehrotra predictor-corrector on the problem's `LinearSystem`: the constraint rows are its
   constraint term (`AssembleConstraintTerm`), bound rows and ε + λ the damping, H·d by
   `MultiplyHessian`, one `Factorize` and two `Solve`s per iteration).
-- `linear_system.h`: `LinearSystem` (Initialize, Layout, Assemble, AssembleConstraintTerm,
+- `linear_system/linear_system.h`: `LinearSystem` (Initialize, Layout, Assemble, AssembleConstraintTerm,
   Factorize, Solve, MultiplyHessian, HessianDiagonal). H is never modified: each `Factorize`
   takes a `SystemModifications` (column scale S, damping d, mask m, row_active, constraint_term)
   and factors the working matrix N = S (H + C) S + diag(d), masked by m (header comment and
   `docs/sphinx/linear_solvers.rst`). The minimizers keep theirs in `MinimizerSystem::
   modifications`: `BuildSystem` sets the scale, `UpdateSystem` (LM) the damping,
   `restrict_system` (AL bounds) the mask, the loop the active rows.
-- `normal_equations.h`: `NormalEquations` owns H and its layout (BSR when tangent sizes share a
+- `linear_system/normal_equations.h`: `NormalEquations` owns H and its layout (BSR when tangent sizes share a
   factor and the solver accepts it, else CSR; chosen here only) and writes N into the solver's
   `MatrixStorage()` in one kernel. `Assemble` takes an optional subset of residual batches;
   `AssembleConstraintTerm` assembles C (JᵀJ of another subset) into a second value array.
-- `schur_system.h`: `SchurSystem` eliminates the landmarks; `Factorize` only stores the
+- `linear_system/schur_system.h`: `SchurSystem` eliminates the landmarks; `Factorize` only stores the
   modifications, each `Solve` forms the reduced system of N with its right-hand side, writes it
   into the solver's storage, factors and solves (no constraint term).
-- `hessian_structure.h` (GPU sparsity), `block_hessian_assembler.h` (one kernel for H and rhs),
-  `bsr_matrix.h`, `sparse_matrix.h` (CSR diagonal positions / extraction, SpMV, element-wise
-  ops), `minimizer_state.h` (snapshots).
-- `ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64), a `Minimizer`
+- `linear_system/hessian_structure.h` (GPU sparsity), `linear_system/block_hessian_assembler.h` (one kernel for H and rhs),
+  `linear_system/bsr_matrix.h`, `linear_system/sparse_matrix.h` (CSR diagonal positions / extraction, SpMV, element-wise
+  ops), `problem/minimizer_state.h` (snapshots).
+- `ransac/ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64), a `Minimizer`
   (one subproblem; `Minimize` returns the refinement's summary, `Statistics()` the rounds and
   inliers, `Initialize` runs `Prepare`); internals in `ransac/` (`RansacLayout`, `SlotSet`,
   `HypothesisScorer`, `RunRansac`, kernels).

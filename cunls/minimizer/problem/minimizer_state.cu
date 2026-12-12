@@ -18,7 +18,7 @@
 #include <cassert>
 
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/minimizer_state.h"
+#include "cunls/minimizer/problem/minimizer_state.h"
 
 namespace cunls {
 

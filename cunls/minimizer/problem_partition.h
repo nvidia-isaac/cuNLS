@@ -30,8 +30,8 @@
 #include <vector>
 
 #include "cunls/common/device_vector.h"
-#include "cunls/minimizer/minimizer_state.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/minimizer_state.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 

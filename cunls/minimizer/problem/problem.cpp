@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 #include <algorithm>
 #include <sstream>
@@ -28,7 +28,7 @@
 #include "cunls/common/log.h"
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/factor/kinematics/articulation_factor_batch.h"
-#include "cunls/minimizer/problem_kernels.h"
+#include "cunls/minimizer/problem/problem_kernels.h"
 #include "cunls/state/articulation_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 

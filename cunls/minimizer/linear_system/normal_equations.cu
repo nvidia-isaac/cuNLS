@@ -21,9 +21,9 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
-#include "cunls/minimizer/normal_equations.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/linear_system/normal_equations.h"
+#include "cunls/minimizer/linear_system/sparse_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 

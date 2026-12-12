@@ -26,9 +26,9 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
-#include "cunls/minimizer/linear_system.h"
-#include "cunls/minimizer/residual_batch.h"
-#include "cunls/minimizer/sequential_quadratic_minimizer.h"
+#include "cunls/minimizer/constrained/sequential_quadratic_minimizer.h"
+#include "cunls/minimizer/linear_system/linear_system.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 #include "cunls/state/state_batch.h"
 
 namespace cunls {

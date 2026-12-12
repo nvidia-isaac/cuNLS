@@ -27,9 +27,9 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linear_system/schur_system.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/minimizer/problem_partition.h"
-#include "cunls/minimizer/schur_system.h"
 #include "cunls/state/state_batch_ops.h"
 
 namespace cunls {

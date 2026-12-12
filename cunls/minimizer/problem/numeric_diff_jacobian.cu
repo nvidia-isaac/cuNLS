@@ -21,10 +21,10 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/factor/factor_batch.h"
-#include "cunls/minimizer/minimizer_state.h"
-#include "cunls/minimizer/numeric_diff_jacobian.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/residual_batch.h"
+#include "cunls/minimizer/problem/minimizer_state.h"
+#include "cunls/minimizer/problem/numeric_diff_jacobian.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 #include "cunls/state/state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 

@@ -22,9 +22,9 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
-#include "cunls/minimizer/block_hessian_assembler.h"
-#include "cunls/minimizer/hessian_structure.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linear_system/block_hessian_assembler.h"
+#include "cunls/minimizer/linear_system/hessian_structure.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 namespace {

@@ -887,7 +887,7 @@ criterion is applied per subproblem.
 :code:`JacobianMode` / :code:`NumericDiffOptions`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Header: :code:`cunls/minimizer/jacobian_mode.h`. Selects, per factor batch,
+Header: :code:`cunls/minimizer/problem/jacobian_mode.h`. Selects, per factor batch,
 whether its Jacobian comes from the factor's own hand-derived
 :cpp:func:`FactorBatch::Evaluate` output, or from cuNLS differentiating the
 factor's residual numerically. See :doc:`../numeric_jacobians` for a full
@@ -955,7 +955,7 @@ constructing a :code:`LevenbergMarquardtMinimizer`.
 RANSAC structures
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Header: :code:`cunls/minimizer/ransac_minimizer.h` (included by
+Header: :code:`cunls/minimizer/ransac/ransac_minimizer.h` (included by
 :code:`cunls/cunls.h`). See :doc:`../ransac` for how each option is used.
 
 **kMaxRansacTangentDim** — ``constexpr int kMaxRansacTangentDim = 64``. The
@@ -1214,7 +1214,7 @@ on the problem's own :code:`LinearSystem` (the constraint rows as its
 constraint term, see :ref:`linear-system-working-matrix`; one factorization
 for the predictor and the corrector), an :math:`\ell_1` merit line search and per-subproblem
 control on the device (header
-:code:`cunls/minimizer/sequential_quadratic_minimizer.h`). See :ref:`sqp`.
+:code:`cunls/minimizer/constrained/sequential_quadratic_minimizer.h`). See :ref:`sqp`.
 
 .. cpp:function:: explicit SequentialQuadraticMinimizer(const SequentialQuadraticMinimizerOptions& options = SequentialQuadraticMinimizerOptions())
 
@@ -1569,14 +1569,14 @@ Hessian assembly
 The normal equations are assembled directly from the per-factor Jacobian blocks
 that each factor batch writes; no global sparse Jacobian is ever materialized.
 
-:code:`HessianStructureBuilder` (``cunls/minimizer/hessian_structure.h``) derives
+:code:`HessianStructureBuilder` (``cunls/minimizer/linear_system/hessian_structure.h``) derives
 the sparsity pattern from factor-graph connectivity on the GPU: it resolves each
 factor's state pointers to global columns, packs every candidate block pair into
 a 64-bit key, then sorts and segments. It also returns, for each
 ``(factor, block_a, block_b)`` slot, the row-relative offset at which that tile
 starts — the map the assembler scatters through.
 
-:code:`BlockHessianAssembler` (``cunls/minimizer/block_hessian_assembler.h``)
+:code:`BlockHessianAssembler` (``cunls/minimizer/linear_system/block_hessian_assembler.h``)
 runs one kernel per residual batch, one warp per factor. Each warp stages
 :math:`J_f` and :math:`r_f` in shared memory, forms
 :math:`H_f = J_f^T J_f` and :math:`b_f = -J_f^T r_f`, and scatter-adds both into
@@ -1591,14 +1591,14 @@ column index per dense tile instead of one per scalar entry. That is bandwidth
 the iterative solver's SpMV no longer has to move.
 
 Both the Hessian and the working left-hand side are owned by
-:code:`NormalEquations` (``cunls/minimizer/normal_equations.h``), which is the
+:code:`NormalEquations` (``cunls/minimizer/linear_system/normal_equations.h``), which is the
 only place either layout is named; the minimizers work in terms of "the Hessian"
 and "the left-hand side" and never branch on storage.
 
 The layout is chosen automatically, with no user-facing switch. Block storage
 requires a tile edge dividing every state's tangent dimension (the gcd of
 the tangent sizes; see :code:`ChooseHessianBlockSize` in
-``cunls/minimizer/bsr_matrix.h``) **and** a solver that reports
+``cunls/minimizer/linear_system/bsr_matrix.h``) **and** a solver that reports
 :code:`SparseLinearSolver::AcceptsBlockPattern`. When either does not hold —
 a gcd of one, or a backend such as cuDSS that needs CSR anyway — the minimizer
 falls back to scalar CSR with no behavioural change. No conversion is ever

@@ -3,7 +3,7 @@
 A batch of 256 differential-drive robots (`SE2DifferentialDriveFactorBatch`)
 plans 40-step trajectories along straight paths that pass two disk obstacles
 each, solved with `SequentialQuadraticMinimizer`
-(`cunls/minimizer/sequential_quadratic_minimizer.h`) and, for comparison,
+(`cunls/minimizer/constrained/sequential_quadratic_minimizer.h`) and, for comparison,
 `AugmentedLagrangianMinimizer`. Every robot is its own subproblem
 (`Problem::SetProblemPartition`).
 

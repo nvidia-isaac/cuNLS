@@ -26,7 +26,7 @@
 
 #include "cunls/common/types.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 #include "utils/validation.h"
 
 namespace examples {

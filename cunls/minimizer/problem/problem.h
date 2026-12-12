@@ -27,8 +27,8 @@
 #include "cunls/common/device_vector.h"
 #include "cunls/common/types.h"
 #include "cunls/factor/factor_batch.h"
-#include "cunls/minimizer/jacobian_mode.h"
-#include "cunls/minimizer/residual_batch.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 #include "cunls/robustifier/loss_function_batch.h"
 #include "cunls/state/state_batch.h"
 

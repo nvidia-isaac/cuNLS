@@ -22,8 +22,8 @@
 #include <utility>
 
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/linear_system/sparse_matrix.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 
 namespace cunls {
 namespace {

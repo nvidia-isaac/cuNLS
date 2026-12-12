@@ -24,9 +24,9 @@
 
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
-#include "cunls/minimizer/interior_point_qp.h"
+#include "cunls/minimizer/constrained/interior_point_qp.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/minimizer_state.h"
+#include "cunls/minimizer/problem/minimizer_state.h"
 #include "cunls/minimizer/problem_partition.h"
 #include "cunls/state/state_batch_ops.h"
 

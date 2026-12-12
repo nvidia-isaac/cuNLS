@@ -31,11 +31,11 @@
 #include "cunls/common/log.h"
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/device_reduction.h"
+#include "cunls/minimizer/linear_system/normal_equations.h"
+#include "cunls/minimizer/linear_system/schur_system.h"
+#include "cunls/minimizer/linear_system/sparse_matrix.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/normal_equations.h"
-#include "cunls/minimizer/residual_batch.h"
-#include "cunls/minimizer/schur_system.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 
 namespace cunls {
 namespace {

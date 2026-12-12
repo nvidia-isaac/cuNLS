@@ -52,9 +52,9 @@
 #include "cunls/factor/prior/so3_prior_factor_batch.h"
 #include "cunls/factor/se3_joint_axis_factor_batch.h"
 #include "cunls/linear_solver/block_tridiagonal_solver.h"
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/articulation_state_batch.h"
 #include "evaluate_items_check.h"
 

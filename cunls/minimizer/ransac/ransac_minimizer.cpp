@@ -15,14 +15,14 @@
  * limitations under the License.
  */
 
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 
 #include <stdexcept>
 #include <string>
 
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/ransac/ransac_context.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/state_batch.h"
 
 namespace cunls {

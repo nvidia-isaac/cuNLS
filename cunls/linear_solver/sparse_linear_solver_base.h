@@ -25,7 +25,7 @@
 
 namespace cunls {
 
-class Problem;  // forward declaration; defined in cunls/minimizer/problem.h.
+class Problem;  // forward declaration; defined in cunls/minimizer/problem/problem.h.
 
 /**
  * @brief The sparsity pattern a solver analyzes (SparseLinearSolver::Analyze):

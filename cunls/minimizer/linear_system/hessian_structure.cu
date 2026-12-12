@@ -29,8 +29,8 @@
 #include <vector>
 
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/hessian_structure.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linear_system/hessian_structure.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/state_batch_ops.h"
 
 namespace cunls {

@@ -17,7 +17,7 @@
 
 #include <stdexcept>
 
-#include "cunls/minimizer/linear_system.h"
+#include "cunls/minimizer/linear_system/linear_system.h"
 
 namespace cunls {
 

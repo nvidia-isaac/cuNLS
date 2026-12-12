@@ -96,8 +96,8 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/block_sparse_pcg_solver.h"
-#include "cunls/minimizer/bsr_matrix.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linear_system/bsr_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/state_batch.h"
 
 namespace cunls {

@@ -25,7 +25,7 @@ Factory: `sparse_linear_solver.h` (`SparseLinearSolverType`, `CreateSparseLinear
   `DenseQRSolver` (cuSOLVER).
 - `cuDSSLinearSolver` (CSR only; `Analyze`, `Factorize`, `Solve` are its three phases).
 - `BlockSparsePCGSolver`: block-Jacobi LDLT preconditioner, `H p` by
-  `MultiplyBSRValuesByDenseVector` (`minimizer/bsr_matrix.h`), cuSPARSE
+  `MultiplyBSRValuesByDenseVector` (`minimizer/linear_system/bsr_matrix.h`), cuSPARSE
   (`CUSPARSE_SPMV_CSR_ALG2` in `deterministic_mode`) or `BaHessianProduct`
   (`ba_hessian_vector_product.h`: bundle adjustment, fixed-point sums, bit-identical); block
   layout as `(count, size)` segments; convergence polled every K iterations.

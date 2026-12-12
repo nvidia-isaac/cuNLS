@@ -21,7 +21,7 @@
 
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver_base.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 namespace test_utils {

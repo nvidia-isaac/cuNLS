@@ -22,9 +22,9 @@
 #include "cunls/common/cusparse_helper.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/block_hessian_assembler.h"
-#include "cunls/minimizer/bsr_matrix.h"
-#include "cunls/minimizer/linear_system.h"
+#include "cunls/minimizer/linear_system/block_hessian_assembler.h"
+#include "cunls/minimizer/linear_system/bsr_matrix.h"
+#include "cunls/minimizer/linear_system/linear_system.h"
 
 namespace cunls {
 

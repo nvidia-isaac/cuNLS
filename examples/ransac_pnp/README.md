@@ -2,7 +2,7 @@
 
 This example recovers a camera pose from 3D-2D correspondences of which a
 large fraction are **gross outliers** (wrong matches), using
-`RansacLevenbergMarquardtMinimizer` (`cunls/minimizer/ransac_minimizer.h`).
+`RansacLevenbergMarquardtMinimizer` (`cunls/minimizer/ransac/ransac_minimizer.h`).
 For the same problem it also runs a plain `LevenbergMarquardtMinimizer`,
 which the outliers pull far from the truth.
 

@@ -24,8 +24,8 @@
 
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/hessian_structure.h"
-#include "cunls/minimizer/linear_system.h"
+#include "cunls/minimizer/linear_system/hessian_structure.h"
+#include "cunls/minimizer/linear_system/linear_system.h"
 
 namespace cunls {
 

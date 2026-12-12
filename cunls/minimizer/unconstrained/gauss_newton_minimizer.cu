@@ -16,7 +16,7 @@
  */
 
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
 
 namespace cunls {
 namespace {

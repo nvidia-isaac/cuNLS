@@ -37,12 +37,12 @@
 #include "cunls/common/cuda_stream.h"
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/constrained/sequential_quadratic_minimizer.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/sequential_quadratic_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 
 using cunls::LogError;  // used by THROW_ON_CUDA_ERROR
 

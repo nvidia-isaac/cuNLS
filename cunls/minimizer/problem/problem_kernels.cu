@@ -17,7 +17,7 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
-#include "cunls/minimizer/problem_kernels.h"
+#include "cunls/minimizer/problem/problem_kernels.h"
 
 namespace cunls {
 namespace problem_internal {

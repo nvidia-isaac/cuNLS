@@ -20,7 +20,7 @@
 // (KKT), a batch of box projections with a different active set per
 // subproblem, and an SE2 trajectory whose last pose is constrained to a goal.
 
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
 
 #include <gtest/gtest.h>
 
@@ -43,8 +43,8 @@
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/factor/prior/se2_prior_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/robustifier/huber_loss_function_batch.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"

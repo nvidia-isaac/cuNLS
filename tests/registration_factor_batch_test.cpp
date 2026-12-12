@@ -42,8 +42,8 @@
 #include "cunls/factor/point_to_point_factor_batch.h"
 #include "cunls/factor/symmetric_point_to_plane_factor_batch.h"
 #include "cunls/math/so_se_lie_math.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/se3_state_batch.h"
 
 namespace cunls {
