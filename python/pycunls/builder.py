@@ -60,9 +60,9 @@ _LM_OPTIONS = ("initial_lambda", "relative_reduction_tolerance", "lambda_upscale
 _AL_OPTIONS = ("constraint_tolerance", "max_outer_iterations", "inner_iterations",
                "initial_penalty", "penalty_increase", "max_penalty", "violation_decrease",
                "max_bound_refinements")
-_SQP_OPTIONS = ("constraint_tolerance", "qp_iterations", "qp_tolerance", "elastic_penalty",
-                "max_elastic_penalty", "regularization", "relative_decrease_tolerance",
-                "qp_warm_start", "initial_damping")
+_SQP_OPTIONS = ("constraint_tolerance", "qp_iterations", "qp_tolerance",
+                "initial_elastic_penalty", "max_elastic_penalty", "regularization",
+                "relative_reduction_tolerance", "qp_warm_start", "initial_lambda")
 _METHODS = ("lm", "gn", "al", "sqp")
 
 
@@ -81,13 +81,14 @@ def _check_options(method: str, constrained: bool, options: dict, caller: str) -
     """Raises ValueError for an unknown method, an unknown option name, or an option of another
     method (named with the methods it belongs to)."""
     if method not in _METHODS:
-        raise ValueError(f"{caller}: method must be one of {', '.join(map(repr, _METHODS))} "
-                         f"(got {method!r})")
+        raise ValueError(f"{caller}: unknown method (got {method!r}, expected one of "
+                         f"{', '.join(map(repr, _METHODS))}). Fix: pass one of them.")
     valid = _MINIMIZER_OPTIONS + _LM_OPTIONS + _AL_OPTIONS + _SQP_OPTIONS
     unknown = sorted(set(options) - set(valid))
     if unknown:
-        raise ValueError(f"{caller}: unknown option(s) {unknown}; valid: "
-                         f"{', '.join(dict.fromkeys(valid))}")
+        raise ValueError(f"{caller}: unknown option(s) (got {unknown}, expected names from "
+                         f"{', '.join(dict.fromkeys(valid))}). Fix: correct the spelling or "
+                         "drop them.")
     allowed = set(_MINIMIZER_OPTIONS + _method_options(method, constrained))
     foreign = sorted(set(options) - allowed)
     if foreign:
@@ -95,7 +96,9 @@ def _check_options(method: str, constrained: bool, options: dict, caller: str) -
         detail = ", ".join(f"{k} ({'/'.join(v)})" for k, v in owners.items())
         if method == "lm" and not constrained and set(foreign) <= set(_AL_OPTIONS):
             raise ValueError(f"{caller}: augmented Lagrangian options given for a problem "
-                             f"without bounds or constraint factors: {detail}")
+                             f"without bounds or constraint factors: {detail}. Fix: pass "
+                             "method='al' to solve it with the augmented Lagrangian, or drop "
+                             "them.")
         raise ValueError(f"{caller}: option(s) {detail} do not apply to method={method!r}. Fix: "
                          "drop them, or choose the method they belong to.")
 
@@ -399,7 +402,7 @@ class ProblemBuilder:
                 fields of :class:`pycunls.MinimizerOptions`), Levenberg-Marquardt fields
                 (``initial_lambda``, ...), augmented Lagrangian fields
                 (``constraint_tolerance``, ``max_outer_iterations``, ...) and SQP fields
-                (``constraint_tolerance``, ``qp_iterations``, ``elastic_penalty``, ...). An
+                (``constraint_tolerance``, ``qp_iterations``, ``initial_elastic_penalty``, ...). An
                 unknown name raises with the valid ones; a field of another method raises with
                 the method it belongs to.
                 Repeated solves with the same method and options reuse the minimizer and its

@@ -20,7 +20,9 @@
 #include <string>
 
 #include "cunls/common/helper.h"
+#include "cunls/common/log.h"
 #include "cunls/factor/constraint_factor_batch.h"
+#include "cunls/minimizer/constrained/constrained_kernels.cuh"
 #include "cunls/minimizer/constrained/constraint_rows.h"
 #include "cunls/minimizer/linear_system/hessian_structure.h"
 #include "cunls/minimizer/linear_system/linear_system.h"
@@ -36,82 +38,28 @@ namespace cunls {
 namespace internal {
 namespace {
 
-constexpr int kThreads = 256;
+using constrained_kernels::Blocks;
+using constrained_kernels::kThreads;
+using constrained_kernels::ProblemOf;
+using constrained_kernels::WarpAdd;
+using constrained_kernels::WarpMaxNonNegative;
+using constrained_kernels::Zero;
 
-unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
+/** Throws (and logs) the error of a constraint batch whose EvaluateConstraint() failed. */
+[[noreturn]] void FailedEvaluation(const char *caller, size_t residual_batch) {
+  const std::string msg = std::string(caller) + ": constraint batch " +
+                          std::to_string(residual_batch) +
+                          " failed to evaluate (got false from its EvaluateConstraint(), expected "
+                          "true). Fix: check the factor's inputs and its Evaluate().";
+  LogError(msg);
+  throw std::runtime_error(msg);
+}
 
 // The pair flags of RowPairs.
-constexpr int kHasMinus = RowPairs::kHasMinus;
 constexpr int kElastic = RowPairs::kElastic;
 constexpr int kPlusPresent = RowPairs::kPlusPresent;
 constexpr int kMinusPresent = RowPairs::kMinusPresent;
 constexpr int kEquality = RowPairs::kEquality;
-
-constexpr unsigned kFullMask = 0xffffffffu;
-
-__device__ __forceinline__ int ProblemOf(const int *map, size_t i) {
-  return map != nullptr ? map[i] : 0;
-}
-
-/** Atomic max of a non-negative float (IEEE order equals int order for v >= 0). */
-__device__ __forceinline__ void AtomicMaxNonNegative(float *address, float v) {
-  atomicMax(reinterpret_cast<int *>(address), __float_as_int(fmaxf(v, 0.f)));
-}
-
-/**
- * Per-subproblem accumulation, called by every lane of a full warp: lane i
- * adds v into array[p] with `op` (p < 0: nothing). A subproblem's rows are
- * contiguous, so a warp usually holds one subproblem: it reduces with shuffles
- * and issues one atomic instead of 32 on the same address. Mixed warps fall
- * back to one atomic per lane.
- */
-template <typename Op, typename Atomic>
-__device__ __forceinline__ void WarpAccumulate(float *array, int p, float v, float identity, Op op,
-                                               Atomic atomic) {
-  const unsigned valid = __ballot_sync(kFullMask, p >= 0);
-  if (valid == 0) {
-    return;
-  }
-  const int leader = __ffs(valid) - 1;
-  const int target = __shfl_sync(kFullMask, p, leader);
-  if (__all_sync(kFullMask, p < 0 || p == target)) {
-    float r = p >= 0 ? v : identity;
-    for (int o = 16; o > 0; o >>= 1) {
-      r = op(r, __shfl_xor_sync(kFullMask, r, o));
-    }
-    if ((threadIdx.x & 31) == leader) {
-      atomic(array + target, r);
-    }
-  } else if (p >= 0) {
-    atomic(array + p, v);
-  }
-}
-
-__device__ __forceinline__ void WarpAdd(float *array, int p, float v) {
-  WarpAccumulate(
-      array, p, v, 0.f, [](float a, float b) { return a + b; },
-      [](float *address, float x) {
-        if (x != 0.f) {
-          atomicAdd(address, x);
-        }
-      });
-}
-
-__device__ __forceinline__ void WarpMaxNonNegative(float *array, int p, float v) {
-  WarpAccumulate(
-      array, p, v, 0.f, [](float a, float b) { return fmaxf(a, b); },
-      [](float *address, float x) {
-        if (x > 0.f) {
-          AtomicMaxNonNegative(address, x);
-        }
-      });
-}
-
-void Zero(cudaStream_t stream, float *x, size_t n) {
-  if (n > 0) {
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(x, 0, n * sizeof(float), stream));
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Layout: columns, pairs, right-hand sides
@@ -150,11 +98,11 @@ __global__ void bound_pairs_kernel(size_t n, const int *column, const int *row_p
     return;
   }
   pair_problem[k] = ProblemOf(row_problem, column[k]);
-  pair_flags[k] = kHasMinus;
+  pair_flags[k] = 0;  // Presence of each side: bound_bounds_kernel.
 }
 
 /**
- * The constraint batch of row i (or of (item, column) entry i with `entries`): the last
+ * The constraint batch of row i (or of (factor, column) entry i with `entries`): the last
  * segment whose start is <= i (binary search; empty batches share their successor's start,
  * and the last of them wins).
  */
@@ -173,7 +121,7 @@ __device__ __forceinline__ int SegmentOf(const ConstraintSegment *segments, int 
   return lo;
 }
 
-/** Right-hand sides of constraint pairs: a·δ <= -c (and -a·δ <= c for equalities). */
+/** Right-hand sides of constraint pairs: a·δ <= -c (b⁻ = c is the equalities' other side). */
 __global__ void constraint_bounds_kernel(size_t n, const float *values, float *b_plus,
                                          float *b_minus, int *flags) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -186,14 +134,7 @@ __global__ void constraint_bounds_kernel(size_t n, const float *values, float *b
   const bool finite = isfinite(c);
   b_plus[i] = finite ? -c : 0.f;
   b_minus[i] = finite ? c : 0.f;
-  int f = flags[i] & (kHasMinus | kElastic | kEquality);
-  if (finite) {
-    f |= kPlusPresent;
-    if (f & kHasMinus) {
-      f |= kMinusPresent;
-    }
-  }
-  flags[i] = f;
+  flags[i] = (flags[i] & (kElastic | kEquality)) | (finite ? kPlusPresent : 0);
 }
 
 /** Right-hand sides of bound pairs: δ <= upper - x, -δ <= x - lower (infinite sides absent). */
@@ -208,7 +149,7 @@ __global__ void bound_bounds_kernel(size_t n, const float *x, const int *value_i
   const float hi = upper[bound_index[k]], lo = lower[bound_index[k]];
   b_plus[k] = hi - v;
   b_minus[k] = v - lo;
-  int f = kHasMinus;
+  int f = 0;
   if (isfinite(hi)) {
     f |= kPlusPresent;
   }
@@ -244,7 +185,7 @@ __global__ void products_kernel(size_t num_rows, const ConstraintSegment *segmen
 
 /**
  * The system's Jacobian slots of every constraint row := √W a. Slot row i of a
- * batch is row r of its item t, which holds factor order[t]: it receives that
+ * batch is row r of its evaluation slot t, which holds factor order[t]: it receives that
  * factor's row r.
  */
 __global__ void weighted_slots_kernel(size_t num_rows, const ConstraintSegment *segments,
@@ -269,7 +210,8 @@ __global__ void weighted_slots_kernel(size_t num_rows, const ConstraintSegment *
   }
 }
 
-/** rhs[col] += Σ_rows A[item, row, j] u[row] per (item, column) entry (one atomic per entry). */
+/** rhs[col] += Σ_rows A[factor, row, j] u[row] per (factor, column) entry (one atomic per entry).
+ */
 __global__ void scatter_kernel(size_t num_entries, const ConstraintSegment *segments,
                                int num_segments, const float *a, const float *u, float *rhs) {
   const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -553,11 +495,7 @@ void ConstraintRows::Linearize(cudaStream_t stream, const Problem &problem,
                          JacobianMode::kNumeric;
     const ConstraintFactorBatchBase *batch = b.found.batch;
     if (!batch->EvaluateConstraint(values, numeric ? nullptr : jacobians, ptrs, stream)) {
-      throw std::runtime_error(
-          "SequentialQuadraticMinimizer: constraint batch " +
-          std::to_string(b.found.residual_batch) +
-          " failed to evaluate (its EvaluateConstraint() returned false). Fix: check the "
-          "factor's inputs and its Evaluate().");
+      FailedEvaluation("SequentialQuadraticMinimizer::Minimize", b.found.residual_batch);
     }
     if (numeric) {
       numeric_diff.Compute(stream, problem, b.found.residual_batch, state, values, jacobians,
@@ -644,11 +582,7 @@ void ConstraintRows::Violations(cudaStream_t stream, const MinimizerState &state
     }
     if (!b.found.batch->EvaluateConstraint(state_values_.data() + b.segment.row_begin, nullptr,
                                            state_pointers[b.found.residual_batch].data(), stream)) {
-      throw std::runtime_error(
-          "SequentialQuadraticMinimizer: constraint batch " +
-          std::to_string(b.found.residual_batch) +
-          " failed to evaluate (its EvaluateConstraint() returned false). Fix: check the "
-          "factor's inputs and its Evaluate().");
+      FailedEvaluation("SequentialQuadraticMinimizer::Minimize", b.found.residual_batch);
     }
   }
   violation_kernel<<<Blocks(num_constraint_rows_), kThreads, 0, stream>>>(

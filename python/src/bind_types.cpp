@@ -372,7 +372,9 @@ void bind_types(nb::module_ &m) {
 
   nb::class_<cunls::MinimizerOptions>(
       m, "MinimizerOptions",
-      "Options common to GaussNewtonMinimizer and LevenbergMarquardtMinimizer.")
+      "Options of GaussNewtonMinimizer, and the base_options of LevenbergMarquardtMinimizer, "
+      "AugmentedLagrangianMinimizer and SequentialQuadraticMinimizer (each documents the "
+      "fields it reads).")
       .def(nb::init<>())
       .def_rw("max_num_iterations", &cunls::MinimizerOptions::max_num_iterations,
               "Maximum iterations of one minimize() call. Default: 50.")
@@ -381,10 +383,12 @@ void bind_types(nb::module_ &m) {
               "iterations, each with exactly max_line_search_steps line-search evaluations; "
               "the summary has NaN costs and TerminationReason.NotDetermined. The structure "
               "setup synchronizes; with reuse_structure, calls on a structure initialize() (or "
-              "an earlier call) set up can be captured in a CUDA graph. In "
-              "AugmentedLagrangianMinimizerOptions.base_options it makes the "
-              "whole augmented Lagrangian call real time. Needs disable_safety_checks (the "
-              "default): the safety checks read solver failures back. Default: False.")
+              "an earlier call) set up can be captured in a CUDA graph. In the base_options of "
+              "AugmentedLagrangianMinimizerOptions or SequentialQuadraticMinimizerOptions it "
+              "makes the whole constrained call real time (SQP: exactly max_num_iterations SQP "
+              "iterations of qp_iterations interior-point iterations each). Needs "
+              "disable_safety_checks (the default): the safety checks read solver failures "
+              "back. Default: False.")
       .def_rw("state_tolerance", &cunls::MinimizerOptions::state_tolerance,
               "Converged when the squared step norm |dx|^2 falls below this (absolute, tangent "
               "units). Default: 1e-6.")
@@ -435,8 +439,9 @@ void bind_types(nb::module_ &m) {
   nb::enum_<cunls::TerminationReason>(
       m, "TerminationReason", nb::is_arithmetic(),
       "Why a minimizer stopped iterating a (sub)problem, ordered by severity. Convergence: "
-      "CostTolerance, StateTolerance, RelativeReductionTolerance (Levenberg-Marquardt), "
-      "NoCostDecrease (Gauss-Newton: a step no longer lowered the cost). Not converged: "
+      "CostTolerance, StateTolerance, RelativeReductionTolerance (Levenberg-Marquardt, SQP: "
+      "a negligible predicted decrease), NoCostDecrease (Gauss-Newton, SQP at a feasible "
+      "point, the RANSAC refinement: a step no longer lowered the cost). Not converged: "
       "MaxIterations, MaxRejectedSteps, Infeasible (augmented Lagrangian / SQP: the "
       "constraints are violated and the violation no longer decreases), NonFiniteStep (a "
       "failed linear solve or NaN at the trial states), NonFiniteCost (NaN/Inf cost). Also "
@@ -451,10 +456,11 @@ void bind_types(nb::module_ &m) {
       .value("StateTolerance", cunls::TerminationReason::StateTolerance,
              "Converged: the squared step norm fell below state_tolerance.")
       .value("RelativeReductionTolerance", cunls::TerminationReason::RelativeReductionTolerance,
-             "Converged (Levenberg-Marquardt): the predicted relative cost reduction fell below "
-             "relative_reduction_tolerance.")
+             "Converged (Levenberg-Marquardt; SQP at a feasible point): the predicted relative "
+             "cost reduction fell below relative_reduction_tolerance.")
       .value("NoCostDecrease", cunls::TerminationReason::NoCostDecrease,
-             "Converged (Gauss-Newton): a full step no longer lowered the cost.")
+             "Converged (Gauss-Newton; SQP at a feasible point; the RANSAC refinement): a step "
+             "no longer lowered the cost.")
       .value("MaxIterations", cunls::TerminationReason::MaxIterations,
              "Not converged: max_num_iterations was reached.")
       .value("MaxRejectedSteps", cunls::TerminationReason::MaxRejectedSteps,
@@ -468,6 +474,12 @@ void bind_types(nb::module_ &m) {
              "at the trial states).")
       .value("NonFiniteCost", cunls::TerminationReason::NonFiniteCost,
              "Not started, or stopped: a cost or constraint value is NaN or infinite.");
+
+  m.def("is_convergence", &cunls::IsConvergence, nb::arg("reason"),
+        "True for the reasons that count as converged (CostTolerance, StateTolerance, "
+        "RelativeReductionTolerance, NoCostDecrease); e.g. to test the entries of "
+        "subproblem_termination_reasons(). MinimizerSummary.converged() also accepts "
+        "NoFreeStates.");
 
   nb::class_<cunls::MinimizerSummary>(
       m, "MinimizerSummary",
@@ -488,8 +500,9 @@ void bind_types(nb::module_ &m) {
       .def_ro("final_cost", &cunls::MinimizerSummary::final_cost,
               "Total cost of the states written back to the problem.")
       .def_ro("iteration_costs", &cunls::MinimizerSummary::iteration_costs,
-              "Total cost at the start of each iteration (Gauss-Newton, Levenberg-Marquardt; "
-              "empty otherwise).")
+              "Total cost at the start of each iteration (Gauss-Newton, Levenberg-Marquardt), "
+              "the cost of each refinement iteration (RANSAC); empty for the constrained "
+              "minimizers.")
       .def_ro("max_violation", &cunls::MinimizerSummary::max_violation,
               "Largest constraint violation over all rows and subproblems (measured as "
               "constraint_tolerance is); 0 without constraint batches.")
@@ -514,9 +527,15 @@ void bind_types(nb::module_ &m) {
         char costs[96];
         std::snprintf(costs, sizeof(costs), "cost %.4g -> %.4g, %.3g ms", s.initial_cost,
                       s.final_cost, s.solve_time_ms);
+        std::string violation;
+        if (s.max_violation != 0.f) {
+          char text[48];
+          std::snprintf(text, sizeof(text), ", max violation %.3g", s.max_violation);
+          violation = text;
+        }
         return std::string("MinimizerSummary(converged=") + (s.Converged() ? "True" : "False") +
                ", reason=" + cunls::ToString(s.termination_reason) +
-               ", iterations=" + std::to_string(s.num_iterations) + ", " + costs + ")";
+               ", iterations=" + std::to_string(s.num_iterations) + ", " + costs + violation + ")";
       });
 
   nb::class_<cunls::LevenbergMarquardtMinimizerOptions>(

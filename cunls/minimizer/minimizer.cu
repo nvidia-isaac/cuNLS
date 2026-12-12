@@ -36,6 +36,7 @@
 #include "cunls/minimizer/linear_system/sparse_matrix.h"
 #include "cunls/minimizer/minimizer.h"
 #include "cunls/minimizer/problem/residual_batch.h"
+#include "cunls/state/vector_state_batch.h"
 
 namespace cunls {
 namespace {
@@ -214,37 +215,44 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
   }
 }
 
-/** updated = current ⊞ step, on each state's manifold. */
-void UpdateStates(cudaStream_t stream, StateBatchOps &state_ops, const MinimizerState &current,
-                  const dvector<float> &step, MinimizerState &updated) {
-  std::vector<const float *> x_ptrs;
-  for (const auto &params : current.GetStates()) x_ptrs.push_back(params.data());
-  std::vector<float *> x_plus_delta_ptrs;
-  for (auto &params : updated.GetStates()) x_plus_delta_ptrs.push_back(params.data());
-  state_ops.Plus(stream, x_ptrs, step, x_plus_delta_ptrs);
-}
-
-/** Host-side size signature of the problem's structure (reuse_structure). */
-std::vector<size_t> StructureSignature(const Problem &problem) {
-  std::vector<size_t> signature;
-  signature.push_back(problem.NumProblems());
-  for (const StateBatch *batch : problem.GetStateBatches()) {
-    signature.push_back(reinterpret_cast<size_t>(batch));
-    signature.push_back(batch->NumActiveStates());
-    signature.push_back(batch->NumConstStates());
-  }
-  const auto &residual_batches = problem.GetResidualBatches();
-  for (size_t i = 0; i < residual_batches.size(); ++i) {
-    signature.push_back(reinterpret_cast<size_t>(residual_batches[i].GetFactorBatch()));
-    signature.push_back(residual_batches[i].GetFactorBatch()->NumActiveFactors());
-    signature.push_back(problem.NumStatePointers(i));
-  }
-  return signature;
-}
-
 }  // namespace
 
 namespace internal {
+
+void UpdateStates(cudaStream_t stream, StateBatchOps &state_ops, const MinimizerState &current,
+                  const dvector<float> &step, MinimizerState &updated) {
+  std::vector<const float *> current_ptrs;
+  for (const auto &params : current.GetStates()) {
+    current_ptrs.push_back(params.data());
+  }
+  std::vector<float *> updated_ptrs;
+  for (auto &params : updated.GetStates()) {
+    updated_ptrs.push_back(params.data());
+  }
+  state_ops.Plus(stream, current_ptrs, step, updated_ptrs);
+}
+
+std::vector<size_t> StructureSignature(const Problem &problem) {
+  std::vector<size_t> signature{problem.NumProblems()};
+  for (const StateBatch *batch : problem.GetStateBatches()) {
+    // Bounds added or removed (or other bounded components) change the
+    // constrained minimizers' bound rows; new values in the same arrays do not.
+    const auto *bounded =
+        HasBoxBounds(batch) ? dynamic_cast<const BoxBoundedStates *>(batch) : nullptr;
+    signature.insert(signature.end(),
+                     {reinterpret_cast<size_t>(batch), batch->NumActiveStates(),
+                      batch->NumConstStates(), bounded != nullptr ? size_t{1} : size_t{0},
+                      reinterpret_cast<size_t>(
+                          bounded != nullptr ? bounded->BoundedComponentOffsets() : nullptr)});
+  }
+  const auto &residual_batches = problem.GetResidualBatches();
+  for (size_t i = 0; i < residual_batches.size(); ++i) {
+    const FactorBatch *batch = residual_batches[i].GetFactorBatch();
+    signature.insert(signature.end(), {reinterpret_cast<size_t>(batch), batch->NumActiveFactors(),
+                                       problem.NumStatePointers(i)});
+  }
+  return signature;
+}
 
 bool StreamIsCapturing(cudaStream_t stream) {
   cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -259,7 +267,9 @@ bool StreamIsCapturing(cudaStream_t stream) {
 
 bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
                   bool safety_checks, bool set_up) {
-  if (!StreamIsCapturing(stream)) return false;
+  if (!StreamIsCapturing(stream)) {
+    return false;
+  }
   const std::string capturing = caller + ": the stream is being captured into a CUDA graph, but ";
   std::string msg;
   if (!real_time) {
@@ -550,26 +560,43 @@ bool MinimizerSummary::Converged() const {
   return termination_reason == TerminationReason::NoFreeStates || IsConvergence(termination_reason);
 }
 
-internal::UnconstrainedMinimizer::UnconstrainedMinimizer(const MinimizerOptions &options)
-    : options_(options) {
+size_t MinimizerSummary::NumProblems(TerminationReason reason) const {
+  const auto r = static_cast<size_t>(reason);
+  return r < num_problems_by_reason.size() ? num_problems_by_reason[r] : 0;
+}
+
+internal::UnconstrainedMinimizer::UnconstrainedMinimizer(std::string name,
+                                                         const MinimizerOptions &options)
+    : name_(std::move(name)), options_(options) {
   system_.linear_system = internal::CreateLinearSystem(options_);
 }
 
 namespace {
 
-/** @brief GN / LM solve problems without constraint batches or box bounds (the AL's). */
-void RejectConstrained(const Problem &problem) {
+/**
+ * @brief GN / LM solve problems without constraint batches or box bounds (the
+ * constrained minimizers'); `caller` names the method in the error.
+ */
+void RejectConstrained(const Problem &problem, const std::string &caller) {
   for (const auto &rb : problem.GetResidualBatches()) {
     if (dynamic_cast<const ConstraintFactorBatchBase *>(rb.GetFactorBatch()) != nullptr) {
-      throw std::invalid_argument(
-          "GaussNewtonMinimizer / LevenbergMarquardtMinimizer: the problem has constraint "
-          "factor batches; solve it with AugmentedLagrangianMinimizer");
+      const std::string msg =
+          caller +
+          ": the problem has constraint factor batches (got a ConstraintFactorBatchBase, "
+          "expected none). Fix: solve it with SequentialQuadraticMinimizer or "
+          "AugmentedLagrangianMinimizer.";
+      LogError(msg);
+      throw std::invalid_argument(msg);
     }
   }
   if (problem.HasBoxBounds()) {
-    throw std::invalid_argument(
-        "GaussNewtonMinimizer / LevenbergMarquardtMinimizer: the problem has box-bounded "
-        "states (VectorStateBatch::SetBounds); solve it with AugmentedLagrangianMinimizer");
+    const std::string msg =
+        caller +
+        ": the problem has box-bounded states (VectorStateBatch::SetBounds; got bounds, "
+        "expected none). Fix: solve it with SequentialQuadraticMinimizer or "
+        "AugmentedLagrangianMinimizer.";
+    LogError(msg);
+    throw std::invalid_argument(msg);
   }
 }
 
@@ -578,10 +605,12 @@ void RejectConstrained(const Problem &problem) {
 void internal::UnconstrainedMinimizer::Initialize(cudaStream_t stream, const Problem &problem) {
   if (internal::StreamIsCapturing(stream)) {
     throw std::invalid_argument(
-        "Minimizer::Initialize: the stream is being captured into a CUDA graph, but the setup "
-        "synchronizes. Fix: call Initialize() before the capture.");
+        name_ +
+        "::Initialize: the stream is being captured into a CUDA graph (got a capturing "
+        "stream, expected none), but the setup synchronizes. Fix: call Initialize() before the "
+        "capture.");
   }
-  problem.CheckDevice("Minimizer::Initialize", stream, &device_);
+  problem.CheckDevice((name_ + "::Initialize").c_str(), stream, &device_);
   structure_ = {};  // invalid until the setup below completes
   {
     auto range = profiler_domain_.CreateDomainRange("SetUpStructure");
@@ -640,7 +669,10 @@ MinimizerSummary internal::UnconstrainedMinimizer::Minimize(cudaStream_t stream,
  */
 MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cudaStream_t stream,
                                          Problem &problem, const InnerSolve &inner) {
-  if (!inner.constraints_managed) RejectConstrained(problem);
+  const std::string caller = m.name_ + "::Minimize";
+  if (!inner.constraints_managed) {
+    RejectConstrained(problem, caller);
+  }
   // Structure setup is skipped when the caller vouches for an unchanged
   // structure and the sizes agree.
   const internal::MinimizerStructure &structure = m.structure_;
@@ -648,9 +680,9 @@ MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cu
                       StructureSignature(problem) == structure.signature;
   // A call captured into a CUDA graph must not synchronize or allocate. Checked
   // before any work, so the capture stays valid.
-  internal::CheckCapture(stream, "Minimizer::Minimize", inner.fixed_iterations,
-                         !m.options_.disable_safety_checks, set_up);
-  problem.CheckDevice("Minimizer::Minimize", stream, &m.device_);
+  internal::CheckCapture(stream, caller, inner.fixed_iterations, !m.options_.disable_safety_checks,
+                         set_up);
+  problem.CheckDevice(caller.c_str(), stream, &m.device_);
   auto range = m.profiler_domain_.CreateDomainRange("Minimize");
   const MinimizerOptions &options = m.options_;
   MinimizerSystem &system = m.system_;
@@ -782,7 +814,7 @@ MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cu
       auto solve_range = m.profiler_domain_.CreateDomainRange("LinearSolve");
       SolveStep(stream, options, current, inner, m.RejectsFailedSolves(), system);
     }
-    UpdateStates(stream, m.state_ops_, current, system.step, updated);
+    internal::UpdateStates(stream, m.state_ops_, current, system.step, updated);
     if (params.line_search) partition.ResetLineSearch(stream);
     evaluate(updated, partition.NewCost());
     // Line search per subproblem: halve the steps that do not decrease their
@@ -799,7 +831,7 @@ MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cu
         if (num_shortened == 0.f) break;
       }
       partition.ScaleRows(stream, partition.StepScale(), system.step.data(), system.step.data());
-      UpdateStates(stream, m.state_ops_, current, system.step, updated);
+      internal::UpdateStates(stream, m.state_ops_, current, system.step, updated);
       evaluate(updated, partition.NewCost());
     }
     partition.SumRows(stream, system.step.data(), nullptr, nullptr, partition.StepSquared());

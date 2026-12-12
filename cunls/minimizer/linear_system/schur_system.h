@@ -131,8 +131,10 @@ class SchurSystem : public LinearSystem {
    */
   const JacobianLayout &Layout() const override { return layout_; }
 
-  /** @brief rhs = -Jᵀr, diag(H) and the landmark blocks D, one pass over the factors. */
-  /** @copydoc LinearSystem::Assemble; `batches` must be nullptr (throws otherwise). */
+  /**
+   * @brief rhs = -Jᵀr, diag(H) and the landmark blocks D, one pass over the
+   * factors; `batches` must be nullptr (throws otherwise).
+   */
   void Assemble(cudaStream_t stream, const Problem &problem, const float *jacobians,
                 const float *residuals, dvector<float> &rhs,
                 const std::vector<bool> *batches = nullptr) override;

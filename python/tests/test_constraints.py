@@ -185,9 +185,7 @@ def test_random_convex_qps_match_reference(stream):
     solver = make_solver()
     summary = solver.minimize(stream, problem)
     assert summary.converged(), summary
-    converged = [r for r in pycunls.TerminationReason
-                 if r.name in ("CostTolerance", "StateTolerance", "RelativeReductionTolerance",
-                               "NoCostDecrease")]
+    converged = [r for r in pycunls.TerminationReason if pycunls.is_convergence(r)]
     assert sum(summary.num_problems_by_reason[int(r)] for r in converged) == batch
     assert summary.max_violation <= 1e-4
     result = x.numpy().reshape(batch, n)

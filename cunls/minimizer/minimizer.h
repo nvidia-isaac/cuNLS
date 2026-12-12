@@ -72,15 +72,16 @@ enum class TerminationReason : int {
   /** Converged: the squared step norm fell below MinimizerOptions::state_tolerance. */
   StateTolerance = 3,
   /**
-   * Converged (Levenberg-Marquardt): the cost reduction the linear model
-   * predicts, relative to the cost, fell below
-   * LevenbergMarquardtMinimizerOptions::relative_reduction_tolerance.
+   * Converged (Levenberg-Marquardt, SequentialQuadraticMinimizer at a feasible
+   * point): the cost reduction the model predicts, relative to the cost, fell
+   * below the method's relative_reduction_tolerance.
    */
   RelativeReductionTolerance = 4,
   /**
-   * Converged (Gauss-Newton): a full step did not lower the cost, so the
-   * method can make no more progress. Normal at a minimum (float32 noise);
-   * with a high final cost it points to a bad Jacobian or initial guess.
+   * Converged (Gauss-Newton; SequentialQuadraticMinimizer at a feasible point;
+   * the RANSAC refinement): a step did not lower the cost, so the method can
+   * make no more progress. Normal at a minimum (float32 noise); with a high
+   * final cost it points to a bad Jacobian or initial guess.
    */
   NoCostDecrease = 5,
   /** Not converged: MinimizerOptions::max_num_iterations was reached. */
@@ -147,7 +148,8 @@ struct MinimizerSummary {
 
   /**
    * @brief Total cost at the start of each iteration (Gauss-Newton,
-   * Levenberg-Marquardt); empty for the others.
+   * Levenberg-Marquardt), the cost of each refinement iteration (RANSAC);
+   * empty for the constrained minimizers.
    */
   std::vector<float> iteration_costs;
 
@@ -192,10 +194,18 @@ struct MinimizerSummary {
    * cap was hit, steps kept being rejected, or a cost was not finite.
    */
   bool Converged() const;
+
+  /**
+   * @brief Number of subproblems that stopped for `reason`
+   * (num_problems_by_reason; 0 when not determined).
+   */
+  size_t NumProblems(TerminationReason reason) const;
 };
 
 /**
- * @brief Options common to GaussNewtonMinimizer and LevenbergMarquardtMinimizer.
+ * @brief Options of GaussNewtonMinimizer, and the base_options of
+ * LevenbergMarquardtMinimizer, AugmentedLagrangianMinimizer and
+ * SequentialQuadraticMinimizer (each documents the fields it reads).
  *
  * Convergence criteria, iteration limits, the linear solver, line search and
  * structure reuse. Every criterion is applied per subproblem (see
@@ -215,11 +225,10 @@ struct MinimizerOptions {
    * structure setup synchronizes; with reuse_structure, calls on a structure
    * Initialize() (or an earlier call) set up can be captured in a CUDA graph (a
    * captured call that would synchronize throws std::invalid_argument
-   * instead). Needs
-   * disable_safety_checks (the default): the safety checks read solver
-   * failures back after every solve. In
-   * AugmentedLagrangianMinimizerOptions::base_options it makes the whole
-   * augmented Lagrangian call real time. Default: false
+   * instead). Needs disable_safety_checks (the default): the safety checks
+   * read solver failures back after every solve. In the base_options of
+   * AugmentedLagrangianMinimizerOptions or SequentialQuadraticMinimizerOptions
+   * it makes the whole constrained call real time (see each). Default: false
    */
   bool real_time = false;
 
@@ -332,7 +341,8 @@ struct MinimizerOptions {
    * On failure the solver's Solve() returns false and a diagnostic is
    * emitted via LogError().  Levenberg-Marquardt treats a false return as
    * a rejected step and raises its damping; Gauss-Newton throws
-   * std::runtime_error (see Minimizer::RejectsFailedSolves()).
+   * std::runtime_error (see
+   * internal::UnconstrainedMinimizer::RejectsFailedSolves()).
    *
    * When true, every check listed above is skipped: no device-to-host
    * memcpy, no stream synchronization, and no in-kernel validation.
@@ -395,9 +405,9 @@ struct MinimizerOptions {
  * LevenbergMarquardtMinimizer, AugmentedLagrangianMinimizer,
  * SequentialQuadraticMinimizer and the RANSAC minimizers.
  *
- * A minimizer is constructed with its options (fixed for its lifetime),
- * bound to no problem, and caches the structure of the last problem it
- * solved (see MinimizerOptions::reuse_structure). Use a `Minimizer &` to
+ * A minimizer is constructed with its options (fixed for its lifetime) and
+ * bound to no problem; all but RANSAC cache the structure of the last problem
+ * they solved (see MinimizerOptions::reuse_structure). Use a `Minimizer &` to
  * accept any of them.
  */
 class Minimizer {
@@ -413,8 +423,9 @@ class Minimizer {
    * states hold the result (also when it did not converge).
    *
    * Enqueues work on `stream` and synchronizes it before returning, except a
-   * real-time call (MinimizerOptions::real_time), which reads nothing back
-   * and returns a summary with NaN costs and TerminationReason::NotDetermined.
+   * real-time call (MinimizerOptions::real_time), which returns a summary
+   * with NaN costs and reads at most the subproblems' outcomes back (see each
+   * class).
    *
    * @param stream CUDA stream for all device work.
    * @param problem Problem to solve; its states are updated in place.
@@ -441,9 +452,9 @@ class Minimizer {
 
   /**
    * @brief Device array of NumSubproblems() ints: the TerminationReason value
-   * of each subproblem in the last Minimize() call (NotDetermined after a
-   * real-time call). Valid until the next call. Use it to find which of many
-   * independent subproblems did not converge.
+   * of each subproblem in the last Minimize() call (NotDetermined where a
+   * real-time call did not determine it). Valid until the next call. Use it to
+   * find which of many independent subproblems did not converge.
    */
   virtual const int *SubproblemTerminationReasons() const = 0;
 
@@ -606,6 +617,18 @@ void BuildSystem(cudaStream_t stream, const Problem &problem, const MinimizerSta
                  const MinimizerOptions &options, MinimizerSystem &system,
                  MinimizerScratch &scratch, const std::vector<bool> *batches = nullptr);
 
+/** @brief updated = current ⊞ step, on each state's manifold. */
+void UpdateStates(cudaStream_t stream, StateBatchOps &state_ops, const MinimizerState &current,
+                  const dvector<float> &step, MinimizerState &updated);
+
+/**
+ * @brief Host-side signature of the problem's structure, compared by
+ * MinimizerOptions::reuse_structure: the subproblem count, every state batch
+ * with its active and constant counts and bounded components, and every
+ * residual batch with its active count and number of state pointers.
+ */
+std::vector<size_t> StructureSignature(const Problem &problem);
+
 /**
  * @brief The number of subproblems per TerminationReason in `reasons` (one int
  * per subproblem, `n` of them) into `d_counts` (kNumTerminationReasons
@@ -667,7 +690,7 @@ class UnconstrainedMinimizer : public Minimizer {
    *         message) and the wall time.
    * @throws std::invalid_argument if the problem has constraint factor
    *         batches or box-bounded states (solve those with
-   *         AugmentedLagrangianMinimizer), or its
+   *         SequentialQuadraticMinimizer or AugmentedLagrangianMinimizer), or its
    *         sizes, connectivity or partition are invalid (see
    *         Problem::CheckSizes), or if `stream` is being captured into a
    *         CUDA graph and the call would synchronize: a converging solve
@@ -713,9 +736,10 @@ class UnconstrainedMinimizer : public Minimizer {
  protected:
   /**
    * @brief For subclasses: stores the options and creates the linear system.
+   * @param name The subclass's name, e.g. "GaussNewtonMinimizer" (errors name it).
    * @param options Options common to all minimizers.
    */
-  explicit UnconstrainedMinimizer(const MinimizerOptions &options);
+  UnconstrainedMinimizer(std::string name, const MinimizerOptions &options);
 
   /**
    * @brief Options the loop runs with (for Levenberg-Marquardt the base
@@ -781,6 +805,7 @@ class UnconstrainedMinimizer : public Minimizer {
                                         Problem &problem, const internal::InnerSolve &inner);
 
   // Implementation state; the behaviour lives in minimizer.cu.
+  const std::string name_;  ///< The subclass's name, for errors.
   const MinimizerOptions options_;
   internal::MinimizerStructure structure_;  ///< Cached setup of the last problem.
   internal::MinimizerSystem system_;        ///< Linearization, linear system, step.

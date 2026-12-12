@@ -37,8 +37,9 @@ namespace cunls {
  * produced by the scatter is identical to column-major, so no transpose is
  * required for the column-major cuSOLVER API.
  *
- * Returns false from Solve() if the matrix is not positive-definite (cuSOLVER
- * reports a non-zero devInfo from potrf).
+ * With safety checks on, Factorize() returns false if the matrix is not
+ * positive-definite (cuSOLVER reports a non-zero devInfo from potrf); Solve()
+ * then returns false with NaN results.
  */
 class DenseCholeskySolver : public DenseLinearSolverBase {
  public:

@@ -30,8 +30,10 @@ class Problem;  // forward declaration; defined in cunls/minimizer/problem/probl
 /**
  * @brief The sparsity pattern a solver analyzes (SparseLinearSolver::Analyze):
  * the upper and lower triangles of a symmetric matrix, as scalar CSR or as
- * uniform BSR tiles. Exactly one of the two is set; its values are not read.
- * The solver keeps the pointer: the matrix must outlive the solver's use of it.
+ * uniform BSR tiles. Exactly one of the two is set. Its values are not read,
+ * but their array must be allocated (some backends size their storage from
+ * it). The solver keeps the pointer: the matrix must outlive the solver's use
+ * of it.
  */
 struct SparsityPattern {
   const CSRSparseMatrix *csr = nullptr;  ///< Scalar pattern, or null.
@@ -120,8 +122,11 @@ class SparseLinearSolver {
    *        and leave their solution entries unspecified (BlockSparseCholesky
    *        does); kept by pointer: its contents must stay unchanged until the
    *        next Factorize() (a row idle here has no factor to solve with later).
-   * @return false on a detected failure (a non-positive pivot with safety
-   *         checks on; the log says which).
+   * @return false on a failure detected here (a non-positive pivot with
+   *         safety checks on; the log says which). Backends that factor
+   *         lazily (BlockSparseCholesky, BlockTridiagonal) return true and
+   *         report the failure from the first Solve(); BlockSparsePCG has no
+   *         factorization. Check both results.
    */
   virtual bool Factorize(cudaStream_t stream, const int *row_active) = 0;
 

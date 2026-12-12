@@ -18,8 +18,9 @@ each, solved with `SequentialQuadraticMinimizer`
 Every pose starts at its robot's position: the solvers find the dynamics,
 the detours and the speed profile. The example prints each solver's outcome,
 largest constraint violation, objective and wall time (including the
-structure setup of the first call), and fails if SQP leaves a constraint
-violated.
+structure setup of the first call), and fails unless SQP converges on every
+robot with its constraints met. Both solvers run through the common
+`cunls::Minimizer` interface.
 
 ```bash
 ./constrained_trajectory_example

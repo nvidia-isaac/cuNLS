@@ -309,30 +309,32 @@ bounds. Each iteration, for every subproblem:
    interior-point iteration beside the objective's :math:`H`, the bound rows
    land on the diagonal, and the predictor and the corrector solve with one
    factorization. Constraint rows are **elastic**: violating
-   a linearized row costs ``elastic_penalty`` per unit, so the QP has a
+   a linearized row costs ``initial_elastic_penalty`` per unit, so the QP has a
    solution even where the linearization has no feasible step; bounds are
    hard;
 3. takes the step, halved while it does not lower the :math:`\ell_1` merit
    function :math:`f + \nu \sum \text{violation}` (:math:`\nu` above the
    QP's multipliers);
-4. stops when feasible and stationary (a negligible QP step or predicted
-   decrease), or when it makes no progress.
+4. stops when feasible and stationary (a negligible step or predicted
+   decrease of a QP that finished, not one cut off at ``qp_iterations``), or
+   when it makes no progress.
 
-The damping :math:`\lambda` is the curvature the Gauss-Newton model missed
-along the last accepted step (measured by the line search), so steps along
-curved constraints shorten where the model overshoots. The elastic penalty
-starts at ``elastic_penalty`` (10) and grows tenfold per subproblem (up to
-``max_elastic_penalty``) while the QP's multipliers reach it and the violation
-stops falling. Every decision is per subproblem, on the device.
+The damping :math:`\lambda` (``initial_lambda``, as in Levenberg-Marquardt)
+is the curvature the Gauss-Newton model missed along the last accepted step
+(measured by the line search), so steps along curved constraints shorten where
+the model overshoots; a rejected step multiplies it by 10 (at most
+:math:`10^8`). The elastic penalty starts at ``initial_elastic_penalty`` (10)
+and grows tenfold per subproblem (up to ``max_elastic_penalty``) while the QP's
+multipliers reach it and the violation stops falling. Every decision is per subproblem, on the device.
 
 Options (``SequentialQuadraticMinimizerOptions``)
    ``base_options`` (linear solver, Jacobian mode; ``max_num_iterations`` =
    SQP iterations, default 30; ``max_line_search_steps``, default 5;
    ``state_tolerance``; ``real_time``; ``reuse_structure``),
    ``constraint_tolerance`` (1e-4), ``qp_iterations`` (25, interior-point
-   iterations per QP at most), ``qp_tolerance``, ``elastic_penalty`` /
-   ``max_elastic_penalty``, ``relative_decrease_tolerance``,
-   ``initial_damping``, ``regularization``, ``qp_warm_start``.
+   iterations per QP at most), ``qp_tolerance``, ``initial_elastic_penalty`` /
+   ``max_elastic_penalty``, ``relative_reduction_tolerance``,
+   ``initial_lambda``, ``regularization``, ``qp_warm_start``.
    ``base_options.linear_system`` must be ``Assembled`` and
    ``column_scaling`` ``None``. Every exact solver works; ``BlockSparsePCG``
    is accepted with a warning (its inexact solves can stall the interior

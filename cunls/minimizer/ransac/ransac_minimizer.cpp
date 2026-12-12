@@ -69,10 +69,19 @@ RansacMinimizer::RansacMinimizer(const RansacMinimizerOptions &options,
     : options_(options), settings_(settings) {}
 
 MinimizerSummary RansacMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
+  if (internal::StreamIsCapturing(stream)) {
+    throw std::invalid_argument(
+        "RansacMinimizer::Minimize: the stream is being captured into a CUDA graph (got a "
+        "capturing stream, expected none), but RANSAC synchronizes. Fix: run Minimize() "
+        "outside the capture.");
+  }
   problem.CheckDevice("RansacMinimizer::Minimize", stream, &device_);
+  statistics_ = RansacStatistics{};  // Not the previous call's, should this one throw.
   // Derived state data (articulation link poses) must match the coordinates
   // before the hypothesis slots copy the states.
-  for (StateBatch *batch : problem.GetStateBatches()) RefreshDerivedStateData(batch, stream);
+  for (StateBatch *batch : problem.GetStateBatches()) {
+    RefreshDerivedStateData(batch, stream);
+  }
   const MinimizerSummary summary =
       ransac_internal::RunRansac(stream, problem, options_, settings_, context_, statistics_);
   const int reason = static_cast<int>(summary.termination_reason);

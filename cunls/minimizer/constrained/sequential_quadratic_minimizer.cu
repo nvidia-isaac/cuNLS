@@ -26,6 +26,7 @@
 
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
+#include "cunls/minimizer/constrained/constrained_kernels.cuh"
 #include "cunls/minimizer/constrained/sequential_quadratic_minimizer.h"
 #include "cunls/minimizer/linear_system/linear_system.h"
 #include "cunls/minimizer/problem/residual_batch.h"
@@ -35,12 +36,25 @@
 namespace cunls {
 namespace {
 
-constexpr int kThreads = 256;
-/// Rejections the QP damping needs to escalate from 1e-4 to its cap 1e8; added
-/// to max_consecutive_rejected_steps (as Levenberg-Marquardt widens it).
-constexpr int kDampingEscalation = 12;
+using constrained_kernels::AtomicMaxNonNegative;
+using constrained_kernels::Blocks;
+using constrained_kernels::Fill;
+using constrained_kernels::kThreads;
+using constrained_kernels::ProblemOf;
+using constrained_kernels::Zero;
 
-unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
+/// QP damping λ after a rejected step: at least this (whatever initial_lambda).
+constexpr float kMinRejectedDamping = 1e-4f;
+/// Largest QP damping λ (after rejections and after the secant update alike).
+constexpr float kMaxDamping = 1e8f;
+/// Factor on λ after a rejected step.
+constexpr float kDampingIncrease = 10.f;
+/// Smallest factor on λ after an accepted step (the secant may keep it higher).
+constexpr float kDampingDecrease = 0.3f;
+/// Rejections λ needs to escalate from kMinRejectedDamping to kMaxDamping;
+/// added to max_consecutive_rejected_steps when that is positive (as
+/// Levenberg-Marquardt widens it).
+constexpr int kDampingEscalation = 12;
 
 // Read-back slots (d_out_).
 constexpr int kOutObjective = 0;
@@ -58,51 +72,8 @@ __host__ __device__ constexpr int Reason(TerminationReason reason) {
 
 /// InteriorPointQp::Outcome() of a subproblem whose QP failed before its first step.
 constexpr int kQpFailed = static_cast<int>(internal::QpOutcome::kFailed);
-
-__device__ __forceinline__ int ProblemOf(const int *map, size_t i) {
-  return map != nullptr ? map[i] : 0;
-}
-
-/** Atomic max of a non-negative float (IEEE order equals int order for v >= 0). */
-__device__ __forceinline__ void AtomicMaxNonNegative(float *address, float v) {
-  atomicMax(reinterpret_cast<int *>(address), __float_as_int(fmaxf(v, 0.f)));
-}
-
-__global__ void fill_kernel(float *x, size_t n, float value) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) {
-    x[i] = value;
-  }
-}
-
-__global__ void fill_int_kernel(int *x, size_t n, int value) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) {
-    x[i] = value;
-  }
-}
-
-void FillInt(cudaStream_t stream, int *x, size_t n, int value) {
-  if (n == 0) {
-    return;
-  }
-  fill_int_kernel<<<Blocks(n), kThreads, 0, stream>>>(x, n, value);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
-
-void Fill(cudaStream_t stream, float *x, size_t n, float value) {
-  if (n == 0) {
-    return;
-  }
-  fill_kernel<<<Blocks(n), kThreads, 0, stream>>>(x, n, value);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
-
-void Zero(cudaStream_t stream, float *x, size_t n) {
-  if (n > 0) {
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(x, 0, n * sizeof(float), stream));
-  }
-}
+/// InteriorPointQp::Outcome() of a QP still iterating when its budget ended.
+constexpr int kQpRunning = static_cast<int>(internal::QpOutcome::kRunning);
 
 /** active[p] = whether subproblem p is still running (its QP is solved). */
 __global__ void qp_active_kernel(size_t num_problems, const int *status, int *active) {
@@ -166,6 +137,13 @@ __global__ void line_search_accept_kernel(size_t num_problems, const float *obje
   atomicAdd(pending, 1.f);
 }
 
+/** λ after a rejected step: kDampingIncrease times more, within [kMinRejectedDamping, kMaxDamping].
+ */
+__device__ __forceinline__ float RejectedDamping(float lambda, float initial_lambda) {
+  return fminf(fmaxf(kDampingIncrease * lambda, fmaxf(initial_lambda, kMinRejectedDamping)),
+               kMaxDamping);
+}
+
 /** Line-search end: pending subproblems take no step. */
 __global__ void line_search_end_kernel(size_t num_problems, float *accepted) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -179,7 +157,8 @@ __global__ void line_search_end_kernel(size_t num_problems, float *accepted) {
  * description). The damping of an accepted step is the curvature the model
  * missed along it: with the objective f(α) at the accepted length α, the
  * secant curvature 2 (f(α) - f(0) + α l) / α² (l = -gᵀδ the model's linear
- * decrease) less the model's δᵀHδ, per unit ‖δ‖²; never below 0.3 λ.
+ * decrease) less the model's δᵀHδ, per unit ‖δ‖²; never below
+ * kDampingDecrease λ, never above kMaxDamping.
  */
 __global__ void control_kernel(size_t num_problems, const float *objective,
                                const float *previous_objective, const float *violation_sum,
@@ -188,9 +167,9 @@ __global__ void control_kernel(size_t num_problems, const float *objective,
                                const float *step_squared, const float *predicted,
                                const float *curvature, const float *accepted, const float *nu,
                                float tolerance, float state_tolerance,
-                               float relative_decrease_tolerance, int max_stalled,
-                               float initial_damping, float max_penalty, int *stalled,
-                               float *lambda, float *penalty, int *status) {
+                               float relative_reduction_tolerance, int max_stalled,
+                               float initial_lambda, float max_penalty, int *stalled, float *lambda,
+                               float *penalty, int *status) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (p >= num_problems || status[p] != kRunning) {
     return;
@@ -203,7 +182,7 @@ __global__ void control_kernel(size_t num_problems, const float *objective,
   // A failed QP is a rejected step: more damping, no convergence test (its
   // step is no solution); repeated failures stop the subproblem.
   if (qp_outcome[p] == kQpFailed) {
-    lambda[p] = fminf(fmaxf(10.f * lambda[p], fmaxf(initial_damping, 1e-4f)), 1e8f);
+    lambda[p] = RejectedDamping(lambda[p], initial_lambda);
     stalled[p] += 1;
     if (max_stalled > 0 && stalled[p] >= max_stalled) {
       status[p] = Reason(TerminationReason::NonFiniteStep);
@@ -217,17 +196,19 @@ __global__ void control_kernel(size_t num_problems, const float *objective,
   // feasible there too, or a step that only restores feasibility (its
   // predicted change measured where the objective was flat) would stop a
   // subproblem that can still descend.
+  // A QP cut off by its iteration budget gives a partial step: not a stationarity test.
+  const bool qp_solved = qp_outcome[p] != kQpRunning;
   const bool small = step_squared[p] <= state_tolerance;
-  const bool flat = fabsf(predicted[p]) <= relative_decrease_tolerance * fabsf(objective[p]);
-  if (feasible && previous_violation_max[p] <= tolerance && (small || flat)) {
+  const bool flat = fabsf(predicted[p]) <= relative_reduction_tolerance * fabsf(objective[p]);
+  if (qp_solved && feasible && previous_violation_max[p] <= tolerance && (small || flat)) {
     status[p] = small ? Reason(TerminationReason::StateTolerance)
                       : Reason(TerminationReason::RelativeReductionTolerance);
     return;
   }
-  // The QP's multipliers at the elastic penalty (ν = 1.1 max |z| + 1e-3) while
+  // The QP's multipliers at the elastic penalty (ν = kMeritMargin max |z| + kMeritFloor) while
   // the violation stops falling: the solution needs a larger multiplier than
   // M allows. Raising M is progress, not a stall.
-  const bool saturated = nu[p] >= 0.99f * (1.1f * penalty[p]);
+  const bool saturated = nu[p] >= 0.99f * (internal::InteriorPointQp::kMeritMargin * penalty[p]);
   const bool stuck = !(violation_sum[p] < 0.9f * previous_violation[p]);
   if (!feasible && saturated && stuck && penalty[p] < max_penalty) {
     penalty[p] = fminf(10.f * penalty[p], max_penalty);
@@ -244,9 +225,10 @@ __global__ void control_kernel(size_t num_problems, const float *objective,
     const float linear = predicted[p] + 0.5f * curvature[p];
     const float secant = 2.f * (objective[p] - previous_objective[p] + a * linear) / (a * a);
     const float missing = (secant - curvature[p]) / fmaxf(step_squared[p], 1e-30f);
-    lambda[p] = fmaxf(0.3f * lambda[p], isfinite(missing) ? missing : 0.f);
+    lambda[p] =
+        fminf(fmaxf(kDampingDecrease * lambda[p], isfinite(missing) ? missing : 0.f), kMaxDamping);
   } else {
-    lambda[p] = fminf(fmaxf(10.f * lambda[p], fmaxf(initial_damping, 1e-4f)), 1e8f);
+    lambda[p] = RejectedDamping(lambda[p], initial_lambda);
   }
   if (max_stalled > 0 && stalled[p] >= max_stalled) {
     // No more progress: at a feasible point that is convergence, as for Gauss-Newton.
@@ -296,52 +278,6 @@ __global__ void finish_status_kernel(size_t num_problems, int *status) {
   }
 }
 
-/** Host-side size signature of the problem's structure (reuse_structure). */
-std::vector<size_t> SizeSignature(const Problem &problem) {
-  std::vector<size_t> signature;
-  signature.push_back(problem.NumProblems());
-  for (const StateBatch *batch : problem.GetStateBatches()) {
-    signature.push_back(reinterpret_cast<size_t>(batch));
-    signature.push_back(batch->NumActiveStates());
-    signature.push_back(batch->NumConstStates());
-    // Bounds added or removed (or other bounded components) change the QP's bound rows; new
-    // values in the same arrays do not.
-    const bool bounded = HasBoxBounds(batch);
-    signature.push_back(bounded ? 1 : 0);
-    signature.push_back(
-        bounded ? reinterpret_cast<size_t>(
-                      dynamic_cast<const BoxBoundedStates *>(batch)->BoundedComponentOffsets())
-                : 0);
-  }
-  const auto &residual_batches = problem.GetResidualBatches();
-  for (size_t i = 0; i < residual_batches.size(); ++i) {
-    signature.push_back(reinterpret_cast<size_t>(residual_batches[i].GetFactorBatch()));
-    signature.push_back(residual_batches[i].GetFactorBatch()->NumActiveFactors());
-    signature.push_back(problem.NumStatePointers(i));
-  }
-  return signature;
-}
-
-/** x ⊞ step for every state batch. */
-void Plus(cudaStream_t stream, StateBatchOps &state_ops, const MinimizerState &x,
-          const dvector<float> &step, MinimizerState &out) {
-  std::vector<const float *> in;
-  for (const auto &v : x.GetStates()) {
-    in.push_back(v.data());
-  }
-  std::vector<float *> result;
-  for (auto &v : out.GetStates()) {
-    result.push_back(v.data());
-  }
-  state_ops.Plus(stream, in, step, result);
-}
-
-/** The subproblems of `summary` that stopped for `reason`. */
-size_t Count(const MinimizerSummary &summary, TerminationReason reason) {
-  const auto r = static_cast<size_t>(reason);
-  return r < summary.num_problems_by_reason.size() ? summary.num_problems_by_reason[r] : 0;
-}
-
 /** The summary's message. */
 std::string Describe(const MinimizerSummary &s, const SequentialQuadraticMinimizerOptions &options,
                      size_t num_problems) {
@@ -360,18 +296,19 @@ std::string Describe(const MinimizerSummary &s, const SequentialQuadraticMinimiz
         << s.num_iterations << " SQP iterations (" << s.num_inner_iterations
         << " interior-point iterations).";
   } else if (reason == TerminationReason::NonFiniteCost) {
-    out << "Failed: " << Count(s, TerminationReason::NonFiniteCost) << " of " << num_problems
+    out << "Failed: " << s.NumProblems(TerminationReason::NonFiniteCost) << " of " << num_problems
         << " subproblems reached a non-finite objective, constraint value or step. Fix: check "
            "that measurements and initial states are finite and that every factor and "
            "constraint is defined at the states.";
   } else if (reason == TerminationReason::NonFiniteStep) {
-    out << "Failed: the QP of " << Count(s, TerminationReason::NonFiniteStep) << " of "
+    out << "Failed: the QP of " << s.NumProblems(TerminationReason::NonFiniteStep) << " of "
         << num_problems
         << " subproblems kept failing (a failed factorization or a non-finite direction, also "
            "at the largest damping). Fix: check the problem for a free gauge or an "
            "unconstrained state (pycunls.diagnose), and that the linear solver suits it.";
   } else if (reason == TerminationReason::Infeasible) {
-    out << "Not converged: " << Count(s, TerminationReason::Infeasible) << " of " << num_problems
+    out << "Not converged: " << s.NumProblems(TerminationReason::Infeasible) << " of "
+        << num_problems
         << " subproblems make no progress while their constraints do not hold (max violation "
         << s.max_violation
         << "): the constraints cannot be met together near the reached point, or need a "
@@ -379,8 +316,8 @@ std::string Describe(const MinimizerSummary &s, const SequentialQuadraticMinimiz
            "subproblems (SubproblemTerminationReasons() names them), scale the constraint rows "
            "(the batch scale), or start from another guess.";
   } else if (reason == TerminationReason::MaxIterations) {
-    out << "Not converged: " << Count(s, TerminationReason::MaxIterations) << " of " << num_problems
-        << " subproblems still iterating after " << s.num_iterations
+    out << "Not converged: " << s.NumProblems(TerminationReason::MaxIterations) << " of "
+        << num_problems << " subproblems still iterating after " << s.num_iterations
         << " SQP iterations (max violation " << s.max_violation
         << "). Fix: raise base_options.max_num_iterations, or start closer to a feasible "
            "point.";
@@ -396,49 +333,53 @@ SequentialQuadraticMinimizer::SequentialQuadraticMinimizer(
     const SequentialQuadraticMinimizerOptions &options)
     : options_(options) {
   auto reject = [](const std::string &what) {
-    const std::string msg = "SequentialQuadraticMinimizer: " + what;
+    const std::string msg = "SequentialQuadraticMinimizer::SequentialQuadraticMinimizer: " + what;
     LogError(msg);
     throw std::invalid_argument(msg);
   };
+  auto out_of_range = [&reject](const char *name, float value, const char *expected,
+                                const char *fix) {
+    reject(std::string(name) + " is out of range (got " + std::to_string(value) + ", expected " +
+           expected + "). Fix: " + fix + ".");
+  };
   if (!(options.constraint_tolerance > 0.f)) {
-    reject("constraint_tolerance must be positive (got " +
-           std::to_string(options.constraint_tolerance) + "). Fix: e.g. 1e-4.");
+    out_of_range("constraint_tolerance", options.constraint_tolerance, "> 0", "e.g. 1e-4");
   }
-  if (!(options.elastic_penalty > 0.f)) {
-    reject("elastic_penalty must be positive (got " + std::to_string(options.elastic_penalty) +
-           "). Fix: e.g. 10.");
+  if (!(options.initial_elastic_penalty > 0.f)) {
+    out_of_range("initial_elastic_penalty", options.initial_elastic_penalty, "> 0", "e.g. 10");
   }
-  if (!(options.relative_decrease_tolerance >= 0.f)) {
-    reject("relative_decrease_tolerance must be >= 0 (got " +
-           std::to_string(options.relative_decrease_tolerance) + "). Fix: e.g. 1e-6.");
+  if (!(options.max_elastic_penalty >= options.initial_elastic_penalty)) {
+    out_of_range("max_elastic_penalty", options.max_elastic_penalty, ">= initial_elastic_penalty",
+                 "e.g. 1e6");
   }
-  if (!(options.initial_damping >= 0.f)) {
-    reject("initial_damping must be >= 0 (got " + std::to_string(options.initial_damping) +
-           "). Fix: e.g. 1e-6.");
+  if (!(options.relative_reduction_tolerance >= 0.f)) {
+    out_of_range("relative_reduction_tolerance", options.relative_reduction_tolerance, ">= 0",
+                 "e.g. 1e-6");
   }
-  if (!(options.max_elastic_penalty >= options.elastic_penalty)) {
-    reject("max_elastic_penalty must be at least elastic_penalty (got " +
-           std::to_string(options.max_elastic_penalty) + " and " +
-           std::to_string(options.elastic_penalty) + "). Fix: e.g. 1e6.");
+  if (!(options.qp_tolerance >= 0.f)) {
+    out_of_range("qp_tolerance", options.qp_tolerance, ">= 0", "e.g. 1e-7");
+  }
+  if (!(options.initial_lambda >= 0.f)) {
+    out_of_range("initial_lambda", options.initial_lambda, ">= 0", "e.g. 1e-6");
   }
   if (!(options.regularization > 0.f)) {
-    reject("regularization must be positive (got " + std::to_string(options.regularization) +
-           "). Fix: e.g. 1e-6.");
+    out_of_range("regularization", options.regularization, "> 0", "e.g. 1e-6");
   }
   if (options.qp_iterations == 0 || options.base_options.max_num_iterations == 0) {
     reject("qp_iterations and base_options.max_num_iterations must be positive (got " +
            std::to_string(options.qp_iterations) + " and " +
-           std::to_string(options.base_options.max_num_iterations) + "). Fix: e.g. 25 and 30.");
+           std::to_string(options.base_options.max_num_iterations) +
+           ", expected > 0). Fix: e.g. 25 and 30.");
   }
   if (options.base_options.linear_system != LinearSystemType::Assembled) {
     reject(
-        "base_options.linear_system must be Assembled (got SchurComplement): the interior "
-        "point adds its row weights to the assembled normal equations. Fix: set "
-        "LinearSystemType::Assembled.");
+        "base_options.linear_system is not Assembled (got SchurComplement, expected "
+        "Assembled): the interior point adds its row weights to the assembled normal equations. "
+        "Fix: set LinearSystemType::Assembled.");
   }
   if (options.base_options.column_scaling != ColumnScaling::None) {
     reject(
-        "base_options.column_scaling must be None (got HessianDiagonal). Fix: set "
+        "base_options.column_scaling is not None (got HessianDiagonal, expected None). Fix: set "
         "ColumnScaling::None.");
   }
   if (options.base_options.sparse_linear_solver_type == SparseLinearSolverType::BlockSparsePCG) {
@@ -488,8 +429,8 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   }
   d_out_.resize(kNumOut);
   h_out_.resize(kNumOut);
-  reason_counts_.resize(kNumTerminationReasons);
-  h_reason_counts_.resize(kNumTerminationReasons);
+  scratch_.d_termination_counts.resize(kNumTerminationReasons);
+  scratch_.h_termination_counts.resize(kNumTerminationReasons);
   // Without free states only the merit is evaluated (the constraints may still be violated):
   // the rows and the merit layout are set up, the objective's system is not.
   partition_.Build(stream, problem, current_, num_free);
@@ -520,7 +461,7 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   if (num_free == 0) {
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
     structure_.problem = &problem;
-    structure_.signature = SizeSignature(problem);
+    structure_.signature = internal::StructureSignature(problem);
     return;
   }
   // The objective's system at the current states (sizes the shared helpers'
@@ -538,7 +479,7 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   }
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   structure_.problem = &problem;
-  structure_.signature = SizeSignature(problem);
+  structure_.signature = internal::StructureSignature(problem);
 }
 
 void SequentialQuadraticMinimizer::EvaluateMerit(cudaStream_t stream, const Problem &problem,
@@ -573,7 +514,7 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
   const MinimizerOptions &base = options_.base_options;
   const bool fixed = base.real_time;
   const bool set_up = base.reuse_structure && structure_.problem == &problem &&
-                      SizeSignature(problem) == structure_.signature;
+                      internal::StructureSignature(problem) == structure_.signature;
   // A call captured into a CUDA graph must not synchronize or allocate. Checked before any
   // work, so the capture stays valid.
   if (internal::CheckCapture(stream, "SequentialQuadraticMinimizer::Minimize", fixed,
@@ -651,22 +592,23 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
       return done();
     }
     report();
-    internal::CountTerminationReasons(stream, status_.data(), num_problems_, reason_counts_.data());
-    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(h_reason_counts_.data(), reason_counts_.data(),
-                                        kNumTerminationReasons * sizeof(unsigned int),
-                                        cudaMemcpyDeviceToHost, stream));
+    internal::CountTerminationReasons(stream, status_.data(), num_problems_,
+                                      scratch_.d_termination_counts.data());
+    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(
+        scratch_.h_termination_counts.data(), scratch_.d_termination_counts.data(),
+        kNumTerminationReasons * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
     read_back();
     summary.initial_cost = summary.final_cost = h_out_[kOutObjective];
     summary.max_violation = h_out_[kOutMaxViolation];
-    internal::SetTermination(h_reason_counts_.data(), summary);
+    internal::SetTermination(scratch_.h_termination_counts.data(), summary);
     return done();
   }
 
   // Start: every subproblem running, the merit at the initial states.
-  FillInt(stream, status_.data(), num_problems_, kRunning);
-  FillInt(stream, stalled_.data(), num_problems_, 0);
-  Fill(stream, lambda_.data(), num_problems_, options_.initial_damping);
-  Fill(stream, penalty_.data(), num_problems_, options_.elastic_penalty);
+  Fill(stream, status_.data(), num_problems_, kRunning);
+  Fill(stream, stalled_.data(), num_problems_, 0);
+  Fill(stream, lambda_.data(), num_problems_, options_.initial_lambda);
+  Fill(stream, penalty_.data(), num_problems_, options_.initial_elastic_penalty);
   EvaluateMerit(stream, problem, current_, objective_.data(), violation_sum_.data(),
                 violation_max_.data());
   summary.initial_cost = std::numeric_limits<float>::quiet_NaN();
@@ -691,6 +633,11 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
   LinearSystem &linear = *system_.linear_system;
   const int *row_problem = partition_.RowProblem();
   const size_t line_search_steps = base.max_line_search_steps;
+  // 0 disables the stall stop (MinimizerOptions::max_consecutive_rejected_steps).
+  const int max_stalled =
+      base.max_consecutive_rejected_steps > 0
+          ? static_cast<int>(base.max_consecutive_rejected_steps) + kDampingEscalation
+          : 0;
   for (summary.num_iterations = 0; summary.num_iterations < base.max_num_iterations;) {
     auto it_range = profiler_domain_.CreateDomainRange("Iteration");
     // 1. Linearization: the objective (H, -g) without the constraint batches,
@@ -732,7 +679,7 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     for (size_t j = 0; j <= line_search_steps; ++j) {
       partition_.ScaleRows(stream, alpha_.data(), step.data(), scaled_step_.data());
-      Plus(stream, state_ops_, current_, scaled_step_, trial_);
+      internal::UpdateStates(stream, state_ops_, current_, scaled_step_, trial_);
       EvaluateMerit(stream, problem, trial_, trial_objective_.data(), trial_violation_sum_.data(),
                     trial_violation_max_.data());
       Zero(stream, d_out_.data() + kOutPending, 1);
@@ -756,7 +703,7 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     // 4. The accepted steps (0 for the others), the merit there, the stopping rules.
     partition_.ScaleRows(stream, accepted_alpha_.data(), step.data(), scaled_step_.data());
-    Plus(stream, state_ops_, current_, scaled_step_, trial_);
+    internal::UpdateStates(stream, state_ops_, current_, scaled_step_, trial_);
     std::swap(current_, trial_);
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(previous_objective_.data(), objective_.data(),
                                         num_problems_ * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -774,10 +721,9 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
         previous_violation_.data(), violation_max_.data(), previous_violation_max_.data(),
         qp_.Outcome(), step_squared_.data(), predicted_.data(), curvature_.data(),
         accepted_alpha_.data(), nu_.data(), options_.constraint_tolerance, base.state_tolerance,
-        options_.relative_decrease_tolerance,
-        static_cast<int>(base.max_consecutive_rejected_steps) + kDampingEscalation,
-        options_.initial_damping, options_.max_elastic_penalty, stalled_.data(), lambda_.data(),
-        penalty_.data(), status_.data());
+        options_.relative_reduction_tolerance, max_stalled, options_.initial_lambda,
+        options_.max_elastic_penalty, stalled_.data(), lambda_.data(), penalty_.data(),
+        status_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     summary.num_iterations++;
     if (!fixed) {
@@ -804,14 +750,15 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
   // Why each subproblem stopped, counted and read back with the final slots.
   finish_status_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, status_.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
-  internal::CountTerminationReasons(stream, status_.data(), num_problems_, reason_counts_.data());
-  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(h_reason_counts_.data(), reason_counts_.data(),
-                                      kNumTerminationReasons * sizeof(unsigned int),
-                                      cudaMemcpyDeviceToHost, stream));
+  internal::CountTerminationReasons(stream, status_.data(), num_problems_,
+                                    scratch_.d_termination_counts.data());
+  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(
+      scratch_.h_termination_counts.data(), scratch_.d_termination_counts.data(),
+      kNumTerminationReasons * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
   read_back();
   summary.final_cost = h_out_[kOutObjective];
   summary.max_violation = h_out_[kOutMaxViolation];
-  internal::SetTermination(h_reason_counts_.data(), summary);
+  internal::SetTermination(scratch_.h_termination_counts.data(), summary);
   return done();
 }
 

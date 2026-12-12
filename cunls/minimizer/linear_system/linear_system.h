@@ -62,9 +62,9 @@ struct SystemModifications {
   /// d: one value per column added to the diagonal of S (H + C) S, or null for none (the
   /// Levenberg-Marquardt damping; the interior point's regularization and bound rows).
   const dvector<float> *damping = nullptr;
-  /// m: one value per column, or null for none; columns with m = 0 get a zero row and column
-  /// and a unit diagonal, so their step is 0 (the caller zeroes their right-hand side). The
-  /// augmented Lagrangian holds its active bounds this way.
+  /// m: one value per column, 0 or 1, or null for none; columns with m = 0 get a zero row and
+  /// column and a positive diagonal, so their step is 0 (the caller zeroes their right-hand
+  /// side). The augmented Lagrangian holds its active bounds this way.
   const dvector<float> *mask = nullptr;
   /// One int per column, or null for all: the columns whose step is needed (row r when
   /// row_active[r] != 0; the subproblems still iterating). The solver may skip the others,
@@ -81,7 +81,7 @@ struct SystemModifications {
 struct JacobianLayout {
   /// Floats of the buffer: the Jacobian blocks of every active factor, batches in problem order.
   size_t num_values = 0;
-  /// Per residual batch: the order its factors are evaluated in (item t evaluates factor
+  /// Per residual batch: the order its factors are evaluated in (slot t evaluates factor
   /// order[t]; FactorBatch::Evaluate's factor_ids), or null for the natural order.
   std::vector<const int *> evaluation_order;
 };
@@ -179,7 +179,9 @@ class LinearSystem {
 
   /**
    * @brief Factors N for `modifications` (see the class description).
-   * @return false on a detected failure (a singular N with safety checks on).
+   * @return false on a failure detected here (a singular N with safety checks
+   *         on); lazy backends and SchurSystem report it from Solve()
+   *         instead (see SparseLinearSolver::Factorize): check both results.
    */
   virtual bool Factorize(cudaStream_t stream, const SystemModifications &modifications) = 0;
 

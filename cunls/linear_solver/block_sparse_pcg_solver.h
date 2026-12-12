@@ -149,10 +149,7 @@ struct BlockSparsePCGOptions {
    * @ref BaHessianProduct, and the GPU is sm_80 or newer.  @ref Analyze
    * validates this and otherwise keeps @c kGeneric, logging a warning that
    * names the reason (not repeated for the same reason until the product is
-   * built again).  @ref Solve repeats the check when it is given a matrix
-   * with other row offset or column index buffers, another storage block
-   * size or another entry count than the last check; a pattern rewritten in
-   * place in the same buffers with the same entry count needs
+   * built again).  A new pattern (also one rewritten in place) needs
    * @ref Analyze, as for the CSR SpMV plan.  If the cooperative launch
    * does not fit at solve time (e.g. a reduced SM share under MPS), that
    * solve and later ones use @c kGeneric, whose products are
@@ -289,11 +286,12 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
   bool BuildSegmentTables(int matrix_dim);
 
   /**
-   * @brief Shared part of Analyze: layout, segments, BA product and scratch.
+   * @brief Shared part of Analyze: layout, segments and scratch.
    * @param problem The Analyze call's problem (its state batches set
    *        @ref problem_layout_).
+   * @param n Matrix rows.
    */
-  bool AnalyzeCommon(cudaStream_t stream, const Problem *problem, int n);
+  bool AnalyzeCommon(cudaStream_t stream, const Problem &problem, int n);
 
   /** @brief Builds the generic-API SpMV plan used by the CSR path only. */
   void AnalyzeCsrSpMV(cudaStream_t stream, const CSRSparseMatrix &spd_matrix);

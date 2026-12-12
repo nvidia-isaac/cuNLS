@@ -1039,61 +1039,62 @@ bool BlockSparsePCGSolver::BuildSegmentTables(int matrix_dim) {
 
 bool BlockSparsePCGSolver::Analyze(cudaStream_t stream, const Problem &problem,
                                    const SparsityPattern &pattern) {
-  if ((pattern.csr == nullptr) == (pattern.bsr == nullptr)) {
-    LogError("BlockSparsePCGSolver::Analyze: needs exactly one of a CSR and a BSR pattern");
-    return false;
-  }
-  if (pattern.bsr != nullptr) {
-    bsr_view_ = pattern.bsr;
-    csr_view_ = nullptr;
-    values_.resize(pattern.bsr->values.size());
-    return AnalyzeCommon(stream, &problem, pattern.bsr->NumRows());
-  }
-  csr_view_ = pattern.csr;
+  // A failure leaves the solver without a pattern (Factorize() and Solve() then fail), never
+  // with views of the new pattern beside the sizes of the old one.
+  csr_view_ = nullptr;
   bsr_view_ = nullptr;
-  values_.resize(pattern.csr->values.size());
-  if (!AnalyzeCommon(stream, &problem, static_cast<int>(pattern.csr->NumRows()))) {
+  matrix_size_ = 0;
+  if ((pattern.csr == nullptr) == (pattern.bsr == nullptr)) {
+    LogError(
+        "BlockSparsePCGSolver::Analyze: needs exactly one of a CSR and a BSR pattern (got {}). "
+        "Fix: pass SparsityPattern::csr or ::bsr.",
+        pattern.csr == nullptr ? "none" : "both");
     return false;
   }
-  AnalyzeCsrSpMV(stream, *pattern.csr);
+  const int n =
+      pattern.bsr != nullptr ? pattern.bsr->NumRows() : static_cast<int>(pattern.csr->NumRows());
+  if (!AnalyzeCommon(stream, problem, n)) {
+    return false;
+  }
+  bsr_view_ = pattern.bsr;
+  csr_view_ = pattern.csr;
+  values_.resize(pattern.bsr != nullptr ? pattern.bsr->values.size() : pattern.csr->values.size());
+  AnalyzeBaProduct(stream);
+  if (csr_view_ != nullptr) {
+    AnalyzeCsrSpMV(stream, *pattern.csr);
+  }
   return true;
 }
 
 /** @brief Checks sizes and sets up the block layout, segment tables, BA product and scratch. */
-bool BlockSparsePCGSolver::AnalyzeCommon(cudaStream_t stream, const Problem *problem, int n) {
-  // With @p problem, the layout follows its state batches (when it has any):
-  // each non-empty batch contributes a segment with `size = TangentSize()`
-  // and `count = NumActiveStates() - NumConstStates()`; consecutive segments
-  // of equal size are merged (typically 1 entry for PGO, 2 for SBA).
-  // Re-deriving on every Analyze lets one solver serve a stream of
-  // differently-sized problems. A problem without state batches (a raw
-  // matrix) uses options_.block_layout or the uniform block_size. Without
-  // @p problem (Solve re-initializing after a size or pattern change) the
-  // last derived layout is kept while it still covers the matrix.
-  // options_ is never modified.
-  if (problem != nullptr) {
-    problem_layout_.clear();
-    for (const auto *sb : problem->GetStateBatches()) {
-      if (sb == nullptr) {
-        continue;
-      }
-      int t = static_cast<int>(sb->TangentSize());
-      int count = static_cast<int>(sb->NumActiveStates() - sb->NumConstStates());
-      if (count == 0) {
-        continue;
-      }
-      if (!problem_layout_.empty() && problem_layout_.back().second == t) {
-        problem_layout_.back().first += count;
-      } else {
-        problem_layout_.emplace_back(count, t);
-      }
+bool BlockSparsePCGSolver::AnalyzeCommon(cudaStream_t stream, const Problem &problem, int n) {
+  // The layout follows the problem's state batches (when it has any): each
+  // non-empty batch contributes a segment with `size = TangentSize()` and
+  // `count = NumActiveStates() - NumConstStates()`; consecutive segments of
+  // equal size are merged (typically 1 entry for PGO, 2 for SBA). Re-deriving
+  // on every Analyze lets one solver serve a stream of differently-sized
+  // problems. A problem without state batches (a raw matrix) uses
+  // options_.block_layout or the uniform block_size. options_ is never modified.
+  problem_layout_.clear();
+  for (const auto *sb : problem.GetStateBatches()) {
+    if (sb == nullptr) {
+      continue;
+    }
+    int t = static_cast<int>(sb->TangentSize());
+    int count = static_cast<int>(sb->NumActiveStates() - sb->NumConstStates());
+    if (count == 0) {
+      continue;
+    }
+    if (!problem_layout_.empty() && problem_layout_.back().second == t) {
+      problem_layout_.back().first += count;
+    } else {
+      problem_layout_.emplace_back(count, t);
     }
   }
   if (!BuildSegmentTables(n)) {
     return false;
   }
   matrix_size_ = n;
-  AnalyzeBaProduct(stream);
 
   if (precond_factors_.size() < total_factor_floats_) {
     precond_factors_.resize(total_factor_floats_);
@@ -1198,8 +1199,10 @@ bool BlockSparsePCGSolver::Solve(cudaStream_t stream, const dvector<float> &rhs,
   }
   const int n = matrix_size_;
   if (n != static_cast<int>(rhs.size()) || n != static_cast<int>(x.size())) {
-    LogError("BlockSparsePCGSolver: dim mismatch (analyzed={}, rhs={}, x={})", n, rhs.size(),
-             x.size());
+    LogError(
+        "BlockSparsePCGSolver::Solve: rhs / x size does not match the analyzed system (got {} / "
+        "{}, expected {}). Fix: call Analyze() with the system's pattern first.",
+        rhs.size(), x.size(), n);
     return false;
   }
   if (n == 0) {

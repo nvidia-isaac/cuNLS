@@ -206,7 +206,8 @@ void bind_minimizer(nb::module_ &m) {
       .def_rw("qp_tolerance", &cunls::SequentialQuadraticMinimizerOptions::qp_tolerance,
               "A subproblem's QP stops when its average complementarity falls below this. "
               "Default: 1e-7.")
-      .def_rw("elastic_penalty", &cunls::SequentialQuadraticMinimizerOptions::elastic_penalty,
+      .def_rw("initial_elastic_penalty",
+              &cunls::SequentialQuadraticMinimizerOptions::initial_elastic_penalty,
               "Initial price of a unit violation of a linearized constraint row (elastic QP "
               "rows), per subproblem; it grows x10 (up to max_elastic_penalty) while the QP's "
               "multipliers reach it and the violation stops falling. Default: 10.")
@@ -216,17 +217,20 @@ void bind_minimizer(nb::module_ &m) {
               "stops as Infeasible. Default: 1e6.")
       .def_rw("regularization", &cunls::SequentialQuadraticMinimizerOptions::regularization,
               "Added to the diagonal of the normal equations. Default: 1e-6.")
-      .def_rw("relative_decrease_tolerance",
-              &cunls::SequentialQuadraticMinimizerOptions::relative_decrease_tolerance,
+      .def_rw("relative_reduction_tolerance",
+              &cunls::SequentialQuadraticMinimizerOptions::relative_reduction_tolerance,
               "A feasible subproblem whose QP predicts an objective change (in magnitude) below "
-              "this fraction of its objective has converged. Default: 1e-6.")
+              "this fraction of its objective has converged (as LevenbergMarquardtMinimizerOptions"
+              ".relative_reduction_tolerance). Default: 1e-6.")
       .def_rw("qp_warm_start", &cunls::SequentialQuadraticMinimizerOptions::qp_warm_start,
               "Start each QP's interior point from the previous QP's multipliers (also across "
-              "calls on the same structure) instead of the cold start. Default: False.")
-      .def_rw("initial_damping", &cunls::SequentialQuadraticMinimizerOptions::initial_damping,
-              "Initial damping of every subproblem's QP: after an accepted step it becomes the "
-              "curvature the model missed along the step (at least 0.3x its value), after a "
-              "rejected one x10. Default: 1e-6.");
+              "calls with base_options.reuse_structure on the same structure) instead of the "
+              "cold start. Default: False.")
+      .def_rw("initial_lambda", &cunls::SequentialQuadraticMinimizerOptions::initial_lambda,
+              "Initial damping lambda of every subproblem's QP (as "
+              "LevenbergMarquardtMinimizerOptions.initial_lambda): after an accepted step it "
+              "becomes the curvature the model missed along the step (at least 0.3x its value), "
+              "after a rejected one x10; never above 1e8. Default: 1e-6.");
 
   nb::class_<cunls::SequentialQuadraticMinimizer, cunls::Minimizer>(
       m, "SequentialQuadraticMinimizer",

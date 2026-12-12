@@ -126,8 +126,10 @@ The utility type :ref:`CudaStream <py-cuda-stream-label>` is documented in
 ``pycunls.MinimizerOptions``
 --------------------------------------------------------------------------------
 
-Options common to ``GaussNewtonMinimizer`` and ``LevenbergMarquardtMinimizer``
-(the latter takes them as ``LevenbergMarquardtMinimizerOptions.base_options``).
+Options of ``GaussNewtonMinimizer``, and the ``base_options`` of
+``LevenbergMarquardtMinimizerOptions``, ``AugmentedLagrangianMinimizerOptions``
+and ``SequentialQuadraticMinimizerOptions`` (each documents the fields it
+reads).
 Every criterion is applied per subproblem (``Problem.set_problem_partition``); a
 problem without a partition is one subproblem.  Create with default values and
 then override individual fields.
@@ -264,6 +266,8 @@ solve stopped and what to try (see :doc:`../troubleshooting`).
   converged, the likely causes and the fix.
 - **num_problems_by_reason** (``list[int]``) — subproblems per reason, indexed
   by ``int(TerminationReason)``; empty for real-time solves.
+  ``pycunls.is_convergence(reason)`` tells which reasons count as converged
+  (e.g. for the entries of ``subproblem_termination_reasons()``).
 - **num_iterations** (``int``) — iterations executed: nonlinear iterations of
   Gauss-Newton / Levenberg-Marquardt (each builds and solves one linear system,
   including rejected steps in LM), outer iterations of the augmented
@@ -278,7 +282,8 @@ solve stopped and what to try (see :doc:`../troubleshooting`).
   and subproblems; 0 without constraint batches.
 - **iteration_costs** (``list[float]``) — the cost at the start of each
   iteration of Gauss-Newton / Levenberg-Marquardt (``num_iterations``
-  entries; element 0 is ``initial_cost``); empty for the others.
+  entries; element 0 is ``initial_cost``), the cost of each refinement
+  iteration of RANSAC; empty for the constrained minimizers.
 - **num_free_parameters** (``int``) — free tangent-space parameters.
 - **solve_time_ms** (``float``) — wall time of the call.
 
@@ -715,9 +720,9 @@ Integer enum selecting the linear-system backend.
 - ``SparseLinearSolverType.BlockTridiagonal`` — block Cholesky of systems that
   are block tridiagonal in time (trajectory optimization, MPC): needs every
   state's stage (``Problem.set_state_stages``), stage blocks of at most 32
-  unknowns, one warp per subproblem. ``Initialize`` synchronizes; ``Solve``
-  is free of host synchronization (CUDA-graph capturable) only with safety
-  checks disabled.
+  unknowns, one warp per subproblem. ``Analyze`` synchronizes; ``Factorize``
+  and ``Solve`` are free of host synchronization (CUDA-graph capturable) only
+  with safety checks disabled.
 
 .. _py-minimizer-example-label:
 
@@ -789,7 +794,8 @@ constraint batches: the objective, the cost of the other factors).
 - **max_violation** [out]: largest constraint violation over all rows and
   subproblems; 0 without constraint batches.
 - **iteration_costs** [out]: Cost at the start of each Gauss-Newton /
-  Levenberg-Marquardt iteration (for plotting or debugging); empty otherwise.
+  Levenberg-Marquardt iteration (for plotting or debugging), the cost of each
+  RANSAC refinement iteration; empty for the constrained minimizers.
 - **num_free_parameters** [out]: free tangent-space parameters.
 - **solve_time_ms** [out]: wall time of the call.
 - **Converged()**: true when every subproblem stopped at a convergence
@@ -808,8 +814,8 @@ the reason of every subproblem of the last call. See :doc:`../troubleshooting`.
 :code:`MinimizerOptions`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Options common to :code:`GaussNewtonMinimizer` and
-:code:`LevenbergMarquardtMinimizer` (header :code:`cunls/minimizer/minimizer.h`):
+Options of :code:`GaussNewtonMinimizer`, and the :code:`base_options` of the
+other minimizers (header :code:`cunls/minimizer/minimizer.h`):
 iteration limit, convergence tolerances, consecutive rejected-step limit,
 sparse linear solver choice, bounds, line search and structure reuse. Every
 criterion is applied per subproblem.

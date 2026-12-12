@@ -22,7 +22,7 @@
 // system to subproblems, per-subproblem sums over them, and the step
 // bookkeeping every minimizer shares (take or reject, line search, rejection
 // cap, convergence). The method-specific rule that classifies a step lives in
-// the minimizers (Minimizer::ClassifySteps).
+// the minimizers (internal::UnconstrainedMinimizer::ClassifySteps).
 
 #include <cuda_runtime.h>
 
@@ -224,8 +224,8 @@ class ProblemPartition {
   float *StepSquared() { return step_squared_.data(); }  ///< ‖δ‖² of the (shortened) step.
   const float *StepSquared() const { return step_squared_.data(); }
   const float *StepScale() const { return step_scale_.data(); }  ///< Line-search scale.
-  int *Reject() { return reject_.data(); }  ///< Written by Minimizer::ClassifySteps.
-  /// Written by Minimizer::ClassifySteps: 0 or a convergence TerminationReason value.
+  int *Reject() { return reject_.data(); }  ///< Written by UnconstrainedMinimizer::ClassifySteps.
+  /// Written by UnconstrainedMinimizer::ClassifySteps: 0 or a convergence TerminationReason value.
   int *Converged() { return converged_.data(); }
   /** @brief Nonzero for subproblems still iterating. */
   const int *Active() const { return active_.data(); }

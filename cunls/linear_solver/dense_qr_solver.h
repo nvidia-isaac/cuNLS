@@ -40,8 +40,9 @@ namespace cunls {
  * required for the column-major cuSOLVER/cuBLAS APIs.
  *
  * QR factorization works for any non-singular square matrix (not limited
- * to SPD). Returns false from Solve() if the factorization reports an error
- * via devInfo.
+ * to SPD). With safety checks on, Factorize() returns false if the
+ * factorization reports an error via devInfo; Solve() then returns false with
+ * NaN results.
  */
 class DenseQRSolver : public DenseLinearSolverBase {
  public:

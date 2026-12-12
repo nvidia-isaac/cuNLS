@@ -1211,7 +1211,7 @@ Modifiers ModifiersOf(const SystemModifications &m) {
   return Modifiers{data(m.column_scale), data(m.mask), data(m.damping)};
 }
 
-/** y += J_fᵀ (J_f x) of every factor (one thread per item, so J streams; atomics into y). */
+/** y += J_fᵀ (J_f x) of every factor (one thread per factor, so J streams; atomics into y). */
 __global__ void FactorHessianProductKernel(int num_factors, const BatchGeometry *batches,
                                            int num_batches, const int *slot_sizes,
                                            const int *slot_offsets, const int *item_cols,
@@ -1994,6 +1994,11 @@ void SchurSystem::FormReducedSystem(cudaStream_t stream, const dvector<float> &r
 }
 
 bool SchurSystem::Factorize(cudaStream_t, const SystemModifications &modifications) {
+  if (modifications.constraint_term) {
+    throw std::logic_error(
+        "SchurSystem::Factorize: constraint_term is set, but the Schur complement has no "
+        "constraint term (got true, expected false). Fix: use LinearSystemType::Assembled.");
+  }
   modifications_ = modifications;
   return true;
 }

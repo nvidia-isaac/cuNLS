@@ -19,8 +19,6 @@
 
 #include <cudss.h>
 
-#include <cassert>
-
 #include "cunls/common/cudss_dynamic.h"
 #include "cunls/common/cudss_helper.h"
 #include "cunls/common/log.h"

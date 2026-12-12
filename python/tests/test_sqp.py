@@ -102,7 +102,7 @@ def test_warp_function_constraint(stream, jacobian):
     rng = np.random.default_rng(1)
     targets = rng.normal(size=(n, 3)).astype(np.float32)
     targets *= (0.2 + 1.2 * rng.random(n))[:, None] / np.linalg.norm(targets, axis=1)[:, None]
-    x = wp.array((targets * 1.5).ravel(), dtype=wp.float32)  # starts outside (gradient defined)
+    x = wp.array((targets * 1.5).ravel(), dtype=wp.float32)  # 1.5x the targets: in or out of the ball
     states = pycunls.VectorStateBatch3(x, n)
     states.set_num_active_states(n)
     t = wp.array(targets.ravel())
@@ -128,10 +128,7 @@ def test_warp_function_constraint(stream, jacobian):
     expected = np.where(norms[:, None] < 1, targets / norms[:, None], targets)
     np.testing.assert_allclose(x.numpy().reshape(n, 3), expected, atol=2e-3)
     reasons = solver.subproblem_termination_reasons()
-    converged = [int(r) for r in (pycunls.TerminationReason.StateTolerance,
-                                  pycunls.TerminationReason.RelativeReductionTolerance,
-                                  pycunls.TerminationReason.NoCostDecrease)]
-    assert np.all(np.isin(reasons, converged)), reasons
+    assert all(pycunls.is_convergence(pycunls.TerminationReason(int(r))) for r in reasons), reasons
     assert np.all(solver.subproblem_violations() <= 1e-4)
 
 
@@ -154,7 +151,7 @@ def test_real_time_solve_in_a_cuda_graph():
 
 def test_options_are_validated():
     options = pycunls.SequentialQuadraticMinimizerOptions()
-    assert options.elastic_penalty == 10 and options.max_elastic_penalty == 1e6
+    assert options.initial_elastic_penalty == 10 and options.max_elastic_penalty == 1e6
     options.max_elastic_penalty = 1.0
     with pytest.raises(ValueError, match="max_elastic_penalty"):
         pycunls.SequentialQuadraticMinimizer(options)
@@ -184,7 +181,7 @@ def test_problem_builder_methods():
         pb.solve(qp_iterations=5)
     with pytest.raises(ValueError, match="method='sqp' or method='al'"):
         pb.solve(method="gn")
-    with pytest.raises(ValueError, match="method must be one of"):
+    with pytest.raises(ValueError, match="unknown method"):
         pb.solve(method="ipopt")
 
 
@@ -242,5 +239,5 @@ def test_mpc_build_checks_the_options_class():
     h.control_effort(weight=0.01)
     with pytest.raises(ValueError, match="SequentialQuadraticMinimizerOptions"):
         h.build(options=pycunls.AugmentedLagrangianMinimizerOptions(), method="sqp")
-    with pytest.raises(ValueError, match="method must be"):
+    with pytest.raises(ValueError, match="unknown method"):
         h.build(method="lm")

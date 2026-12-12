@@ -90,10 +90,6 @@ MinimizerOptions Options() {
   return options;
 }
 
-size_t Count(const MinimizerSummary &summary, TerminationReason reason) {
-  return summary.num_problems_by_reason.at(static_cast<int>(reason));
-}
-
 TEST(TerminationTest, GaussNewtonConvergesOnALinearProblem) {
   CudaStream stream;
   PriorProblem p({5.f, -3.f, 0.f, 0.f}, false);
@@ -102,7 +98,7 @@ TEST(TerminationTest, GaussNewtonConvergesOnALinearProblem) {
   EXPECT_TRUE(summary.Converged()) << summary.message;
   EXPECT_TRUE(IsConvergence(summary.termination_reason));
   EXPECT_EQ(summary.num_problems_by_reason.size(), static_cast<size_t>(kNumTerminationReasons));
-  EXPECT_EQ(Count(summary, summary.termination_reason), 1u);
+  EXPECT_EQ(summary.NumProblems(summary.termination_reason), 1u);
   EXPECT_EQ(summary.num_free_parameters, 4u);
   EXPECT_GE(summary.solve_time_ms, 0.0);
   EXPECT_NE(summary.message.find("Converged"), std::string::npos) << summary.message;
@@ -128,7 +124,7 @@ TEST(TerminationTest, EveryMinimizerThroughTheInterface) {
     minimizer.Initialize(stream.GetStream(), p.problem);
     const MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), p.problem);
     EXPECT_TRUE(summary.Converged()) << "minimizer " << m << ": " << summary.message;
-    EXPECT_EQ(Count(summary, summary.termination_reason) > 0, true) << "minimizer " << m;
+    EXPECT_GT(summary.NumProblems(summary.termination_reason), 0u) << "minimizer " << m;
     ASSERT_EQ(minimizer.NumSubproblems(), 3u) << "minimizer " << m;
     std::vector<int> reasons(3);
     THROW_ON_CUDA_ERROR(cudaMemcpy(reasons.data(), minimizer.SubproblemTerminationReasons(),
@@ -182,7 +178,7 @@ TEST(TerminationTest, PartitionCountsEverySubproblemAndReportsTheWorst) {
   GaussNewtonMinimizer minimizer(Options());
   const MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), p.problem);
   EXPECT_EQ(summary.termination_reason, TerminationReason::NonFiniteCost) << summary.message;
-  EXPECT_EQ(Count(summary, TerminationReason::NonFiniteCost), 1u);
+  EXPECT_EQ(summary.NumProblems(TerminationReason::NonFiniteCost), 1u);
   size_t converged = 0;
   for (int r = 0; r < kNumTerminationReasons; ++r) {
     if (IsConvergence(static_cast<TerminationReason>(r)))
@@ -581,7 +577,7 @@ TEST(TerminationTest, AllConstantStatesCountEverySubproblem) {
   lm.base_options = Options();
   LevenbergMarquardtMinimizer minimizer(lm);
   const MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), p.problem);
-  EXPECT_EQ(Count(summary, TerminationReason::NoFreeStates), 3u);
+  EXPECT_EQ(summary.NumProblems(TerminationReason::NoFreeStates), 3u);
   AugmentedLagrangianMinimizerOptions al_options;
   al_options.base_options = Options();
   AugmentedLagrangianMinimizer al(al_options);

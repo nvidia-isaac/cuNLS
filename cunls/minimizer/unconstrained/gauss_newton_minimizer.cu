@@ -47,7 +47,7 @@ __global__ void classify_kernel(size_t num_problems, const float *cost, const fl
 }  // namespace
 
 GaussNewtonMinimizer::GaussNewtonMinimizer(const MinimizerOptions &options)
-    : UnconstrainedMinimizer(options) {}
+    : UnconstrainedMinimizer("GaussNewtonMinimizer", options) {}
 
 void GaussNewtonMinimizer::ClassifySteps(cudaStream_t stream, const LinearSystem &,
                                          const dvector<float> &, ProblemPartition &partition) {

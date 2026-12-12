@@ -122,7 +122,19 @@ class InteriorPointQp {
   /** @brief Multipliers z of the rows (2 per pair; constraint rows first). */
   const float *Multipliers() const { return row_vars_.z.data(); }
 
-  /** @brief ν[p] = 1.1 max |z| + 1e-3 over the constraint rows of p (merit weights). */
+  /**
+   * @brief Margin of the merit weights over the multipliers: ν = kMeritMargin
+   * max |z| + kMeritFloor (the l1 merit function needs ν above every |z|).
+   */
+  static constexpr float kMeritMargin = 1.1f;
+
+  /** @brief Floor of the merit weights (see kMeritMargin). */
+  static constexpr float kMeritFloor = 1e-3f;
+
+  /**
+   * @brief ν[p] = kMeritMargin max |z| + kMeritFloor over the constraint rows
+   * of p (merit weights).
+   */
   void MeritWeights(cudaStream_t stream, const ConstraintRows &rows, float *nu) const;
 
   /** @brief Whether a QP has started since SetUp(): the multipliers are set (host side). */

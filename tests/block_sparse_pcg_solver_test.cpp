@@ -487,6 +487,21 @@ TEST(BlockSparsePCGSolverTest, DerivedLayoutDoesNotOverwriteTheOptions) {
   EXPECT_EQ(std::memcmp(x.data(), expected.data(), x.size() * sizeof(float)), 0);
 }
 
+// A failed Analyze (here: no pattern) leaves the solver without a pattern:
+// Factorize and Solve fail instead of solving with the previous pattern.
+TEST(BlockSparsePCGSolverTest, FailedAnalyzeLeavesNoPattern) {
+  const System s = MakeBundleAdjustmentSystem(20, 40, 3);
+  CSRSparseMatrix m;
+  ToCsr(s, m);
+  CudaStream stream;
+  dvector<float> rhs(std::vector<float>(s.n, 1.f)), result(s.n);
+  BlockSparsePCGSolver solver;
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), m));
+  EXPECT_FALSE(solver.Analyze(stream.GetStream(), Problem(), SparsityPattern{}));
+  EXPECT_FALSE(solver.Factorize(stream.GetStream(), nullptr));
+  EXPECT_FALSE(solver.Solve(stream.GetStream(), rhs, result));
+}
+
 // About 1.4 M rows: the PCG kernels launch more CTAs than fit on a GPU at once,
 // and every CTA of the direction update must use the same beta.
 TEST(BlockSparsePCGSolverTest, MatchesReferencePcgIteratesOnLargeSystem) {

@@ -104,9 +104,11 @@ Scene MakeScene() {
   return scene;
 }
 
-/** Solves the scene with `solve` (SQP or AL) and reports the outcome; true when all is feasible. */
-template <typename Solve>
-bool Run(const char *name, const Scene &scene, Solve &&solve) {
+/**
+ * Solves the scene with `minimizer` (SQP or AL, through the common Minimizer
+ * interface) and prints the outcome; returns the summary.
+ */
+cunls::MinimizerSummary Run(const char *name, const Scene &scene, cunls::Minimizer &minimizer) {
   const int poses_n = kRobots * (kSteps + 1), controls_n = kRobots * kSteps;
   const int rates_n = kRobots * (kSteps - 1), clears_n = static_cast<int>(scene.clear_pose.size());
   dvector<float> poses(scene.poses), references(scene.references), obstacles(scene.obstacles);
@@ -184,11 +186,16 @@ bool Run(const char *name, const Scene &scene, Solve &&solve) {
 
   cunls::CudaStream stream;
   const auto start = std::chrono::steady_clock::now();
-  const bool all_feasible = solve(stream.GetStream(), problem);
+  const cunls::MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), problem);
   const double ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-  examples::PrintValue(std::string(name) + " wall time [ms] (incl. setup)", ms);
-  return all_feasible;
+  const std::string prefix(name);
+  examples::PrintValue(prefix, summary.message);
+  examples::PrintValue(prefix + " termination", cunls::ToString(summary.termination_reason));
+  examples::PrintValue(prefix + " max violation", summary.max_violation);
+  examples::PrintValue(prefix + " objective", summary.final_cost);
+  examples::PrintValue(prefix + " wall time [ms] (incl. setup)", ms);
+  return summary;
 }
 
 }  // namespace
@@ -198,28 +205,17 @@ int main() {
                        std::to_string(kSteps) + " steps (dynamics, obstacles, wheel limits)");
   const Scene scene = MakeScene();
 
-  const bool sqp_ok = Run("SQP", scene, [](cudaStream_t stream, cunls::Problem &problem) {
-    cunls::SequentialQuadraticMinimizerOptions options;  // defaults: 30 SQP iterations
-    options.base_options.max_num_iterations = 50;
-    cunls::SequentialQuadraticMinimizer solver(options);
-    const auto summary = solver.Minimize(stream, problem);
-    examples::PrintValue("SQP", summary.message);
-    examples::PrintValue("SQP termination", cunls::ToString(summary.termination_reason));
-    examples::PrintValue("SQP max violation", summary.max_violation);
-    examples::PrintValue("SQP objective", summary.final_cost);
-    return summary.max_violation <= 1e-3f &&
-           summary.termination_reason < cunls::TerminationReason::NonFiniteStep;
-  });
+  cunls::SequentialQuadraticMinimizerOptions sqp_options;  // defaults: 30 SQP iterations
+  // A few robots need more than 50 SQP iterations (default 30) to get around the obstacles.
+  sqp_options.base_options.max_num_iterations = 100;
+  cunls::SequentialQuadraticMinimizer sqp(sqp_options);
+  const cunls::MinimizerSummary sqp_summary = Run("SQP", scene, sqp);
 
-  Run("AL", scene, [](cudaStream_t stream, cunls::Problem &problem) {
-    cunls::AugmentedLagrangianMinimizerOptions options;
-    cunls::AugmentedLagrangianMinimizer solver(options);
-    const auto summary = solver.Minimize(stream, problem);
-    examples::PrintValue("AL", summary.message);
-    examples::PrintValue("AL max violation", summary.max_violation);
-    examples::PrintValue("AL objective", summary.final_cost);
-    return summary.max_violation <= 1e-3f;
-  });
+  cunls::AugmentedLagrangianMinimizer al{cunls::AugmentedLagrangianMinimizerOptions()};
+  Run("AL", scene, al);
 
+  // Every robot converged with its constraints met (to SQP's tolerance).
+  const bool sqp_ok =
+      sqp_summary.Converged() && sqp_summary.max_violation <= sqp_options.constraint_tolerance;
   return examples::QualityExitCode(sqp_ok);
 }

@@ -235,7 +235,7 @@ TEST(SequentialQuadraticMinimizerTest, BatchFinishesBesideAnInfeasibleSubproblem
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
   EXPECT_EQ(summary.termination_reason, TerminationReason::Infeasible) << summary.message;
   EXPECT_EQ(test_utils::NumConverged(summary), static_cast<size_t>(kBatch - 1));
-  EXPECT_EQ(test_utils::NumStopped(summary, TerminationReason::Infeasible), 1u);
+  EXPECT_EQ(summary.NumProblems(TerminationReason::Infeasible), 1u);
   const auto result = test_utils::ToHost(b.x);
   const auto status = ToHostInts(solver.SubproblemTerminationReasons(), kBatch);
   const auto violation = ToHostFloats(solver.SubproblemViolations(), kBatch);
@@ -1249,7 +1249,7 @@ TEST(SequentialQuadraticMinimizerTest, RejectsUnsupportedConfigurations) {
   scaled.base_options.column_scaling = ColumnScaling::HessianDiagonal;
   EXPECT_THROW(SequentialQuadraticMinimizer{scaled}, std::invalid_argument);
   SequentialQuadraticMinimizerOptions penalty = Options();
-  penalty.max_elastic_penalty = penalty.elastic_penalty / 2;
+  penalty.max_elastic_penalty = penalty.initial_elastic_penalty / 2;
   EXPECT_THROW(SequentialQuadraticMinimizer{penalty}, std::invalid_argument);
 
   // A converging call, and a real-time call without Initialize(), inside a capture.
@@ -1277,14 +1277,57 @@ TEST(SequentialQuadraticMinimizerOptions, RejectsInvalidOptions) {
     return SequentialQuadraticMinimizer(options);
   };
   EXPECT_THROW(make([](auto &o) { o.constraint_tolerance = 0.f; }), std::invalid_argument);
-  EXPECT_THROW(make([](auto &o) { o.elastic_penalty = -1.f; }), std::invalid_argument);
+  EXPECT_THROW(make([](auto &o) { o.initial_elastic_penalty = -1.f; }), std::invalid_argument);
   EXPECT_THROW(make([](auto &o) { o.qp_iterations = 0; }), std::invalid_argument);
+  EXPECT_THROW(make([](auto &o) { o.qp_tolerance = -1.f; }), std::invalid_argument);
+  EXPECT_THROW(make([](auto &o) { o.qp_tolerance = std::nanf(""); }), std::invalid_argument);
+  EXPECT_THROW(make([](auto &o) { o.initial_lambda = -1.f; }), std::invalid_argument);
+  EXPECT_THROW(make([](auto &o) { o.relative_reduction_tolerance = -1.f; }), std::invalid_argument);
   EXPECT_THROW(
       make([](auto &o) { o.base_options.column_scaling = ColumnScaling::HessianDiagonal; }),
       std::invalid_argument);
   EXPECT_THROW(
       make([](auto &o) { o.base_options.linear_system = LinearSystemType::SchurComplement; }),
       std::invalid_argument);
+}
+
+// max_consecutive_rejected_steps = 0 disables the stall stop (as for the
+// other minimizers): the infeasible subproblem iterates to the cap instead of
+// stopping as Infeasible, and the others still converge.
+TEST(SequentialQuadraticMinimizerTest, ZeroRejectionCapNeverStopsASubproblem) {
+  constexpr int kBatch = 5, kInfeasible = 2;
+  std::vector<float> target(kBatch, 0.5f), lower(kBatch, -1.f), upper(kBatch, 1.f);
+  lower[kInfeasible] = 1.f;
+  upper[kInfeasible] = -1.f;
+  BoxProblem<1> b(target, lower, upper, /*partitioned=*/true, /*state_bounds=*/false);
+  CudaStream stream;
+  SequentialQuadraticMinimizerOptions options = Options();
+  options.base_options.max_consecutive_rejected_steps = 0;
+  options.base_options.max_num_iterations = 25;  // above the 12-step damping escalation
+  SequentialQuadraticMinimizer solver(options);
+  const auto summary = solver.Minimize(stream.GetStream(), b.problem);
+  EXPECT_EQ(summary.NumProblems(TerminationReason::Infeasible), 0u) << summary.message;
+  EXPECT_EQ(summary.NumProblems(TerminationReason::MaxIterations), 1u) << summary.message;
+  EXPECT_EQ(test_utils::NumConverged(summary), static_cast<size_t>(kBatch - 1));
+  const auto status = ToHostInts(solver.SubproblemTerminationReasons(), kBatch);
+  EXPECT_EQ(status[kInfeasible], static_cast<int>(TerminationReason::MaxIterations));
+}
+
+// A QP cut off by its iteration budget gives a partial step, which says
+// nothing about stationarity: with one interior-point iteration per QP no
+// subproblem may stop on a small step or a small predicted decrease.
+TEST(SequentialQuadraticMinimizerTest, QpCutOffByItsBudgetIsNoConvergence) {
+  ConstrainedChains chains(8, 6);
+  CudaStream stream;
+  SequentialQuadraticMinimizerOptions options;
+  options.base_options.sparse_linear_solver_type = SparseLinearSolverType::DenseLDLT;
+  options.base_options.max_num_iterations = 10;
+  options.qp_iterations = 1;
+  SequentialQuadraticMinimizer solver(options);
+  const auto summary = solver.Minimize(stream.GetStream(), chains.problem);
+  EXPECT_EQ(summary.NumProblems(TerminationReason::StateTolerance), 0u) << summary.message;
+  EXPECT_EQ(summary.NumProblems(TerminationReason::RelativeReductionTolerance), 0u)
+      << summary.message;
 }
 
 // One SQP iteration (one QP, no line search) on the affine-equality problem:

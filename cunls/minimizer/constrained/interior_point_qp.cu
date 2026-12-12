@@ -16,6 +16,7 @@
  */
 
 #include "cunls/common/helper.h"
+#include "cunls/minimizer/constrained/constrained_kernels.cuh"
 #include "cunls/minimizer/constrained/interior_point_qp.h"
 #include "cunls/minimizer/linear_system/linear_system.h"
 
@@ -23,117 +24,24 @@ namespace cunls {
 namespace internal {
 namespace {
 
-constexpr int kThreads = 256;
-
-unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
+using constrained_kernels::Blocks;
+using constrained_kernels::Fill;
+using constrained_kernels::kThreads;
+using constrained_kernels::ProblemOf;
+using constrained_kernels::WarpAdd;
+using constrained_kernels::WarpMaxNonNegative;
+using constrained_kernels::WarpMinStep;
+using constrained_kernels::Zero;
 
 // The pair flags of RowPairs.
-constexpr int kHasMinus = RowPairs::kHasMinus;
 constexpr int kElastic = RowPairs::kElastic;
 constexpr int kPlusPresent = RowPairs::kPlusPresent;
 constexpr int kMinusPresent = RowPairs::kMinusPresent;
 constexpr int kEquality = RowPairs::kEquality;
 
-constexpr unsigned kFullMask = 0xffffffffu;
-
-__device__ __forceinline__ int ProblemOf(const int *map, size_t i) {
-  return map != nullptr ? map[i] : 0;
-}
-
-/** Atomic max of a non-negative float (IEEE order equals int order for v >= 0). */
-__device__ __forceinline__ void AtomicMaxNonNegative(float *address, float v) {
-  atomicMax(reinterpret_cast<int *>(address), __float_as_int(fmaxf(v, 0.f)));
-}
-
-/** Atomic min of a non-negative float. */
-__device__ __forceinline__ void AtomicMinNonNegative(float *address, float v) {
-  atomicMin(reinterpret_cast<int *>(address), __float_as_int(fmaxf(v, 0.f)));
-}
-
-/**
- * Per-subproblem accumulation, called by every lane of a full warp: lane i
- * adds v into array[p] with `op` (p < 0: nothing). A subproblem's rows are
- * contiguous, so a warp usually holds one subproblem: it reduces with shuffles
- * and issues one atomic instead of 32 on the same address. Mixed warps fall
- * back to one atomic per lane.
- */
-template <typename Op, typename Atomic>
-__device__ __forceinline__ void WarpAccumulate(float *array, int p, float v, float identity, Op op,
-                                               Atomic atomic) {
-  const unsigned valid = __ballot_sync(kFullMask, p >= 0);
-  if (valid == 0) {
-    return;
-  }
-  const int leader = __ffs(valid) - 1;
-  const int target = __shfl_sync(kFullMask, p, leader);
-  if (__all_sync(kFullMask, p < 0 || p == target)) {
-    float r = p >= 0 ? v : identity;
-    for (int o = 16; o > 0; o >>= 1) {
-      r = op(r, __shfl_xor_sync(kFullMask, r, o));
-    }
-    if ((threadIdx.x & 31) == leader) {
-      atomic(array + target, r);
-    }
-  } else if (p >= 0) {
-    atomic(array + p, v);
-  }
-}
-
-__device__ __forceinline__ void WarpAdd(float *array, int p, float v) {
-  WarpAccumulate(
-      array, p, v, 0.f, [](float a, float b) { return a + b; },
-      [](float *address, float x) {
-        if (x != 0.f) {
-          atomicAdd(address, x);
-        }
-      });
-}
-
-__device__ __forceinline__ void WarpMaxNonNegative(float *array, int p, float v) {
-  WarpAccumulate(
-      array, p, v, 0.f, [](float a, float b) { return fmaxf(a, b); },
-      [](float *address, float x) {
-        if (x > 0.f) {
-          AtomicMaxNonNegative(address, x);
-        }
-      });
-}
-
-/** Minimum of values in [0, 1] (1: no limit). */
-__device__ __forceinline__ void WarpMinStep(float *array, int p, float v) {
-  WarpAccumulate(
-      array, p, v, 1.f, [](float a, float b) { return fminf(a, b); },
-      [](float *address, float x) {
-        if (x < 1.f) {
-          AtomicMinNonNegative(address, x);
-        }
-      });
-}
-
 /** Largest step a in [0, 1] keeping x + a dx >= 0. */
 __device__ __forceinline__ float StepToBoundary(float x, float dx) {
   return dx < 0.f ? fminf(1.f, -x / dx) : 1.f;
-}
-
-__global__ void fill_kernel(float *x, size_t n, float value) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i < n) {
-    x[i] = value;
-  }
-}
-
-void Fill(cudaStream_t stream, float *x, size_t n, float value) {
-  if (n == 0) {
-    return;
-  }
-  fill_kernel<<<Blocks(n), kThreads, 0, stream>>>(x, n, value);
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
-}
-
-void Zero(cudaStream_t stream, float *x, size_t n) {
-  if (n > 0) {
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(x, 0, n * sizeof(float), stream));
-  }
 }
 
 // The values of QpOutcome, for the kernels.
@@ -366,7 +274,9 @@ __global__ void qp_mu_kernel(size_t num_problems, const float *row_count, const 
   if (active[p] == 0) {
     outcome[p] = kConverged;
   }
-  if (!first && outcome[p] == kRunning && !(mu[p] > tolerance)) {
+  if (outcome[p] == kRunning && !isfinite(mu[p])) {
+    outcome[p] = kStopped;  // A non-finite complementarity is a failure, not convergence.
+  } else if (!first && outcome[p] == kRunning && mu[p] <= tolerance) {
     outcome[p] = kConverged;
   }
   alpha[p] = 1.f;
@@ -688,7 +598,7 @@ __global__ void merit_weight_kernel(size_t num_pairs, const int *flags, const in
     const float zmax =
         (flags[pair] & kEquality) ? fabsf(z[2 * pair]) : fmaxf(z[2 * pair], z[2 * pair + 1]);
     if (isfinite(zmax)) {
-      v = 1.1f * zmax + 1e-3f;
+      v = InteriorPointQp::kMeritMargin * zmax + InteriorPointQp::kMeritFloor;
       p = pair_problem[pair];
     }
   }

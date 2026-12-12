@@ -418,6 +418,28 @@ void CheckRandomSystem(int P, int K) {
   }
 }
 
+// A failed Analyze keeps the previous analysis whole: a system of the new
+// size is rejected (no slot map of the old pattern is read past its end) and
+// the old system still solves.
+TEST(BlockTridiagonalSolver, FailedAnalyzeKeepsThePreviousAnalysis) {
+  RandomSystem<2> small(1, 4, 5), large(3, 6, 6);
+  CudaStream stream;
+  BlockTridiagonalSolver solver;
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, small.problem, small.csr));
+  const Problem without_states;  // its unknowns do not match the large matrix
+  EXPECT_FALSE(test_utils::Analyze(stream.GetStream(), solver, without_states, large.csr));
+  dvector<float> large_rhs(large.rhs), large_x(std::vector<float>(large.n, 0.f));
+  EXPECT_FALSE(solver.Solve(stream.GetStream(), large_rhs, large_x));
+  dvector<float> rhs(small.rhs), x(std::vector<float>(small.n, 0.f));
+  EXPECT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, small.csr, rhs, x));
+  std::vector<float> result(small.n);
+  x.CopyToHost(result.data(), result.size());
+  const auto expected = small.Reference(0);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(result[i], expected[i], 1e-3 * (1.0 + std::abs(expected[i]))) << "entry " << i;
+  }
+}
+
 TEST(BlockTridiagonalSolver, RandomSystemsMatchFloat64) {
   CheckRandomSystem<1>(3, 7);
   CheckRandomSystem<5>(2, 9);

@@ -238,7 +238,8 @@ struct RansacStatistics {
  * @brief Common base of RansacGaussNewtonMinimizer and
  * RansacLevenbergMarquardtMinimizer: RANSAC over an ordinary Problem.
  *
- * The problem is built exactly as for Minimizer. Every factor and state batch
+ * The problem is built exactly as for GaussNewtonMinimizer and
+ * LevenbergMarquardtMinimizer. Every factor and state batch
  * must honor the item parameters of FactorBatch::Evaluate (factor_ids,
  * num_factor_ids) and the num_replicas parameter of StateBatch::Plus; all
  * built-in batches do. The one restriction is the total free tangent
@@ -259,8 +260,6 @@ struct RansacStatistics {
  */
 class RansacMinimizer : public Minimizer {
  public:
-  virtual ~RansacMinimizer() = default;
-
   /**
    * @brief Runs RANSAC and writes the refined estimate into the problem's
    * state batches.
@@ -280,7 +279,9 @@ class RansacMinimizer : public Minimizer {
    *         dimension 0 or above kMaxRansacTangentDim, no kSampled factors,
    *         fewer sampled factors than the sample size, numeric Jacobians, a
    *         mismatched factor_batches vector), including active sizes that are
-   *         not set properly (see Problem::CheckSizes).
+   *         not set properly (see Problem::CheckSizes), and for a `stream`
+   *         being captured into a CUDA graph (RANSAC synchronizes; thrown
+   *         before any work).
    */
   MinimizerSummary Minimize(cudaStream_t stream, Problem &problem) override;
 
@@ -293,14 +294,13 @@ class RansacMinimizer : public Minimizer {
   void Initialize(cudaStream_t stream, const Problem &problem) override;
 
   /**
-   * @brief Device array of one int: the TerminationReason of the last
-   * Minimize() call's refinement (RANSAC solves one problem); null before the
-   * first call.
+   * @brief Device array of NumSubproblems() ints: the TerminationReason of the
+   * last Minimize() call's refinement; null before the first call.
    */
   const int *SubproblemTerminationReasons() const override { return reason_.data(); }
 
-  /** @brief 1: RANSAC solves the problem as one. */
-  size_t NumSubproblems() const override { return 1; }
+  /** @brief 1 after a Minimize() call (RANSAC solves the problem as one), 0 before. */
+  size_t NumSubproblems() const override { return reason_.size(); }
 
   /** @brief Rounds, hypotheses, inliers and score of the last Minimize() call. */
   const RansacStatistics &Statistics() const { return statistics_; }

@@ -480,9 +480,10 @@ class Horizon:
         when given, must be the options class of the method.
 
         ``options`` default to the block-tridiagonal linear solver (the problem
-        declares its stages), a state tolerance of 1e-5, a warm start, structure
-        reuse and the penalty cap :data:`MAX_PENALTY` (pass your own
-        :class:`pycunls.AugmentedLagrangianMinimizerOptions` to change them).
+        declares its stages), a state tolerance of 1e-5 and structure reuse;
+        with ``"al"`` also a warm start and the penalty cap :data:`MAX_PENALTY`
+        (pass your own :class:`pycunls.AugmentedLagrangianMinimizerOptions` or
+        :class:`pycunls.SequentialQuadraticMinimizerOptions` to change them).
 
         ``real_time=(outer, inner)``: after the first solve (which converges),
         every solve runs a fixed budget of ``outer`` augmented-Lagrangian
@@ -493,10 +494,13 @@ class Horizon:
         carries the solution and the multipliers forward, so the iterations of
         consecutive steps add up, as in real-time iteration schemes. With
         ``method="sqp"``, ``real_time=(iterations, qp_iterations)``: that many
-        SQP iterations of that many interior-point iterations each.
+        SQP iterations of that many interior-point iterations each (two
+        line-search halvings per iteration); the solution carries forward, and
+        the QPs start cold unless the options set ``qp_warm_start``.
         """
         if method not in ("al", "sqp"):
-            raise ValueError(f"Horizon.build: method must be 'al' or 'sqp' (got {method!r})")
+            raise ValueError(f"Horizon.build: unknown method (got {method!r}, expected 'al' or "
+                             "'sqp'). Fix: pass one of them.")
         options_class = (pycunls.SequentialQuadraticMinimizerOptions if method == "sqp" else
                          pycunls.AugmentedLagrangianMinimizerOptions)
         if options is not None and not isinstance(options, options_class):

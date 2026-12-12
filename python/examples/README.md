@@ -233,12 +233,12 @@ python robot_custom_objective.py
 
 ```text
 Wrist camera aims at 512 points (custom Warp factor, SE(3) clearance and a table halfspace on links)
-  Outcome      : Converged, 512 / 512 subproblems converged, 4 outer / 214 inner iterations
+  Outcome      : RelativeReductionTolerance, 4 outer / 214 inner iterations
   Solved       : 512 / 512 (view < 0.5 deg, standoff +-2 mm, clear elbow, above the table)
-  View error   : median 0.020 deg, max 0.066 deg
-  Standoff     : max |dist - 0.35| = 0.32 mm
+  View error   : median 0.020 deg, max 0.063 deg
+  Standoff     : max |dist - 0.35| = 0.43 mm
   Elbow gap    : min -0.00 mm (>= 0 is clear)
-  Table gap    : min -0.09 mm, 2 cameras on the plane
+  Table gap    : min -0.08 mm, 3 cameras on the plane
   In limits    : 512 / 512
 ```
 
@@ -263,16 +263,16 @@ python constrained_ik.py
 
 ```text
 Constrained IK: 1024 targets x 2 starts, 7-DOF arm (exact position, elbow obstacle, Warp workspace constraint, joint limits)
-  SQP : Infeasible, 1008 / 1024 targets solved (927 / 927 of the known feasible), median orientation error 0.00 deg, max position error 0.674 mm, 122.2 ms
-  AL  : MaxOuterIterations, 1003 / 1024 targets solved (924 / 927 of the known feasible), median orientation error 0.00 deg, max position error 0.147 mm, 324.2 ms
-  real-time SQP graph (12 SQP x 10 interior-point iterations): 33.1 ms, 1005 / 1024 solved
-  real-time SQP graph (12 SQP x 10 interior-point iterations): 12.9 ms, 999 / 1024 solved
-  real-time SQP graph (12 SQP x 10 interior-point iterations): 12.9 ms, 1008 / 1024 solved
+  SQP : 1743 / 2048 subproblems converged, 1007 / 1024 targets solved (927 / 927 of the known feasible), median orientation error 0.00 deg, max position error 0.117 mm, 117.9 ms
+  AL  : 1940 / 2048 subproblems converged, 1003 / 1024 targets solved (924 / 927 of the known feasible), median orientation error 0.00 deg, max position error 0.142 mm, 322.9 ms
+  real-time SQP graph (12 SQP x 10 interior-point iterations): 32.2 ms, 1005 / 1024 solved
+  real-time SQP graph (12 SQP x 10 interior-point iterations): 12.8 ms, 1002 / 1024 solved
+  real-time SQP graph (12 SQP x 10 interior-point iterations): 12.8 ms, 1008 / 1024 solved
 ```
 
-`Infeasible` names the subproblems (here starts, of targets the arm cannot reach under all
-constraints) that stopped without a feasible point (`subproblem_termination_reasons()`); the other start of
-the target usually solves it. Guide: [Constraints](../../docs/sphinx/constraints.rst)
+The subproblems that did not converge are mostly `Infeasible` (starts of targets the arm cannot
+reach under all constraints, or that stopped without a feasible point;
+`subproblem_termination_reasons()` names them); the other start of the target usually solves it. Guide: [Constraints](../../docs/sphinx/constraints.rst)
 (Sequential quadratic programming).
 
 ## Visual-inertial odometry with RANSAC on TartanGround

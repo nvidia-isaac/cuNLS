@@ -805,6 +805,16 @@ TEST(RansacMinimizer, AlwaysOnPriorIsHonoredAndNeverClassified) {
   PnPSetup setup(scene, init, /*with_prior=*/true, &scene.world_from_cam);
   RansacGaussNewtonMinimizer ransac(PnPOptions(1, /*prior=*/true));
   Minimizer &minimizer = ransac;  // through the common interface
+  // No outcome before the first call, and a capture is rejected (RANSAC
+  // synchronizes) before any work, so the capture stays valid.
+  EXPECT_EQ(minimizer.NumSubproblems(), 0u);
+  EXPECT_EQ(minimizer.SubproblemTerminationReasons(), nullptr);
+  ASSERT_EQ(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  EXPECT_THROW(minimizer.Minimize(stream.GetStream(), setup.problem), std::invalid_argument);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream.GetStream(), &graph), cudaSuccess);
+  cudaGraphDestroy(graph);
   minimizer.Initialize(stream.GetStream(), setup.problem);
   const MinimizerSummary s = minimizer.Minimize(stream.GetStream(), setup.problem);
   const RansacStatistics &stats = ransac.Statistics();

@@ -15,10 +15,6 @@
  * limitations under the License.
  */
 
-#include <thrust/device_ptr.h>
-#include <thrust/execution_policy.h>
-#include <thrust/fill.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -31,6 +27,7 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/constrained/constrained_kernels.cuh"
 #include "cunls/minimizer/device_reduction.h"
 #include "cunls/minimizer/linear_system/sparse_matrix.h"
 #include "cunls/minimizer/problem/residual_batch.h"
@@ -43,9 +40,9 @@
 namespace cunls {
 namespace {
 
-constexpr int kThreads = 256;
-
-unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kThreads); }
+using constrained_kernels::AtomicMaxNonNegative;
+using constrained_kernels::Blocks;
+using constrained_kernels::kThreads;
 
 /**
  * Per-subproblem status. kRunning and kPolishing iterate; the positive ones
@@ -69,12 +66,6 @@ enum Out : int {
   kNumOut = 6,
 };
 
-/** Max of non-negative floats through their integer bit patterns (monotone for v >= 0). */
-__device__ void AtomicMaxNonNegative(float *address, float v) {
-  atomicMax(reinterpret_cast<int *>(address), __float_as_int(v));
-}
-
-/** One thread per constraint row of a batch: the row's violation goes into violation[problem]. */
 __global__ void violation_kernel(bool inequality, const float *values, size_t num_rows_total,
                                  int rows, const int *factor_problem, float *violation) {
   const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -239,8 +230,7 @@ __global__ void decay_penalty_kernel(float *penalty, size_t n, float factor, flo
 }
 
 void Fill(cudaStream_t stream, dvector<float> &v, float value) {
-  thrust::fill_n(thrust::cuda::par_nosync.on(stream), thrust::device_pointer_cast(v.data()),
-                 v.size(), value);
+  constrained_kernels::Fill(stream, v.data(), v.size(), value);
 }
 
 using internal::ConstraintBatchState;
@@ -379,12 +369,6 @@ void GatherSlots(cudaStream_t stream, const std::vector<ConstraintBatchState> &c
   }
 }
 
-/** The subproblems of `summary` that stopped for `reason`. */
-size_t Count(const MinimizerSummary &summary, TerminationReason reason) {
-  const auto r = static_cast<size_t>(reason);
-  return r < summary.num_problems_by_reason.size() ? summary.num_problems_by_reason[r] : 0;
-}
-
 /** MinimizerSummary::message of a call. */
 std::string Describe(const MinimizerSummary &summary,
                      const AugmentedLagrangianMinimizerOptions &options, size_t num_problems) {
@@ -405,15 +389,15 @@ std::string Describe(const MinimizerSummary &summary,
   } else if (reason == TerminationReason::NonFiniteCost ||
              reason == TerminationReason::NonFiniteStep) {
     out << "Failed: the inner solve of "
-        << Count(summary, TerminationReason::NonFiniteCost) +
-               Count(summary, TerminationReason::NonFiniteStep)
+        << summary.NumProblems(TerminationReason::NonFiniteCost) +
+               summary.NumProblems(TerminationReason::NonFiniteStep)
         << " of " << num_problems << " subproblems stopped on a non-finite cost or step (objective "
         << summary.initial_cost << " -> " << summary.final_cost
         << "). A factor returns NaN or Inf at the states, or the linear system is singular. "
            "Fix: check that measurements and initial states are finite (pycunls.evaluate "
            "shows the cost per factor batch) and that every gauge is fixed.";
   } else if (reason == TerminationReason::Infeasible) {
-    out << "Not converged: " << Count(summary, TerminationReason::Infeasible) << " of "
+    out << "Not converged: " << summary.NumProblems(TerminationReason::Infeasible) << " of "
         << num_problems << " subproblems cannot reduce their violation (max "
         << summary.max_violation
         << ") at max_penalty: the constraints are likely infeasible or contradict each other "
@@ -421,15 +405,15 @@ std::string Describe(const MinimizerSummary &summary,
   } else if (reason == TerminationReason::MaxIterations) {
     out << "Not converged: reached max_outer_iterations (" << options.max_outer_iterations
         << ") with max violation " << summary.max_violation << " (constraint_tolerance "
-        << options.constraint_tolerance << "); " << Count(summary, TerminationReason::MaxIterations)
-        << " of " << num_problems
+        << options.constraint_tolerance << "); "
+        << summary.NumProblems(TerminationReason::MaxIterations) << " of " << num_problems
         << " subproblems still running. Fix: raise max_outer_iterations, or "
            "base_options.max_num_iterations when the inner solves stop at their iteration "
            "cap; with constraints also initial_penalty, and check that they can be met "
            "together.";
   } else if (reason == TerminationReason::MaxRejectedSteps) {
     out << "Feasible (max violation " << summary.max_violation << "), but the final inner solve of "
-        << Count(summary, TerminationReason::MaxRejectedSteps) << " of " << num_problems
+        << summary.NumProblems(TerminationReason::MaxRejectedSteps) << " of " << num_problems
         << " subproblems stopped after max_consecutive_rejected_steps rejected steps, so their "
            "stationarity is not established (objective "
         << summary.initial_cost << " -> " << summary.final_cost
@@ -443,11 +427,6 @@ std::string Describe(const MinimizerSummary &summary,
 }
 
 /**
- * The sizes a call's setup depends on: the subproblem count, every state batch
- * with its active and constant counts, and every residual batch with its active
- * count and number of state pointers (the inner minimizer checks the same).
- */
-/**
  * @brief The signature of warm starts: each constraint batch with its count,
  * then the subproblem count.
  */
@@ -459,21 +438,6 @@ std::vector<std::pair<const void *, size_t>> ConstraintSignature(
   }
   signature.emplace_back(nullptr, problem.NumProblems());
   return signature;
-}
-
-std::vector<size_t> SizeSignature(const Problem &problem) {
-  std::vector<size_t> sizes{problem.NumProblems()};
-  for (const StateBatch *batch : problem.GetStateBatches()) {
-    sizes.insert(sizes.end(), {reinterpret_cast<size_t>(batch), batch->NumActiveStates(),
-                               batch->NumConstStates()});
-  }
-  const auto &residual_batches = problem.GetResidualBatches();
-  for (size_t i = 0; i < residual_batches.size(); ++i) {
-    const FactorBatch *batch = residual_batches[i].GetFactorBatch();
-    sizes.insert(sizes.end(), {reinterpret_cast<size_t>(batch), batch->NumActiveFactors(),
-                               problem.NumStatePointers(i)});
-  }
-  return sizes;
 }
 
 /** `options`, checked (std::invalid_argument). */
@@ -638,7 +602,7 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   if (d_out_.size() < kNumOut) d_out_.resize(kNumOut);
   minimizer_.Initialize(stream, problem);
   signature_ = std::move(signature);
-  structure_signature_ = SizeSignature(problem);
+  structure_signature_ = internal::StructureSignature(problem);
   problem_ = &problem;
 }
 
@@ -680,7 +644,7 @@ MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Pro
   // structure, and the sizes (state and factor counts) must agree too, as the
   // inner minimizer requires.
   const bool reuse = options_.base_options.reuse_structure && same_constraints &&
-                     SizeSignature(problem) == structure_signature_;
+                     internal::StructureSignature(problem) == structure_signature_;
   // A call captured into a CUDA graph must not synchronize or allocate: it is
   // real time, has no status to read back (no constraint batches) and reuses
   // the structure of an earlier call. Checked before any work, so the capture

@@ -796,14 +796,14 @@ SequentialQuadraticMinimizerOptions SqpOptions(SparseLinearSolverType solver, bo
       o.qp_iterations = static_cast<size_t>(v);
     } else if (k == "qp_tolerance") {
       o.qp_tolerance = static_cast<float>(v);
-    } else if (k == "elastic_penalty") {
-      o.elastic_penalty = static_cast<float>(v);
+    } else if (k == "initial_elastic_penalty") {
+      o.initial_elastic_penalty = static_cast<float>(v);
     } else if (k == "max_elastic_penalty") {
       o.max_elastic_penalty = static_cast<float>(v);
-    } else if (k == "relative_decrease_tolerance") {
-      o.relative_decrease_tolerance = static_cast<float>(v);
-    } else if (k == "initial_damping") {
-      o.initial_damping = static_cast<float>(v);
+    } else if (k == "relative_reduction_tolerance") {
+      o.relative_reduction_tolerance = static_cast<float>(v);
+    } else if (k == "initial_lambda") {
+      o.initial_lambda = static_cast<float>(v);
     } else {
       ADD_FAILURE() << "unknown SQP_BENCH_SQP key " << k;
     }

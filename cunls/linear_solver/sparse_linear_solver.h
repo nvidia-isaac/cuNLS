@@ -80,7 +80,8 @@ struct SparseLinearSolverConfig {
    * @brief Detect a failed factorization (a non-positive or non-finite pivot)
    * by reading a status back after Factorize() (dense backends,
    * BlockSparseCholesky, BlockTridiagonal): one stream synchronization per
-   * factorization. Off: no read-back; a failure shows as non-finite results.
+   * factorization (DenseLDLT: also one per solve). Off: no read-back; a failure
+   * shows as non-finite results.
    * cuDSS and PCG have no such check. The minimizers set it from
    * MinimizerOptions::disable_safety_checks (the value in
    * MinimizerOptions::sparse_linear_solver_config is not read). Default: true

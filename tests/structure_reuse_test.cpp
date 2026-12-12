@@ -45,7 +45,6 @@
 namespace cunls {
 namespace {
 
-/** The solver of the bounded chains (an augmented Lagrangian without constraint rows). */
 /**
  * A minimizer for the chains (no constraint rows: one full inner solve per call), with
  * `reuse` structure reuse, `fixed` a real-time budget of `iterations`.

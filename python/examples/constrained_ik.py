@@ -229,10 +229,15 @@ def main():
         elapsed = (time.perf_counter() - start) * 1e3
         solved, angle, position, in_limits = scene.check()
         results[name] = solved
-        print(f"  {name:<4}: {summary.termination_reason.name}, {int(solved.sum())} / {NUM_TARGETS} targets "
-              f"solved ({int(solved[known_feasible].sum())} / {int(known_feasible.sum())} of "
-              f"the known feasible), median orientation error {np.median(angle[solved]):.2f} "
-              f"deg, max position error {position[solved].max() * 1e3:.3f} mm, {elapsed:.1f} ms")
+        # Some targets are out of reach by design, so the summary's most severe reason is
+        # Infeasible; count the subproblems (2 starts per target) that converged.
+        converged = sum(count for reason, count in enumerate(summary.num_problems_by_reason)
+                        if pycunls.is_convergence(pycunls.TerminationReason(reason)))
+        print(f"  {name:<4}: {converged} / {2 * NUM_TARGETS} subproblems converged, "
+              f"{int(solved.sum())} / {NUM_TARGETS} targets solved "
+              f"({int(solved[known_feasible].sum())} / {int(known_feasible.sum())} of the known "
+              f"feasible), median orientation error {np.median(angle[solved]):.2f} deg, max "
+              f"position error {position[solved].max() * 1e3:.3f} mm, {elapsed:.1f} ms")
         report.check(bool(np.all(in_limits)), f"{name}: a solution left the joint limits")
 
     # Real time: a fixed budget, captured once in a CUDA graph, replayed for new targets.

@@ -37,12 +37,12 @@ namespace internal {
 
 /**
  * @brief The QP row pairs of ConstraintRows, as the interior point's kernels
- * read them (ConstraintRows::Pairs()). A pair is one constraint row (its plus
- * row a·δ <= b⁺, and for an equality its minus row -a·δ <= b⁻) or one bounded
- * component (δ <= b⁺ and -δ <= b⁻). Constraint rows come first.
+ * read them (ConstraintRows::Pairs()). A pair is one constraint row (an
+ * inequality: its plus row a·δ <= b⁺; an equality: its elastic form, see
+ * kEquality) or one bounded component (δ <= b⁺ and -δ <= b⁻, hard).
+ * Constraint rows come first.
  */
 struct RowPairs {
-  static constexpr int kHasMinus = 1;      ///< The pair has a minus row (equalities, bounds).
   static constexpr int kElastic = 2;       ///< Its rows are elastic (constraint rows).
   static constexpr int kPlusPresent = 4;   ///< The plus row is present (finite b⁺).
   static constexpr int kMinusPresent = 8;  ///< The minus row is present (finite b⁻).

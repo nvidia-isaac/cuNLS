@@ -64,7 +64,10 @@ __global__ void DenseSlotsBSRKernel(const int *__restrict__ row_offsets,
 bool DenseLinearSolverBase::Analyze(cudaStream_t stream, const Problem & /*problem*/,
                                     const SparsityPattern &pattern) {
   if ((pattern.csr == nullptr) == (pattern.bsr == nullptr)) {
-    LogError("Dense solver: Analyze needs exactly one of a CSR and a BSR pattern");
+    LogError(
+        "DenseLinearSolverBase::Analyze: needs exactly one of a CSR and a BSR pattern (got {}). "
+        "Fix: pass SparsityPattern::csr or ::bsr.",
+        pattern.csr == nullptr ? "none" : "both");
     return false;
   }
   const int n =
@@ -139,8 +142,8 @@ bool DenseLinearSolverBase::Solve(cudaStream_t stream, const dvector<float> &rhs
                                   dvector<float> &x) {
   if (rhs.size() != num_rows_ || x.size() != num_rows_) {
     LogError(
-        "Dense solver: rhs / x size does not match the system it was analyzed for (got {} / "
-        "{}, expected {})",
+        "DenseLinearSolverBase::Solve: rhs / x size does not match the analyzed system (got {} "
+        "/ {}, expected {}). Fix: call Analyze() with the system's pattern first.",
         rhs.size(), x.size(), num_rows_);
     return false;
   }

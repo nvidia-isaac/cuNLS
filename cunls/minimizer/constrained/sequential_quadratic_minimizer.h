@@ -43,13 +43,16 @@ namespace cunls {
  *   direction when the full step does not lower a subproblem's merit
  *   function. Default here: 5
  * - base_options.state_tolerance: a feasible subproblem whose squared QP step
- *   norm falls below it has converged. Default: 1e-6
+ *   norm falls below it has converged (a QP that finished, not one cut off at
+ *   qp_iterations). Default: 1e-6
  * - base_options.max_consecutive_rejected_steps: a subproblem that makes no
  *   progress this many iterations in a row, plus the damping's escalation
- *   room (see initial_damping), stops. Default: 5
+ *   room (see initial_lambda), stops; 0 never stops a subproblem for that.
+ *   Default: 5
  * - base_options.real_time: exactly max_num_iterations SQP iterations,
- *   qp_iterations interior-point iterations and max_line_search_steps
- *   line-search evaluations, no host synchronization, the outcome of each
+ *   qp_iterations interior-point iterations and max_line_search_steps + 1
+ *   line-search evaluations (the full step, then each halving), no host
+ *   synchronization, the outcome of each
  *   subproblem on the device (SubproblemTerminationReasons(), NotDetermined
  *   for those still iterating) and NaN costs in the summary. With
  *   reuse_structure, a call on a structure Initialize() set up allocates
@@ -104,12 +107,12 @@ struct SequentialQuadraticMinimizerOptions {
    * 10 needs fewer iterations and reaches lower objectives than 100.
    * Default: 10
    */
-  float elastic_penalty = 10.f;
+  float initial_elastic_penalty = 10.f;
 
   /**
    * @brief Largest elastic penalty M a subproblem grows to (see
-   * elastic_penalty); a subproblem still infeasible and without progress at
-   * it stops as TerminationReason::Infeasible. Default: 1e6
+   * initial_elastic_penalty); a subproblem still infeasible and without
+   * progress at it stops as TerminationReason::Infeasible. Default: 1e6
    */
   float max_elastic_penalty = 1e6f;
 
@@ -122,29 +125,34 @@ struct SequentialQuadraticMinimizerOptions {
   /**
    * @brief A feasible subproblem has also converged when the objective change
    * its QP predicts, |gᵀδ + ½ δᵀHδ|, is below this fraction of its objective:
-   * the step is float32 noise of a solved QP. Default: 1e-6
+   * the step is float32 noise of a solved QP (as
+   * LevenbergMarquardtMinimizerOptions::relative_reduction_tolerance; both
+   * report TerminationReason::RelativeReductionTolerance). Default: 1e-6
    */
-  float relative_decrease_tolerance = 1e-6f;
+  float relative_reduction_tolerance = 1e-6f;
 
   /**
    * @brief Start each QP's interior point from the previous QP's multipliers
    * and elastic slacks (shifted into the interior, the slacks recomputed for
    * the new linearization) instead of the centred cold start; also across
-   * calls on the same structure. The first QP after a setup starts cold.
+   * calls with base_options.reuse_structure on the same structure. The first
+   * QP after a setup starts cold.
    * Default: false
    */
   bool qp_warm_start = false;
 
   /**
    * @brief Initial damping λ of every subproblem's QP (λI added to its
-   * Hessian, as Levenberg-Marquardt does). A step the line search rejects
-   * multiplies it by 10 (at least to 1e-4, at most 1e8), an accepted step by
-   * 0.3: the Gauss-Newton QP does not see the constraints' curvature, and the
-   * damping turns rejected steps into shorter, steeper ones. Its escalation
-   * room (12 rejections) is added to base_options.max_consecutive_rejected_steps.
-   * Default: 1e-6
+   * Hessian, as LevenbergMarquardtMinimizerOptions::initial_lambda). A step
+   * the line search rejects multiplies λ by 10 (at least to 1e-4); an
+   * accepted step sets it to the curvature the model missed along the step
+   * (the secant curvature less δᵀHδ, per unit ‖δ‖²), never below 0.3 λ. λ
+   * never exceeds 1e8. The Gauss-Newton QP does not see the constraints'
+   * curvature, and the damping turns rejected steps into shorter, steeper
+   * ones. Its escalation room (12 rejections) is added to a positive
+   * base_options.max_consecutive_rejected_steps. Default: 1e-6
    */
-  float initial_damping = 1e-6f;
+  float initial_lambda = 1e-6f;
 };
 
 /**
@@ -161,13 +169,13 @@ struct SequentialQuadraticMinimizerOptions {
  *      current states;
  *   2. solves the QP  min ½ δᵀ(H + (ε + λ)I)δ + gᵀδ  s.t. Aδ <= -c (Aδ = -c
  *      for equalities), lower <= x + δ <= upper (λ: a per-subproblem damping,
- *      see SequentialQuadraticMinimizerOptions::initial_damping), by a
+ *      see SequentialQuadraticMinimizerOptions::initial_lambda), by a
  *      primal-dual interior point (Mehrotra predictor-corrector) on the
  *      problem's own linear system: H is assembled once per SQP iteration, the
  *      weighted constraint rows AᵀQ⁻¹A are its constraint term
  *      (LinearSystem::AssembleConstraintTerm) in every interior-point iteration, and H d
  *      comes from the assembled H. Linearized constraint rows are elastic
- *      (SequentialQuadraticMinimizerOptions::elastic_penalty), so the QP
+ *      (SequentialQuadraticMinimizerOptions::initial_elastic_penalty), so the QP
  *      always has a solution; bounds are hard;
  *   3. takes the step, halved while it does not lower the l1 merit function
  *      f(x) + ν Σ violation (ν above the QP's multipliers);
@@ -180,12 +188,17 @@ struct SequentialQuadraticMinimizerOptions {
  * more progress), Infeasible (no progress while infeasible), NonFiniteCost
  * (a non-finite cost or constraint value), NonFiniteStep (its QP kept
  * failing: a failed factorization or a non-finite direction, even at the
- * largest damping), MaxIterations (still iterating at the end of a converging
+ * largest damping; the QP detects failures by their non-finite directions,
+ * which BlockSparseCholesky and BlockTridiagonal confine to the failed
+ * subproblem and the dense solvers spread to all; cuDSS and BlockSparsePCG
+ * may return finite values), MaxIterations (still iterating at the end of a converging
  * call), NoFreeStates (also checked for feasibility: an infeasible problem
  * without free states is Infeasible). MinimizerSummary::num_iterations counts
  * the SQP iterations, num_inner_iterations the interior-point ones. Unlike the
- * augmented Lagrangian, nothing grows a penalty: the constraints hold to
- * constraint_tolerance once the iteration converges, in float32.
+ * augmented Lagrangian, the objective carries no penalty term (only the
+ * elastic price M of the QP's linearized rows grows, see
+ * initial_elastic_penalty): the constraints hold to constraint_tolerance once
+ * the iteration converges, in float32.
  *
  * Constraint batches are read only through EvaluateConstraint (their values
  * and Jacobians, numerically differentiated for kNumeric batches); their
@@ -198,8 +211,9 @@ class SequentialQuadraticMinimizer : public Minimizer {
  public:
   /**
    * @throws std::invalid_argument for options out of range (constraint_tolerance,
-   *         elastic_penalty, regularization not positive; max_elastic_penalty
-   *         below elastic_penalty; qp_iterations or
+   *         initial_elastic_penalty, regularization not positive;
+   *         relative_reduction_tolerance, qp_tolerance, initial_lambda negative;
+   *         max_elastic_penalty below initial_elastic_penalty; qp_iterations or
    *         base_options.max_num_iterations 0), a linear_system other than
    *         Assembled, or column scaling.
    */
@@ -287,16 +301,14 @@ class SequentialQuadraticMinimizer : public Minimizer {
   dvector<float> previous_violation_max_;  ///< Largest violation before the step.
   dvector<float> penalty_;                 ///< Elastic penalty M.
   dvector<float> trial_objective_, trial_violation_sum_, trial_violation_max_;
-  dvector<float> alpha_, accepted_alpha_;       ///< Line search.
-  dvector<float> step_squared_;                 ///< ‖δ‖² of the QP step.
-  dvector<float> curvature_;                    ///< δᵀHδ.
-  dvector<int> status_, stalled_;               ///< Outcome, iterations without progress.
-  dvector<float> lambda_;                       ///< QP damping λ.
-  dvector<float> predicted_;                    ///< QP's predicted objective decrease.
-  dvector<float> d_out_;                        ///< Read-back slots.
-  PinnedVector<float> h_out_;                   ///< Host mirror of d_out_.
-  dvector<unsigned int> reason_counts_;         ///< Subproblems per TerminationReason (device).
-  PinnedVector<unsigned int> h_reason_counts_;  ///< Host mirror of reason_counts_.
+  dvector<float> alpha_, accepted_alpha_;  ///< Line search.
+  dvector<float> step_squared_;            ///< ‖δ‖² of the QP step.
+  dvector<float> curvature_;               ///< δᵀHδ.
+  dvector<int> status_, stalled_;          ///< Outcome, iterations without progress.
+  dvector<float> lambda_;                  ///< QP damping λ.
+  dvector<float> predicted_;               ///< QP's predicted objective decrease.
+  dvector<float> d_out_;                   ///< Read-back slots.
+  PinnedVector<float> h_out_;              ///< Host mirror of d_out_.
   profiler::Domain profiler_domain_{"SequentialQuadraticMinimizer"};
 };
 

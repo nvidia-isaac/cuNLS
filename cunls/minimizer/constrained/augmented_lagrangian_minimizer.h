@@ -190,9 +190,6 @@ class AugmentedLagrangianMinimizer : public Minimizer {
   explicit AugmentedLagrangianMinimizer(
       const AugmentedLagrangianMinimizerOptions &options = AugmentedLagrangianMinimizerOptions());
 
-  AugmentedLagrangianMinimizer(const AugmentedLagrangianMinimizer &) = delete;
-  AugmentedLagrangianMinimizer &operator=(const AugmentedLagrangianMinimizer &) = delete;
-
   /**
    * @brief Minimizes the problem's objective subject to its constraint
    * batches, starting from its current states.
@@ -221,12 +218,11 @@ class AugmentedLagrangianMinimizer : public Minimizer {
    * @brief Sets the problem's structure up without solving: the work a
    * Minimize() call does first when the structure is not set up (the
    * constraint batches' subproblem maps, the bounded states' columns, and the
-   * inner solver's setup, see Minimizer::Initialize), and the only part of it
-   * that synchronizes. Optional: Minimize() calls it itself on a first call,
-   * on a changed structure and on every call without
-   * base_options.reuse_structure. Call it before capturing Minimize() in a
-   * CUDA graph (base_options.real_time and reuse_structure set, no constraint
-   * batches), or to keep the setup out of the first solve.
+   * inner solver's setup, see internal::UnconstrainedMinimizer::Initialize),
+   * and the only part of it that synchronizes. Optional: Minimize() calls it itself on a first
+   * call, on a changed structure and on every call without base_options.reuse_structure. Call it
+   * before capturing Minimize() in a CUDA graph (base_options.real_time and reuse_structure set, no
+   * constraint batches), or to keep the setup out of the first solve.
    *
    * Leaves the states unchanged; the multipliers and penalties of a new
    * constraint layout start as in a first call (a warm start keeps those of an

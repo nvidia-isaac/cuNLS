@@ -46,8 +46,9 @@ namespace cunls {
  * safety checks), the others stay valid. With safety checks enabled
  * (MinimizerOptions::disable_safety_checks = false) the factoring Solve also
  * reads the count back and fails, so the minimizer throws; with them disabled
- * (the default; required for CUDA-graph capture) the solve stays free of host
- * synchronization.
+ * (the minimizers' default, MinimizerOptions::disable_safety_checks = true;
+ * required for CUDA-graph capture; SparseLinearSolverConfig::safety_checks
+ * itself defaults to on) the solve stays free of host synchronization.
  *
  * Known gaps (measured on an RTX PRO 5000 Blackwell):
  *

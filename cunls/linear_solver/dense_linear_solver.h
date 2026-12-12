@@ -41,10 +41,9 @@ namespace cunls {
  *
  * Both the factorization and solve phases run as single-block CUDA kernels.
  * Each kernel writes a success/failure flag (1 or 0) into a device-side int
- * buffer.  After both kernels are enqueued, a single cudaMemcpyAsync copies
- * the two flags into a pinned host buffer, followed by a stream
- * synchronization.  This avoids per-kernel sync and gives the caller an
- * accurate bool return from Solve().
+ * buffer. With safety checks on, Factorize() and Solve() each read their flag
+ * back (one stream synchronization each) and return false on a failure; off,
+ * nothing is read back.
  */
 class DenseLDLTSolver : public DenseLinearSolverBase {
  public:

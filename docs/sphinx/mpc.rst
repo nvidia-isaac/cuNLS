@@ -80,13 +80,14 @@ Constraints
    ``disk_obstacles(obstacles, margin)`` (inequality; disks for SE(2) models,
    spheres for SE(3)) go through the augmented Lagrangian loop.
 
-``build(options=None, real_time=None)``
+``build(options=None, real_time=None, method="al")``
 assembles the problem. It declares the stages of the states (x_k and u_k in
 stage k, ``pycunls.Problem.set_state_stages``), so the default options select
-the block-tridiagonal linear solver for the inner Levenberg-Marquardt solves
-(``SparseLinearSolverType.BlockTridiagonal``: the Riccati recursion, one warp
-per trajectory). They also enable the warm start and the reuse of the problem
-structure across steps and cap the penalty at ``mpc.MAX_PENALTY``.
+the block-tridiagonal linear solver (``SparseLinearSolverType.BlockTridiagonal``:
+the Riccati recursion, one warp per trajectory) for the inner
+Levenberg-Marquardt solves (``"al"``) or the QPs (``"sqp"``). They also reuse
+the problem structure across steps; with ``"al"`` they enable the warm start
+and cap the penalty at ``mpc.MAX_PENALTY``.
 
 ===============================================================================
 Real-time mode
@@ -111,7 +112,10 @@ The underlying options are ``base_options.real_time`` and
 ``build`` creates the real-time minimizer at once (an invalid budget fails
 there); after the first solve it is initialized and takes over, adopting the
 multipliers, penalties and violation history the constraint batches hold
-(``warm_start``). A first solve that does not converge raises a warning. The
+(``warm_start``). With ``method="sqp"``, ``real_time=(iterations,
+qp_iterations)`` fixes the SQP and interior-point iterations of every later
+step (``base_options.real_time`` of
+``pycunls.SequentialQuadraticMinimizerOptions``); the solution carries forward. A first solve that does not converge raises a warning. The
 controller keeps its own copy of the options.
 
 ===============================================================================

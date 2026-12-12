@@ -329,7 +329,7 @@ TEST(AugmentedLagrangianMinimizerTest, BatchFinishesBesideAnInfeasibleSubproblem
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
   EXPECT_EQ(summary.termination_reason, TerminationReason::Infeasible);
   EXPECT_EQ(test_utils::NumConverged(summary), static_cast<size_t>(kBatch - 1));
-  EXPECT_EQ(test_utils::NumStopped(summary, TerminationReason::Infeasible), 1u);
+  EXPECT_EQ(summary.NumProblems(TerminationReason::Infeasible), 1u);
   const auto result = test_utils::ToHost(b.x);
   for (int i = 0; i < kBatch; ++i) {
     if (i == kInfeasible) continue;
@@ -517,7 +517,7 @@ TEST(AugmentedLagrangianMinimizerTest, InfeasibleStopsAtMaxPenalty) {
   AugmentedLagrangianMinimizer solver(options);
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
   EXPECT_EQ(summary.termination_reason, TerminationReason::Infeasible);
-  EXPECT_EQ(test_utils::NumStopped(summary, TerminationReason::Infeasible), 1u);
+  EXPECT_EQ(summary.NumProblems(TerminationReason::Infeasible), 1u);
   EXPECT_LT(summary.num_iterations, options.max_outer_iterations);
   EXPECT_NEAR(summary.max_violation, 1.f, 1e-2f);  // x = 0 is the least-violating point
 }

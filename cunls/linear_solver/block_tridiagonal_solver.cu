@@ -435,8 +435,9 @@ std::vector<T> Download(const T *device, size_t n) {
   return host;
 }
 
-bool Fail(const std::string &msg) {
-  LogError("BlockTridiagonalSolver: {}", msg);
+/** Logs `msg` of BlockTridiagonalSolver::`method` and returns false. */
+bool Fail(const char *method, const std::string &msg) {
+  LogError("BlockTridiagonalSolver::{}: {}", method, msg);
   return false;
 }
 
@@ -445,17 +446,21 @@ bool Fail(const std::string &msg) {
 bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem,
                                      const SparsityPattern &pattern) {
   if (pattern.csr == nullptr) {
-    return Fail("Analyze needs a scalar CSR pattern (got a BSR or no pattern)");
+    return Fail("Analyze",
+                "needs a scalar CSR pattern (got a BSR or no pattern, expected "
+                "SparsityPattern::csr). Fix: pass the CSR pattern.");
   }
+  // The analysis is built in locals and committed at the end: a failure keeps
+  // the previous one whole (its sizes still match its slot maps).
   const CSRSparseMatrix &spd_matrix = *pattern.csr;
-  num_rows_ = spd_matrix.NumRows();
-  factored_ = false;
-  factor_failed_ = false;
+  const size_t num_rows = spd_matrix.NumRows();
   const auto &batches = problem.GetStateBatches();
   const auto &stage_ids = problem.StateStages();
   const auto &problem_ids = problem.StateProblemIds();
   if (stage_ids.size() != batches.size()) {
-    return Fail("the problem has no state stages (Problem::SetStateStages)");
+    return Fail("Analyze",
+                "the problem has no state stages (got none, expected one stage array per state "
+                "batch). Fix: call Problem::SetStateStages.");
   }
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 
@@ -465,12 +470,12 @@ bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem
     int problem, stage, offset;
   };
   std::vector<Unknown> unknowns;
-  unknowns.reserve(num_rows_);
-  num_problems_ = static_cast<int>(problem.NumProblems());
+  unknowns.reserve(num_rows);
+  const int num_problems = static_cast<int>(problem.NumProblems());
   int device = 0;
   THROW_ON_CUDA_ERROR(cudaGetDevice(&device));
   THROW_ON_CUDA_ERROR(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device));
-  std::vector<std::vector<int>> sizes(num_problems_);  // [p][k]
+  std::vector<std::vector<int>> sizes(num_problems);  // [p][k]
   for (size_t b = 0; b < batches.size(); ++b) {
     const StateBatch *batch = batches[b];
     const size_t n = batch->NumActiveStates();
@@ -485,28 +490,34 @@ bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem
     for (size_t s = 0; s < n; ++s) {
       if (constant[s]) continue;
       const int p = ids[s], k = stages[s];
-      if (p < 0 || p >= num_problems_ || k < 0) {
-        return Fail("invalid subproblem id or stage of state " + std::to_string(s) +
-                    " of state batch " + std::to_string(b));
+      if (p < 0 || p >= num_problems || k < 0) {
+        return Fail("Analyze", "invalid subproblem id or stage of state " + std::to_string(s) +
+                                   " of state batch " + std::to_string(b) + " (got " +
+                                   std::to_string(p) + " / " + std::to_string(k) +
+                                   "). Fix: check the partition and the stages.");
       }
       if (static_cast<int>(sizes[p].size()) <= k) sizes[p].resize(k + 1, 0);
       for (int c = 0; c < tangent; ++c) unknowns.push_back({p, k, sizes[p][k]++});
     }
   }
-  if (unknowns.size() != num_rows_) {
-    return Fail("the unknowns of the problem do not match the matrix rows");
+  if (unknowns.size() != num_rows) {
+    return Fail("Analyze", "the unknowns of the problem do not match the matrix rows (got " +
+                               std::to_string(unknowns.size()) + ", expected " +
+                               std::to_string(num_rows) +
+                               "). Fix: analyze the pattern of this problem's system.");
   }
-  num_stages_ = 1;
-  stage_size_ = 1;
+  int num_stages = 1;
+  int stage_size = 1;
   for (const auto &s : sizes) {
-    num_stages_ = std::max(num_stages_, static_cast<int>(s.size()));
-    for (int v : s) stage_size_ = std::max(stage_size_, v);
+    num_stages = std::max(num_stages, static_cast<int>(s.size()));
+    for (int v : s) stage_size = std::max(stage_size, v);
   }
-  if (stage_size_ > kMaxStageSize) {
-    return Fail("a stage has " + std::to_string(stage_size_) + " unknowns; at most " +
-                std::to_string(kMaxStageSize) + " are supported");
+  if (stage_size > kMaxStageSize) {
+    return Fail("Analyze", "a stage has too many unknowns (got " + std::to_string(stage_size) +
+                               ", expected at most " + std::to_string(kMaxStageSize) +
+                               "). Fix: use BlockSparseCholesky for this problem.");
   }
-  const int P = num_problems_, K = num_stages_, m = stage_size_;
+  const int P = num_problems, K = num_stages, m = stage_size;
   const size_t mm = static_cast<size_t>(m) * m;
   const size_t c_offset = static_cast<size_t>(P) * K * mm;
 
@@ -514,20 +525,21 @@ bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem
   for (int p = 0; p < P; ++p) {
     for (size_t k = 0; k < sizes[p].size(); ++k) stage_sizes[p * K + k] = sizes[p][k];
   }
-  std::vector<int> row_slot(num_rows_);
-  for (size_t r = 0; r < num_rows_; ++r) {
+  std::vector<int> row_slot(num_rows);
+  for (size_t r = 0; r < num_rows; ++r) {
     const Unknown &u = unknowns[r];
     row_slot[r] = (u.problem * K + u.stage) * m + u.offset;
   }
-  const std::vector<int> offsets = Download(spd_matrix.row_offsets.data(), num_rows_ + 1);
+  const std::vector<int> offsets = Download(spd_matrix.row_offsets.data(), num_rows + 1);
   const std::vector<int> cols = Download(spd_matrix.col_ids.data(), spd_matrix.NumNonZeros());
   std::vector<int> entry_slot(cols.size(), -1);
-  for (size_t r = 0; r < num_rows_; ++r) {
+  for (size_t r = 0; r < num_rows; ++r) {
     const Unknown &a = unknowns[r];
     for (int e = offsets[r]; e < offsets[r + 1]; ++e) {
       const Unknown &c = unknowns[cols[e]];
       if (a.problem != c.problem) {
-        return Fail("the matrix couples two subproblems");
+        return Fail("Analyze",
+                    "the matrix couples two subproblems. Fix: check the problem partition.");
       }
       const size_t base = static_cast<size_t>(a.problem * K + a.stage) * mm;
       if (c.stage == a.stage) {
@@ -535,14 +547,23 @@ bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem
       } else if (c.stage == a.stage + 1) {
         entry_slot[e] = static_cast<int>(c_offset + base + a.offset * m + c.offset);
       } else if (c.stage != a.stage - 1) {
-        return Fail("the matrix couples stages " + std::to_string(a.stage) + " and " +
-                    std::to_string(c.stage) + ": it is not block tridiagonal in stage order");
+        return Fail("Analyze", "the matrix couples stages " + std::to_string(a.stage) + " and " +
+                                   std::to_string(c.stage) +
+                                   ": it is not block tridiagonal in stage order. Fix: check the "
+                                   "stages, or use BlockSparseCholesky.");
       }
     }
   }
   if (2 * c_offset > static_cast<size_t>(INT32_MAX)) {
-    return Fail("the block storage exceeds 2^31 floats");
+    return Fail("Analyze",
+                "the block storage exceeds 2^31 floats. Fix: split the batch across calls.");
   }
+  num_rows_ = num_rows;
+  num_problems_ = num_problems;
+  num_stages_ = num_stages;
+  stage_size_ = stage_size;
+  factored_ = false;
+  factor_failed_ = false;
   entry_slot_ = dvector<int>(entry_slot);
   row_slot_ = dvector<int>(row_slot);
   stage_sizes_ = dvector<int>(stage_sizes);
@@ -550,7 +571,7 @@ bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem
   vectors_.resize(static_cast<size_t>(P) * K * m);
   // The count and a flag per subproblem; here, not in Solve: Solve may run under CUDA-graph
   // capture.
-  num_singular_.resize(1 + num_problems_);
+  num_singular_.resize(1 + num_problems);
   LogMessage("BlockTridiagonalSolver: {} subproblems, {} stages, stage blocks of {}", P, K, m);
   return true;
 }
@@ -574,7 +595,10 @@ bool BlockTridiagonalSolver::Factorize(cudaStream_t, const int *) {
 bool BlockTridiagonalSolver::Solve(cudaStream_t stream, const dvector<float> &rhs,
                                    dvector<float> &x) {
   if (rhs.size() != num_rows_ || x.size() != num_rows_) {
-    return Fail("rhs / x size does not match the system the solver was analyzed for");
+    return Fail("Solve", "rhs / x size does not match the analyzed system (got " +
+                             std::to_string(rhs.size()) + " / " + std::to_string(x.size()) +
+                             ", expected " + std::to_string(num_rows_) +
+                             "). Fix: call Analyze() with the system's pattern first.");
   }
   if (num_rows_ == 0) {
     return true;
@@ -633,8 +657,9 @@ bool BlockTridiagonalSolver::FactorAndSolve(cudaStream_t stream, const dvector<f
                                         cudaMemcpyDeviceToHost, stream));
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
     if (num_singular > 0) {
-      return Fail(std::to_string(num_singular) +
-                  " non-positive pivot(s): the system is singular (add damping or priors)");
+      return Fail("Solve", std::to_string(num_singular) +
+                               " non-positive pivot(s): the system is singular. Fix: add "
+                               "damping or priors.");
     }
   }
   return true;
