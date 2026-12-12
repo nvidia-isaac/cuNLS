@@ -177,7 +177,7 @@ void internal::ValidateDamping(const std::string &where, float initial_lambda, f
 
 LevenbergMarquardtMinimizer::LevenbergMarquardtMinimizer(
     const LevenbergMarquardtMinimizerOptions &options)
-    : Minimizer(BaseOptions(options)), options_(options) {}
+    : UnconstrainedMinimizer(BaseOptions(options)), options_(options) {}
 
 void LevenbergMarquardtMinimizer::UpdateSystem(cudaStream_t stream, size_t iteration,
                                                const LinearSystem &system,

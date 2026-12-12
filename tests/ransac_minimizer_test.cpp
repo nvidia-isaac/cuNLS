@@ -742,7 +742,7 @@ TEST_P(RansacPnPTest, RejectsOutliersAndMatchesInlierOnlySolution) {
   CudaStream stream;
 
   PnPSetup setup(scene, init);
-  RansacSummary summary;
+  MinimizerSummary summary;
   std::unique_ptr<RansacMinimizer> ransac;
   if (c.levenberg_marquardt) {
     RansacLevenbergMarquardtMinimizerOptions lm;
@@ -752,6 +752,7 @@ TEST_P(RansacPnPTest, RejectsOutliersAndMatchesInlierOnlySolution) {
     ransac = std::make_unique<RansacGaussNewtonMinimizer>(PnPOptions());
   }
   summary = ransac->Minimize(stream.GetStream(), setup.problem);
+  const RansacStatistics &stats = ransac->Statistics();
   const SE3Transform est = setup.Pose();
 
   // Reference: plain GN on the true inliers only.
@@ -764,7 +765,7 @@ TEST_P(RansacPnPTest, RejectsOutliersAndMatchesInlierOnlySolution) {
   const Classification cls = Classify(ransac->InlierMask(0), scene.is_outlier);
   EXPECT_GE(cls.recall(), 0.995) << "outliers " << c.outlier_ratio;
   EXPECT_GE(cls.precision(), 0.999) << "outliers " << c.outlier_ratio;
-  EXPECT_EQ(summary.num_inliers, cls.tp + cls.fp);
+  EXPECT_EQ(stats.num_inliers, cls.tp + cls.fp);
   EXPECT_LT(RotationErrorDeg(est, scene.world_from_cam), 0.2);
   EXPECT_LT(TranslationError(est, scene.world_from_cam), 0.02);
   // Same optimum as GN on the true inliers: poses agree to well below the
@@ -774,8 +775,8 @@ TEST_P(RansacPnPTest, RejectsOutliersAndMatchesInlierOnlySolution) {
   EXPECT_LT(RotationErrorDeg(est, ref_pose), 0.05);
   EXPECT_LT(TranslationError(est, ref_pose), 5e-3);
   EXPECT_LE(HostInlierCost(scene, est), HostInlierCost(scene, ref_pose) * (1.0 + 1e-5));
-  EXPECT_GE(summary.num_rounds, 1u);
-  EXPECT_GT(summary.num_valid_hypotheses, 0u);
+  EXPECT_GE(stats.num_rounds, 1u);
+  EXPECT_GT(stats.num_valid_hypotheses, 0u);
   EXPECT_LE(summary.final_cost, summary.initial_cost);
 }
 
@@ -803,13 +804,21 @@ TEST(RansacMinimizer, AlwaysOnPriorIsHonoredAndNeverClassified) {
   CudaStream stream;
   PnPSetup setup(scene, init, /*with_prior=*/true, &scene.world_from_cam);
   RansacGaussNewtonMinimizer ransac(PnPOptions(1, /*prior=*/true));
-  const RansacSummary s = ransac.Minimize(stream.GetStream(), setup.problem);
+  Minimizer &minimizer = ransac;  // through the common interface
+  minimizer.Initialize(stream.GetStream(), setup.problem);
+  const MinimizerSummary s = minimizer.Minimize(stream.GetStream(), setup.problem);
+  const RansacStatistics &stats = ransac.Statistics();
+  ASSERT_EQ(minimizer.NumSubproblems(), 1u);
+  int reason = -1;
+  THROW_ON_CUDA_ERROR(cudaMemcpy(&reason, minimizer.SubproblemTerminationReasons(), sizeof(int),
+                                 cudaMemcpyDeviceToHost));
+  EXPECT_EQ(static_cast<TerminationReason>(reason), s.termination_reason);
   EXPECT_EQ(ransac.InlierMask(1), nullptr);
   const Classification cls = Classify(ransac.InlierMask(0), scene.is_outlier);
   EXPECT_GE(cls.recall(), 0.995);
   EXPECT_GE(cls.precision(), 0.999);
   EXPECT_LT(RotationErrorDeg(setup.Pose(), scene.world_from_cam), 0.2);
-  EXPECT_EQ(s.num_inliers, cls.tp + cls.fp);
+  EXPECT_EQ(stats.num_inliers, cls.tp + cls.fp);
 }
 
 // Also with initial_lambda = 0 (a Gauss-Newton start), which stays valid:
@@ -879,7 +888,8 @@ TEST(RansacMinimizer, TwoCameraRigWithBetweenFactor) {
   lm.base_options = o;
   RansacLevenbergMarquardtMinimizer ransac(lm);
   CudaStream stream;
-  const RansacSummary s = ransac.Minimize(stream.GetStream(), problem);
+  const MinimizerSummary s = ransac.Minimize(stream.GetStream(), problem);
+  const RansacStatistics &stats = ransac.Statistics();
   std::vector<SE3Transform> est(2);
   poses.CopyToHost(est.data(), 2);
   EXPECT_LT(RotationErrorDeg(est[0], a), 0.2);
@@ -893,7 +903,7 @@ TEST(RansacMinimizer, TwoCameraRigWithBetweenFactor) {
   EXPECT_GE(ca.precision(), 0.999);
   EXPECT_GE(cb.precision(), 0.999);
   EXPECT_EQ(ransac.InlierMask(2), nullptr);
-  EXPECT_EQ(s.num_inliers, ca.tp + ca.fp + cb.tp + cb.fp);
+  EXPECT_EQ(stats.num_inliers, ca.tp + ca.fp + cb.tp + cb.fp);
 }
 
 TEST(RansacMinimizer, ReprojectionWithConstantLandmarkBatch) {
@@ -1030,12 +1040,13 @@ TEST(RansacMinimizer, CustomLineFit2D) {
   o.hypotheses_per_round = 128;
   RansacGaussNewtonMinimizer ransac(o);
   CudaStream stream;
-  const RansacSummary s = ransac.Minimize(stream.GetStream(), lp.problem);
+  const MinimizerSummary s = ransac.Minimize(stream.GetStream(), lp.problem);
+  const RansacStatistics &stats = ransac.Statistics();
   EXPECT_LT(lp.MaxError(), 5e-3);
   const Classification cls = Classify(ransac.InlierMask(0), lp.scene.is_outlier);
   EXPECT_GE(cls.recall(), 0.999);
   EXPECT_EQ(cls.fp, 0u);
-  EXPECT_NEAR(s.inlier_ratio, 0.4, 0.01);
+  EXPECT_NEAR(stats.inlier_ratio, 0.4, 0.01);
 }
 
 TEST(RansacMinimizer, BoundaryDimension64) {
@@ -1257,8 +1268,9 @@ TEST(RansacMinimizer, NoValidHypothesisFallsBackToTheInitialGuess) {
   o.max_rounds = 1;
   RansacGaussNewtonMinimizer ransac(o);
   CudaStream stream;
-  const RansacSummary summary = ransac.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.num_valid_hypotheses, 0u);
+  const MinimizerSummary summary = ransac.Minimize(stream.GetStream(), problem);
+  const RansacStatistics &stats = ransac.Statistics();
+  EXPECT_EQ(stats.num_valid_hypotheses, 0u);
   EXPECT_EQ(ToHost(d_x), x0);
 }
 
@@ -1269,7 +1281,8 @@ TEST(RansacMinimizer, NoValidHypothesisFallsBackToTheInitialGuess) {
 struct RunResult {
   SE3Transform pose;
   std::vector<uint8_t> mask;
-  RansacSummary summary;
+  MinimizerSummary summary;
+  RansacStatistics stats;
 };
 
 RunResult RunPnP(const PnPScene &scene, const SE3Transform &init, RansacMinimizerOptions o,
@@ -1298,6 +1311,7 @@ RunResult RunPnP(const PnPScene &scene, const SE3Transform &init, RansacMinimize
     r = std::make_unique<RansacGaussNewtonMinimizer>(o);
   }
   out.summary = r->Minimize(stream.GetStream(), *problem);
+  out.stats = r->Statistics();
   out.pose = setup.Pose();
   out.mask.resize(scene.observations.size());
   THROW_ON_CUDA_ERROR(
@@ -1308,8 +1322,8 @@ RunResult RunPnP(const PnPScene &scene, const SE3Transform &init, RansacMinimize
 void ExpectIdentical(const RunResult &a, const RunResult &b) {
   EXPECT_EQ(0, std::memcmp(&a.pose, &b.pose, sizeof(SE3Transform)));
   EXPECT_EQ(a.mask, b.mask);
-  EXPECT_EQ(a.summary.num_inliers, b.summary.num_inliers);
-  EXPECT_EQ(a.summary.num_rounds, b.summary.num_rounds);
+  EXPECT_EQ(a.stats.num_inliers, b.stats.num_inliers);
+  EXPECT_EQ(a.stats.num_rounds, b.stats.num_rounds);
   EXPECT_EQ(a.summary.final_cost, b.summary.final_cost);
 }
 
@@ -1352,7 +1366,7 @@ TEST(RansacMinimizer, LargeProblemTwoStageScoringAndEarlyExit) {
   }
   // Both scoring schemes lead to the same optimum.
   EXPECT_LT(RotationErrorDeg(two_stage.pose, full.pose), 0.01);
-  EXPECT_EQ(two_stage.summary.num_inliers, full.summary.num_inliers);
+  EXPECT_EQ(two_stage.stats.num_inliers, full.stats.num_inliers);
   // Deterministic for a fixed seed.
   ExpectIdentical(two_stage, RunPnP(scene, init, PnPOptions()));
 }

@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
-// Bindings for the minimizers: the Minimizer base with GaussNewtonMinimizer
-// and LevenbergMarquardtMinimizer, and the augmented Lagrangian around them.
+// Bindings for the minimizers: the Minimizer interface (minimize, initialize,
+// subproblem_termination_reasons) and GaussNewtonMinimizer,
+// LevenbergMarquardtMinimizer, AugmentedLagrangianMinimizer and
+// SequentialQuadraticMinimizer (the RANSAC minimizers are in bind_ransac.cpp).
 //
-// Both minimizers follow the same pattern:
-//   1. Construct with an options struct (MinimizerOptions or LM-specific).
-//   2. Call minimize(stream, problem) -> MinimizerSummary (on the base).
+// Every minimizer follows the same pattern:
+//   1. Construct with its options struct (fixed for the minimizer's lifetime).
+//   2. Call minimize(stream, problem) -> MinimizerSummary (on the interface).
 //
 // The minimize() wrapper releases the GIL before entering the C++ solver
 // so that other Python threads (or async tasks) are not blocked during what
@@ -47,8 +49,11 @@ using cunls::LogError;  // used by THROW_ON_CUDA_ERROR
 void bind_minimizer(nb::module_ &m) {
   nb::class_<cunls::Minimizer>(
       m, "Minimizer",
-      "Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer. Not "
-      "constructible; accepts either.")
+      "The interface of every minimizer (GaussNewtonMinimizer, LevenbergMarquardtMinimizer, "
+      "AugmentedLagrangianMinimizer, SequentialQuadraticMinimizer, the RANSAC minimizers): "
+      "minimize() returns a MinimizerSummary, subproblem_termination_reasons() the outcome "
+      "per subproblem. Not constructible; accepts any of them. A minimizer's options are fixed "
+      "at construction.")
       .def(
           "minimize",
           [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem) {
@@ -61,8 +66,9 @@ void bind_minimizer(nb::module_ &m) {
             return summary;
           },
           nb::arg("stream"), nb::arg("problem"),
-          "Minimize the problem's cost from its current states; the states are updated in "
-          "place. Returns a MinimizerSummary.")
+          "Minimize the problem from its current states (subject to its constraint batches and "
+          "bounds for the constrained minimizers); the states are updated in place. Returns a "
+          "MinimizerSummary.")
       .def(
           "initialize",
           [](cunls::Minimizer &self, cunls::CudaStream &stream, cunls::Problem &problem) {
@@ -86,11 +92,7 @@ void bind_minimizer(nb::module_ &m) {
           "The last minimize() call's TerminationReason value of every subproblem "
           "(Problem.set_problem_partition), as a numpy int array: e.g. "
           "np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems "
-          "that did not converge.")
-      .def_prop_ro(
-          "options", [](const cunls::Minimizer &self) { return self.Options(); },
-          "Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options "
-          "with max_consecutive_rejected_steps widened by the damping's escalation room).");
+          "that did not converge.");
 
   nb::class_<cunls::GaussNewtonMinimizer, cunls::Minimizer>(
       m, "GaussNewtonMinimizer",
@@ -157,63 +159,7 @@ void bind_minimizer(nb::module_ &m) {
               "the free components the step would push through their bound (exactly this many "
               "with base_options.real_time). Default: 3.");
 
-  nb::enum_<cunls::AugmentedLagrangianMinimizerStatus>(
-      m, "AugmentedLagrangianMinimizerStatus",
-      "Outcome of AugmentedLagrangianMinimizer.minimize(); the summary's message explains it.")
-      .value("Converged", cunls::AugmentedLagrangianMinimizerStatus::kConverged,
-             "Every subproblem is feasible and stationary.")
-      .value("MaxOuterIterations", cunls::AugmentedLagrangianMinimizerStatus::kMaxOuterIterations,
-             "Some subproblem ran out of outer iterations (raise max_outer_iterations).")
-      .value("MaxPenalty", cunls::AugmentedLagrangianMinimizerStatus::kMaxPenalty,
-             "Some subproblem cannot reduce its violation at max_penalty (likely infeasible).")
-      .value("NotDetermined", cunls::AugmentedLagrangianMinimizerStatus::kNotDetermined,
-             "Convergence was not checked: a real-time call without constraint batches reads "
-             "nothing back. converged() is False.")
-      .value("InnerSolveFailed", cunls::AugmentedLagrangianMinimizerStatus::kInnerSolveFailed,
-             "The inner solve of some subproblem stopped on a non-finite cost or step (a factor "
-             "returned NaN or Inf, or the system is singular), feasible or not.");
-
-  nb::class_<cunls::AugmentedLagrangianMinimizerSummary>(
-      m, "AugmentedLagrangianMinimizerSummary", "Summary of a constrained minimization run.")
-      .def_ro("status", &cunls::AugmentedLagrangianMinimizerSummary::status,
-              "AugmentedLagrangianMinimizerStatus: Converged, MaxOuterIterations, MaxPenalty, "
-              "InnerSolveFailed or NotDetermined.")
-      .def_ro("outer_iterations", &cunls::AugmentedLagrangianMinimizerSummary::outer_iterations,
-              "Outer (multiplier update) iterations performed.")
-      .def_ro("inner_iterations", &cunls::AugmentedLagrangianMinimizerSummary::inner_iterations,
-              "Inner minimizer iterations, summed over the outer iterations.")
-      .def_ro("max_violation", &cunls::AugmentedLagrangianMinimizerSummary::max_violation,
-              "Largest constraint violation over all rows and subproblems (compare with "
-              "constraint_tolerance).")
-      .def_ro("initial_cost", &cunls::AugmentedLagrangianMinimizerSummary::initial_cost,
-              "Objective (cost of the non-constraint factors) before the solve.")
-      .def_ro("final_cost", &cunls::AugmentedLagrangianMinimizerSummary::final_cost,
-              "Objective after the solve (NaN in real time).")
-      .def_ro("num_problems", &cunls::AugmentedLagrangianMinimizerSummary::num_problems,
-              "Number of subproblems (Problem.set_problem_partition; 1 without).")
-      .def_ro("num_converged", &cunls::AugmentedLagrangianMinimizerSummary::num_converged,
-              "Subproblems that are feasible and stationary.")
-      .def_ro("num_max_penalty", &cunls::AugmentedLagrangianMinimizerSummary::num_max_penalty,
-              "Subproblems stopped at the penalty cap (constraints likely infeasible).")
-      .def_ro("num_inner_failed", &cunls::AugmentedLagrangianMinimizerSummary::num_inner_failed,
-              "Subproblems whose inner solve stopped on a non-finite cost or step.")
-      .def_ro("message", &cunls::AugmentedLagrangianMinimizerSummary::message,
-              "The outcome and, when not converged, the likely causes and what to try.")
-      .def_ro("solve_time_ms", &cunls::AugmentedLagrangianMinimizerSummary::solve_time_ms,
-              "Wall time of the minimize() call in milliseconds.")
-      .def("converged", &cunls::AugmentedLagrangianMinimizerSummary::Converged,
-           "status == AugmentedLagrangianMinimizerStatus.Converged.")
-      .def("__repr__", [](const cunls::AugmentedLagrangianMinimizerSummary &s) {
-        return "AugmentedLagrangianMinimizerSummary(outer_iterations=" +
-               std::to_string(s.outer_iterations) +
-               ", inner_iterations=" + std::to_string(s.inner_iterations) +
-               ", max_violation=" + std::to_string(s.max_violation) +
-               ", final_cost=" + std::to_string(s.final_cost) +
-               ", converged=" + std::to_string(s.num_converged) + "/" +
-               std::to_string(s.num_problems) + ")";
-      });
-
-  nb::class_<cunls::AugmentedLagrangianMinimizer>(
+  nb::class_<cunls::AugmentedLagrangianMinimizer, cunls::Minimizer>(
       m, "AugmentedLagrangianMinimizer",
       "Augmented Lagrangian solver for problems with constraint factor batches "
       "(ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states "
@@ -222,43 +168,12 @@ void bind_minimizer(nb::module_ &m) {
       .def(nb::init<const cunls::AugmentedLagrangianMinimizerOptions &>(),
            nb::arg("options") = cunls::AugmentedLagrangianMinimizerOptions())
       .def(
-          "minimize",
-          [](cunls::AugmentedLagrangianMinimizer &self, cunls::CudaStream &stream,
-             cunls::Problem &problem) {
-            cunls::AugmentedLagrangianMinimizerSummary summary;
-            {
-              nb::gil_scoped_release release;
-              DeviceScope scope(problem.Device());
-              summary = self.Minimize(stream.GetStream(), problem);
-            }
-            return summary;
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Minimize the objective subject to the constraint batches. Returns a "
-          "AugmentedLagrangianMinimizerSummary.")
-      .def(
-          "initialize",
-          [](cunls::AugmentedLagrangianMinimizer &self, cunls::CudaStream &stream,
-             cunls::Problem &problem) {
-            nb::gil_scoped_release release;
-            DeviceScope scope(problem.Device());
-            self.Initialize(stream.GetStream(), problem);
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Set the problem's structure up without solving: the part of a first minimize() "
-          "call that synchronizes (constraint maps, bounded columns, the inner solver's setup). "
-          "Optional: minimize() does it itself when the structure is not set up. Call it "
-          "before capturing minimize() in a CUDA graph (base_options.real_time and "
-          "reuse_structure set, no constraint batches). Leaves the states unchanged; the "
-          "multipliers and penalties of a new constraint layout start as in a first call. "
-          "Synchronizes the stream. Raises ValueError on a stream being captured.")
-      .def(
-          "subproblem_termination_reasons",
+          "subproblem_violations",
           [](const cunls::AugmentedLagrangianMinimizer &self) {
-            return device_to_numpy(self.SubproblemTerminationReasons(), self.NumSubproblems());
+            return device_to_numpy(self.SubproblemViolations(), self.NumSubproblems());
           },
-          "The TerminationReason value of every subproblem's last inner solve in the last "
-          "minimize() call (Problem.set_problem_partition), as a numpy int array.");
+          "Every subproblem's largest constraint violation after the last outer iteration of "
+          "the last minimize() call, as a numpy float array.");
   // --- Sequential quadratic programming: constraints and bounds without penalties ---
   nb::class_<cunls::SequentialQuadraticMinimizerOptions>(
       m, "SequentialQuadraticMinimizerOptions",
@@ -313,113 +228,20 @@ void bind_minimizer(nb::module_ &m) {
               "curvature the model missed along the step (at least 0.3x its value), after a "
               "rejected one x10. Default: 1e-6.");
 
-  nb::enum_<cunls::SequentialQuadraticMinimizerStatus>(
-      m, "SequentialQuadraticMinimizerStatus",
-      "Outcome of SequentialQuadraticMinimizer, per subproblem (subproblem_status()) and for a "
-      "call (the summary's status, the most severe one).")
-      .value("Converged", cunls::SequentialQuadraticMinimizerStatus::kConverged,
-             "Feasible and stationary.")
-      .value("MaxIterations", cunls::SequentialQuadraticMinimizerStatus::kMaxIterations,
-             "Still iterating when the budget ended.")
-      .value("Infeasible", cunls::SequentialQuadraticMinimizerStatus::kInfeasible,
-             "No progress while the constraints do not hold (locally infeasible).")
-      .value("Failed", cunls::SequentialQuadraticMinimizerStatus::kFailed,
-             "A non-finite objective, constraint value or step.")
-      .value("NotDetermined", cunls::SequentialQuadraticMinimizerStatus::kNotDetermined,
-             "A real-time call reads nothing back; subproblem_status() has the outcomes.");
-
-  nb::class_<cunls::SequentialQuadraticMinimizerSummary>(
-      m, "SequentialQuadraticMinimizerSummary", "Summary of a SequentialQuadraticMinimizer call.")
-      .def_ro("status", &cunls::SequentialQuadraticMinimizerSummary::status,
-              "SequentialQuadraticMinimizerStatus: the most severe subproblem outcome.")
-      .def_ro("num_iterations", &cunls::SequentialQuadraticMinimizerSummary::num_iterations,
-              "SQP iterations performed.")
-      .def_ro("num_qp_iterations", &cunls::SequentialQuadraticMinimizerSummary::num_qp_iterations,
-              "Interior-point iterations performed, summed over the SQP iterations.")
-      .def_ro("max_violation", &cunls::SequentialQuadraticMinimizerSummary::max_violation,
-              "Largest scaled constraint violation over all rows and subproblems.")
-      .def_ro("initial_cost", &cunls::SequentialQuadraticMinimizerSummary::initial_cost,
-              "Objective (cost of the non-constraint factors) before the call (NaN in real "
-              "time).")
-      .def_ro("final_cost", &cunls::SequentialQuadraticMinimizerSummary::final_cost,
-              "Objective after the call (NaN in real time).")
-      .def_ro("num_problems", &cunls::SequentialQuadraticMinimizerSummary::num_problems,
-              "Number of subproblems.")
-      .def_ro("num_converged", &cunls::SequentialQuadraticMinimizerSummary::num_converged,
-              "Subproblems that converged.")
-      .def_ro("num_infeasible", &cunls::SequentialQuadraticMinimizerSummary::num_infeasible,
-              "Subproblems stopped as locally infeasible.")
-      .def_ro("num_failed", &cunls::SequentialQuadraticMinimizerSummary::num_failed,
-              "Subproblems stopped on a non-finite value.")
-      .def_ro("message", &cunls::SequentialQuadraticMinimizerSummary::message,
-              "The outcome and, when not converged, what to try.")
-      .def_ro("solve_time_ms", &cunls::SequentialQuadraticMinimizerSummary::solve_time_ms,
-              "Wall time of the minimize() call in milliseconds.")
-      .def("converged", &cunls::SequentialQuadraticMinimizerSummary::Converged,
-           "status == SequentialQuadraticMinimizerStatus.Converged.")
-      .def("__repr__", [](const cunls::SequentialQuadraticMinimizerSummary &s) {
-        return "SequentialQuadraticMinimizerSummary(iterations=" +
-               std::to_string(s.num_iterations) +
-               ", max_violation=" + std::to_string(s.max_violation) +
-               ", final_cost=" + std::to_string(s.final_cost) +
-               ", converged=" + std::to_string(s.num_converged) + "/" +
-               std::to_string(s.num_problems) + ")";
-      });
-
-  nb::class_<cunls::SequentialQuadraticMinimizer>(
+  nb::class_<cunls::SequentialQuadraticMinimizer, cunls::Minimizer>(
       m, "SequentialQuadraticMinimizer",
       "Sequential quadratic programming for problems with constraint factor batches "
       "(ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states "
       "(VectorStateBatch.set_bounds, articulation joint limits): per iteration a QP "
       "(Gauss-Newton objective, linearized constraints, bounds) solved by a batched interior "
       "point on the problem's own linear solver, then an l1 merit line search; every decision "
-      "per subproblem. A minimizer of its own beside GaussNewtonMinimizer, "
-      "LevenbergMarquardtMinimizer and AugmentedLagrangianMinimizer: no penalty grows, the "
+      "per subproblem. A Minimizer beside AugmentedLagrangianMinimizer: no penalty grows, the "
       "constraints hold to constraint_tolerance at convergence (in float32). Constraint "
       "batches are read through their scaled values and Jacobians (numeric Jacobians and Warp "
       "factors included; no robust loss on a constraint). Construct with options (a "
       "SequentialQuadraticMinimizerOptions; defaults when omitted).")
       .def(nb::init<const cunls::SequentialQuadraticMinimizerOptions &>(),
            nb::arg("options") = cunls::SequentialQuadraticMinimizerOptions())
-      .def(
-          "minimize",
-          [](cunls::SequentialQuadraticMinimizer &self, cunls::CudaStream &stream,
-             cunls::Problem &problem) {
-            cunls::SequentialQuadraticMinimizerSummary summary;
-            {
-              nb::gil_scoped_release release;
-              DeviceScope scope(problem.Device());
-              summary = self.Minimize(stream.GetStream(), problem);
-            }
-            return summary;
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Minimize the objective subject to the constraint batches and bounds, starting from "
-          "the problem's states (bounded components clamped into their box first). On return "
-          "the states hold the result and every constraint batch's multipliers the solution's "
-          "multipliers. Returns a SequentialQuadraticMinimizerSummary.")
-      .def(
-          "initialize",
-          [](cunls::SequentialQuadraticMinimizer &self, cunls::CudaStream &stream,
-             cunls::Problem &problem) {
-            nb::gil_scoped_release release;
-            DeviceScope scope(problem.Device());
-            self.Initialize(stream.GetStream(), problem);
-          },
-          nb::arg("stream"), nb::arg("problem"),
-          "Set the problem's structure up without solving (the part of a first minimize() "
-          "call that synchronizes). Optional: minimize() does it itself when the structure is "
-          "not set up. Call it before capturing minimize() in a CUDA graph "
-          "(base_options.real_time and reuse_structure set). Leaves the states unchanged. "
-          "Raises ValueError on a stream being captured.")
-      .def(
-          "subproblem_status",
-          [](const cunls::SequentialQuadraticMinimizer &self) {
-            return device_to_numpy(self.SubproblemStatus(), self.NumSubproblems());
-          },
-          "The outcome of every subproblem in the last minimize() call, as a numpy int array of "
-          "SequentialQuadraticMinimizerStatus values (MaxIterations: still iterating as the "
-          "budget ended, also in real time).")
       .def(
           "subproblem_violations",
           [](const cunls::SequentialQuadraticMinimizer &self) {

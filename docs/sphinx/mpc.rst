@@ -121,7 +121,7 @@ solves, and returns the first controls ``[B, nu]`` (a ``wp.array``;
 ``.numpy()`` reads it). The first call fills the
 whole horizon with the measured state ("stay where you are"). ``solve``,
 ``shift`` and ``set_initial_state`` are the individual parts; ``summary`` is
-the last ``AugmentedLagrangianMinimizerSummary``. ``solve`` orders itself
+the last ``MinimizerSummary``. ``solve`` orders itself
 with Warp's current stream both ways (after the writes queued there, and
 before the work queued there later), so the parts can be called in any order
 and on any streams without synchronizing.

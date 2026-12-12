@@ -71,7 +71,7 @@ def test_affine_equality_and_its_multipliers(stream):
     problem, x, constraint, keep = affine_problem()
     summary = sqp().minimize(stream, problem)
     assert summary.converged(), summary.message
-    assert summary.num_qp_iterations >= summary.num_iterations
+    assert summary.num_inner_iterations >= summary.num_iterations
     y = np.linalg.solve(A @ A.T, A @ T - C)  # KKT multipliers of L = f + yᵀ(A x - c)
     np.testing.assert_allclose(x.numpy(), T - A.T @ y, atol=1e-4)
     multipliers = wp.array(ptr=constraint.multipliers_ptr, dtype=wp.float32, shape=(2,),
@@ -127,8 +127,11 @@ def test_warp_function_constraint(stream, jacobian):
     norms = np.linalg.norm(targets, axis=1)
     expected = np.where(norms[:, None] < 1, targets / norms[:, None], targets)
     np.testing.assert_allclose(x.numpy().reshape(n, 3), expected, atol=2e-3)
-    status = solver.subproblem_status()
-    assert np.all(status == pycunls.SequentialQuadraticMinimizerStatus.Converged.value)
+    reasons = solver.subproblem_termination_reasons()
+    converged = [int(r) for r in (pycunls.TerminationReason.StateTolerance,
+                                  pycunls.TerminationReason.RelativeReductionTolerance,
+                                  pycunls.TerminationReason.NoCostDecrease)]
+    assert np.all(np.isin(reasons, converged)), reasons
     assert np.all(solver.subproblem_violations() <= 1e-4)
 
 
@@ -142,7 +145,7 @@ def test_real_time_solve_in_a_cuda_graph():
     solver.initialize(stream, problem)
     with wp.ScopedCapture() as capture:
         summary = solver.minimize(stream, problem)
-    assert summary.status == pycunls.SequentialQuadraticMinimizerStatus.NotDetermined
+    assert summary.termination_reason == pycunls.TerminationReason.NotDetermined
     x.zero_()
     wp.capture_launch(capture.graph)
     y = np.linalg.solve(A @ A.T, A @ T - C)

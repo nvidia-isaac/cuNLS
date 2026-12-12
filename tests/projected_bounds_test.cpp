@@ -248,9 +248,9 @@ TEST(ProjectedBounds, RealTimeBoundsOnlySolveIsGraphCapturable) {
   AugmentedLagrangianMinimizer solver(options);
   CudaStream stream;
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kNotDetermined);
-  EXPECT_EQ(summary.outer_iterations, 1u);
-  EXPECT_EQ(summary.inner_iterations, 4u);
+  EXPECT_EQ(summary.termination_reason, TerminationReason::NotDetermined);
+  EXPECT_EQ(summary.num_iterations, 1u);
+  EXPECT_EQ(summary.num_inner_iterations, 4u);
 
   x.CopyFromHost(start.data(), start.size());
   cudaGraph_t graph = nullptr;

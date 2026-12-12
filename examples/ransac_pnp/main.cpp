@@ -135,8 +135,7 @@ int main(int argc, char **argv) {
     ransac.confidence = 0.999f;         // P(at least one all-inlier sample)
     ransac.seed = 1;                    // same seed -> bitwise identical result
     cunls::RansacLevenbergMarquardtMinimizer minimizer(options);
-    const cunls::RansacSummary summary =
-        minimizer.Minimize(stream.GetStream(), ransac_problem.problem);  // writes the pose back
+    minimizer.Minimize(stream.GetStream(), ransac_problem.problem);  // writes the pose back
 
     // Inlier mask of residual batch 0: one byte per factor (device), 1 = inlier.
     std::vector<uint8_t> mask(minimizer.InlierMaskSize(0));
@@ -146,7 +145,7 @@ int main(int argc, char **argv) {
     const SE3Transform pose = ransac_problem.Pose();
     const examples::InlierMaskStats stats = examples::CompareInlierMask(mask, scene.is_outlier);
     examples::PrintPoseError("RansacLM", pose, scene.gt_pose);
-    examples::PrintRansacResult(summary, stats);
+    examples::PrintRansacResult(minimizer.Statistics(), stats);
     return examples::QualityExitCode(examples::RotationErrorDeg(pose, scene.gt_pose) < 0.5f &&
                                      examples::TranslationError(pose, scene.gt_pose) < 0.05f &&
                                      stats.accepted_outliers == 0);

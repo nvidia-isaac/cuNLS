@@ -393,6 +393,10 @@ std::string DescribeReason(TerminationReason reason, const MinimizerSummary &sum
              "the final cost is still high, check the Jacobian (pycunls.check_jacobians), fix "
              "gauge freedoms (make a state constant), or improve the initial guess.";
       break;
+    case TerminationReason::Infeasible:
+      out << "Stopped: the constraints are violated and the violation no longer decreases; "
+          << costs() << ".";
+      break;
     case TerminationReason::NonFiniteStep:
       out << "Stopped: the last trial steps were not finite; " << costs()
           << ". The linear solve failed (a singular system: a gauge freedom no constant state "
@@ -460,6 +464,8 @@ const char *ToString(TerminationReason reason) {
       return "MaxIterations";
     case TerminationReason::MaxRejectedSteps:
       return "MaxRejectedSteps";
+    case TerminationReason::Infeasible:
+      return "Infeasible";
     case TerminationReason::NonFiniteStep:
       return "NonFiniteStep";
     case TerminationReason::NonFiniteCost:
@@ -472,11 +478,49 @@ bool IsConvergence(TerminationReason reason) {
   return reason >= TerminationReason::CostTolerance && reason <= TerminationReason::NoCostDecrease;
 }
 
+namespace {
+
+__global__ void count_reasons_kernel(const int *reasons, size_t n, unsigned int *counts) {
+  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (p >= n) {
+    return;
+  }
+  const int r = reasons[p];
+  if (r >= 0 && r < kNumTerminationReasons) {
+    atomicAdd(counts + r, 1u);
+  }
+}
+
+}  // namespace
+
+void internal::CountTerminationReasons(cudaStream_t stream, const int *reasons, size_t n,
+                                       unsigned int *d_counts) {
+  THROW_ON_CUDA_ERROR(
+      cudaMemsetAsync(d_counts, 0, kNumTerminationReasons * sizeof(unsigned int), stream));
+  if (n == 0) {
+    return;
+  }
+  count_reasons_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(reasons, n,
+                                                                                   d_counts);
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+}
+
+void internal::SetTermination(const unsigned int *counts, MinimizerSummary &summary) {
+  summary.num_problems_by_reason.assign(kNumTerminationReasons, 0);
+  for (int r = 0; r < kNumTerminationReasons; ++r) {
+    summary.num_problems_by_reason[r] = counts[r];
+    if (counts[r] != 0) {
+      summary.termination_reason = static_cast<TerminationReason>(r);
+    }
+  }
+}
+
 bool MinimizerSummary::Converged() const {
   return termination_reason == TerminationReason::NoFreeStates || IsConvergence(termination_reason);
 }
 
-Minimizer::Minimizer(const MinimizerOptions &options) : options_(options) {
+internal::UnconstrainedMinimizer::UnconstrainedMinimizer(const MinimizerOptions &options)
+    : options_(options) {
   system_.linear_system = internal::CreateLinearSystem(options_);
 }
 
@@ -500,7 +544,7 @@ void RejectConstrained(const Problem &problem) {
 
 }  // namespace
 
-void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
+void internal::UnconstrainedMinimizer::Initialize(cudaStream_t stream, const Problem &problem) {
   if (internal::StreamIsCapturing(stream)) {
     throw std::invalid_argument(
         "Minimizer::Initialize: the stream is being captured into a CUDA graph, but the setup "
@@ -546,7 +590,7 @@ void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
   structure_.signature = StructureSignature(problem);
 }
 
-MinimizerSummary Minimizer::Minimize(cudaStream_t stream, Problem &problem) {
+MinimizerSummary internal::UnconstrainedMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
   internal::InnerSolve settings;
   settings.max_num_iterations = options_.max_num_iterations;
   settings.max_line_search_steps = options_.max_line_search_steps;
@@ -563,8 +607,8 @@ MinimizerSummary Minimizer::Minimize(cudaStream_t stream, Problem &problem) {
  * all subproblems together. One 2-float read-back per iteration (total cost,
  * active subproblems), none with fixed_iterations.
  */
-MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Problem &problem,
-                                         const InnerSolve &inner) {
+MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cudaStream_t stream,
+                                         Problem &problem, const InnerSolve &inner) {
   if (!inner.constraints_managed) RejectConstrained(problem);
   // Structure setup is skipped when the caller vouches for an unchanged
   // structure and the sizes agree.
@@ -659,13 +703,7 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
   };
   auto read_termination = [&]() {
     if (fixed) return;
-    summary.num_problems_by_reason.assign(kNumTerminationReasons, 0);
-    for (int r = 0; r < kNumTerminationReasons; ++r) {
-      summary.num_problems_by_reason[r] = scratch.h_termination_counts[r];
-      if (scratch.h_termination_counts[r] != 0) {
-        summary.termination_reason = static_cast<TerminationReason>(r);
-      }
-    }
+    SetTermination(scratch.h_termination_counts.data(), summary);
   };
   // ComputeCostAsync leaves the per-factor costs at the start of the buffer.
   auto evaluate = [&](const MinimizerState &state, float *costs) {

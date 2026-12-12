@@ -35,7 +35,8 @@ ransac.factor_batches = {{cunls::RansacRole::kSampled, /*inlier_threshold=*/0.01
 ransac.seed = 1;
 
 cunls::RansacLevenbergMarquardtMinimizer minimizer(options);
-cunls::RansacSummary summary = minimizer.Minimize(stream, problem);  // writes the pose back
+cunls::MinimizerSummary summary = minimizer.Minimize(stream, problem);  // writes the pose back
+const cunls::RansacStatistics &stats = minimizer.Statistics();  // rounds, inliers
 const uint8_t *mask = minimizer.InlierMask(0);  // device, 1 byte per factor, 1 = inlier
 ```
 

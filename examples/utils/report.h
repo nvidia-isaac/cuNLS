@@ -69,7 +69,7 @@ inline void PrintPoseError(const std::string &label, const SE3Transform &pose,
 }
 
 // Rounds / hypotheses / inliers of a RANSAC run, and its mask against the truth.
-inline void PrintRansacResult(const cunls::RansacSummary &summary, const InlierMaskStats &mask) {
+inline void PrintRansacResult(const cunls::RansacStatistics &summary, const InlierMaskStats &mask) {
   PrintValue("RANSAC",
              Str(summary.num_rounds, " round(s), ", summary.num_hypotheses, " hypotheses, ",
                  summary.num_inliers, " inliers (", 100.f * summary.inlier_ratio, "%)"));

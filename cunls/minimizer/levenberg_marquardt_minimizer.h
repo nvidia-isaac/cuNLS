@@ -163,10 +163,10 @@ struct LevenbergMarquardtMinimizerOptions {
  * λ always stays in [lambda_min, lambda_max] and starts at initial_lambda on
  * every Minimize() call.
  *
- * See Minimizer for the iteration and LevenbergMarquardtMinimizerOptions for
+ * See internal::UnconstrainedMinimizer for the iteration and LevenbergMarquardtMinimizerOptions for
  * the settings.
  */
-class LevenbergMarquardtMinimizer : public Minimizer {
+class LevenbergMarquardtMinimizer : public internal::UnconstrainedMinimizer {
  public:
   /**
    * @brief Constructs the minimizer; see LevenbergMarquardtMinimizerOptions.

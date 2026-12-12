@@ -271,7 +271,7 @@ Constrained IK: 1024 targets x 2 starts, 7-DOF arm (exact position, elbow obstac
 ```
 
 `Infeasible` names the subproblems (here starts, of targets the arm cannot reach under all
-constraints) that stopped without a feasible point (`subproblem_status()`); the other start of
+constraints) that stopped without a feasible point (`subproblem_termination_reasons()`); the other start of
 the target usually solves it. Guide: [Constraints](../../docs/sphinx/constraints.rst)
 (Sequential quadratic programming).
 

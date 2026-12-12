@@ -229,7 +229,7 @@ def main():
         elapsed = (time.perf_counter() - start) * 1e3
         solved, angle, position, in_limits = scene.check()
         results[name] = solved
-        print(f"  {name:<4}: {summary.status.name}, {int(solved.sum())} / {NUM_TARGETS} targets "
+        print(f"  {name:<4}: {summary.termination_reason.name}, {int(solved.sum())} / {NUM_TARGETS} targets "
               f"solved ({int(solved[known_feasible].sum())} / {int(known_feasible.sum())} of "
               f"the known feasible), median orientation error {np.median(angle[solved]):.2f} "
               f"deg, max position error {position[solved].max() * 1e3:.3f} mm, {elapsed:.1f} ms")

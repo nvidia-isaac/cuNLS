@@ -262,7 +262,7 @@ factors**, which averages the noise of all inliers. The inliers are then
 re-classified at the refined state, and the result and its inlier mask are
 returned. If the refined state scores worse than the best hypothesis (rare;
 it can happen when the hypothesis was poor), the hypothesis is returned
-instead and ``RansacSummary::refinement_reverted`` is set.
+instead and ``RansacStatistics::refinement_reverted`` is set.
 
 ===============================================================================
 What the implementation does
@@ -364,7 +364,8 @@ Python
    minimizer = pycunls.RansacLevenbergMarquardtMinimizer(options)
    summary = minimizer.minimize(stream, problem)     # writes the estimate back
    mask = minimizer.inlier_mask(0)                   # numpy uint8, 1 = inlier
-   print(summary)                                     # RansacSummary(rounds=..., inliers=...)
+   print(summary.message)                             # the refinement's outcome
+   print(minimizer.statistics())                      # RansacStatistics(rounds=..., inliers=...)
 
 .. note::
 
@@ -393,7 +394,8 @@ C++
    ransac.seed = 1;
 
    cunls::RansacLevenbergMarquardtMinimizer minimizer(options);
-   cunls::RansacSummary summary = minimizer.Minimize(stream, problem);
+   cunls::MinimizerSummary summary = minimizer.Minimize(stream, problem);
+   const cunls::RansacStatistics &stats = minimizer.Statistics();  // rounds, inliers
 
    // The estimate is now in the problem's state batches (here: pose_state).
    // Inlier mask of residual batch 0: device memory, one byte per factor.
@@ -539,12 +541,13 @@ the regular LM minimizer (``initial_lambda`` = 1e-3, ``lambda_upscale`` = 2,
 ``step_accept_threshold``, ``lambda_downscale_threshold``), applied per
 hypothesis.
 
-**Reading the summary.** ``RansacSummary`` extends ``MinimizerSummary``
-(``initial_cost`` over all factors, ``final_cost`` of the refinement over the
-inliers and always-on factors, ``num_iterations`` and ``iteration_costs`` of
-the refinement) with ``num_rounds``, ``num_hypotheses``,
-``num_valid_hypotheses``, ``num_inliers``, ``inlier_ratio``, ``best_score``
-and ``refinement_reverted``.
+**Reading the result.** ``minimize`` returns a ``MinimizerSummary`` like every
+minimizer (``initial_cost`` over all factors, ``final_cost`` of the refinement
+over the inliers and always-on factors, ``num_iterations`` and
+``iteration_costs`` of the refinement); ``statistics()`` (C++
+``Statistics()``) returns ``RansacStatistics``: ``num_rounds``,
+``num_hypotheses``, ``num_valid_hypotheses``, ``num_inliers``,
+``inlier_ratio``, ``best_score`` and ``refinement_reverted``.
 
 **Troubleshooting.**
 

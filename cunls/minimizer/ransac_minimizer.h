@@ -204,14 +204,11 @@ struct RansacLevenbergMarquardtMinimizerOptions {
 };
 
 /**
- * @brief Result of a RANSAC minimization (RansacMinimizer::Minimize()). The MinimizerSummary fields
- * describe the final refinement: termination_reason is NoCostDecrease when
- * it stopped on its own or its cost stopped changing, MaxIterations when it
- * was still lowering the cost at final_iterations, NonFiniteStep when no hypothesis could be
- * solved, and message summarizes rounds, inliers and refinement with hints when few inliers were
- * found.
+ * @brief The RANSAC statistics of the last RansacMinimizer::Minimize() call
+ * (RansacMinimizer::Statistics()); its MinimizerSummary describes the final
+ * refinement.
  */
-struct RansacSummary : MinimizerSummary {
+struct RansacStatistics {
   /** @brief Rounds executed. */
   size_t num_rounds = 0;
 
@@ -260,13 +257,9 @@ struct RansacSummary : MinimizerSummary {
  * RansacLevenbergMarquardtMinimizer, and use a `RansacMinimizer &` to accept
  * either.
  */
-class RansacMinimizer {
+class RansacMinimizer : public Minimizer {
  public:
   virtual ~RansacMinimizer() = default;
-  RansacMinimizer(const RansacMinimizer &) = delete;
-  RansacMinimizer &operator=(const RansacMinimizer &) = delete;
-  RansacMinimizer(RansacMinimizer &&) = delete;
-  RansacMinimizer &operator=(RansacMinimizer &&) = delete;
 
   /**
    * @brief Runs RANSAC and writes the refined estimate into the problem's
@@ -276,14 +269,41 @@ class RansacMinimizer {
    *
    * @param stream CUDA stream for all work.
    * @param problem The problem; its current state values are the initial guess.
-   * @return Rounds, hypotheses, inliers, score and the refinement's costs.
+   * @return The summary of the final refinement: termination_reason is
+   *         NoCostDecrease when it stopped on its own or its cost stopped
+   *         changing, MaxIterations when it was still lowering the cost at
+   *         final_iterations, NonFiniteStep when no hypothesis could be solved;
+   *         the message summarizes rounds, inliers and refinement, with hints
+   *         when few inliers were found. Rounds, hypotheses and inliers are in
+   *         Statistics().
    * @throws std::invalid_argument for invalid configurations (free tangent
    *         dimension 0 or above kMaxRansacTangentDim, no kSampled factors,
    *         fewer sampled factors than the sample size, numeric Jacobians, a
    *         mismatched factor_batches vector), including active sizes that are
    *         not set properly (see Problem::CheckSizes).
    */
-  RansacSummary Minimize(cudaStream_t stream, Problem &problem);
+  MinimizerSummary Minimize(cudaStream_t stream, Problem &problem) override;
+
+  /**
+   * @brief Validates the options and the problem and sizes the buffers (the
+   * first step of Minimize(), which repeats it: RANSAC has no structure
+   * reuse). Synchronizes `stream`.
+   * @throws std::invalid_argument as Minimize().
+   */
+  void Initialize(cudaStream_t stream, const Problem &problem) override;
+
+  /**
+   * @brief Device array of one int: the TerminationReason of the last
+   * Minimize() call's refinement (RANSAC solves one problem); null before the
+   * first call.
+   */
+  const int *SubproblemTerminationReasons() const override { return reason_.data(); }
+
+  /** @brief 1: RANSAC solves the problem as one. */
+  size_t NumSubproblems() const override { return 1; }
+
+  /** @brief Rounds, hypotheses, inliers and score of the last Minimize() call. */
+  const RansacStatistics &Statistics() const { return statistics_; }
 
   /**
    * @brief Device inlier mask (1 = inlier) of a kSampled residual batch, one
@@ -303,9 +323,6 @@ class RansacMinimizer {
    */
   size_t InlierMaskSize(size_t residual_batch_index) const;
 
-  /** @brief Options common to all RANSAC minimizers, as constructed. */
-  const RansacMinimizerOptions &Options() const { return options_; }
-
  protected:
   /**
    * @brief For subclasses: stores the options and how hypotheses iterate.
@@ -321,7 +338,9 @@ class RansacMinimizer {
   const RansacMinimizerOptions options_;
   const ransac_internal::SolverSettings settings_;  ///< Step rule and dense solver.
   ransac_internal::RansacContext context_;          ///< Layout, slots, scorer, statistics.
-  int device_ = -1;  ///< Device of the buffers above (that of the first problem solved).
+  RansacStatistics statistics_;                     ///< Of the last Minimize().
+  dvector<int> reason_;  ///< SubproblemTerminationReasons() (allocated by the first Minimize()).
+  int device_ = -1;      ///< Device of the buffers above (that of the first problem solved).
 };
 
 /**

@@ -204,10 +204,11 @@ int main() {
     cunls::SequentialQuadraticMinimizer solver(options);
     const auto summary = solver.Minimize(stream, problem);
     examples::PrintValue("SQP", summary.message);
-    examples::PrintValue("SQP converged subproblems", summary.num_converged);
+    examples::PrintValue("SQP termination", cunls::ToString(summary.termination_reason));
     examples::PrintValue("SQP max violation", summary.max_violation);
     examples::PrintValue("SQP objective", summary.final_cost);
-    return summary.max_violation <= 1e-3f && summary.num_failed == 0;
+    return summary.max_violation <= 1e-3f &&
+           summary.termination_reason < cunls::TerminationReason::NonFiniteStep;
   });
 
   Run("AL", scene, [](cudaStream_t stream, cunls::Problem &problem) {

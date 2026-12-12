@@ -107,8 +107,9 @@ def test_augmented_lagrangian_summary_has_message_and_converged(stream):
     summary = pycunls.AugmentedLagrangianMinimizer().minimize(stream, problem)
     assert summary.converged()
     assert summary.message
-    assert summary.to_dict()["status"] == "Converged"
-    assert summary.report().startswith("AugmentedLagrangianMinimizerSummary: converged")
+    d = summary.to_dict()
+    assert d["converged"] and d["max_violation"] == 0.0
+    assert summary.report().startswith("MinimizerSummary: converged")
 
 
 def test_real_time_augmented_lagrangian_without_constraints_is_not_determined(stream):
@@ -119,11 +120,11 @@ def test_real_time_augmented_lagrangian_without_constraints_is_not_determined(st
     options.base_options.max_num_iterations = 1
     options.max_outer_iterations = 1
     summary = pycunls.AugmentedLagrangianMinimizer(options).minimize(stream, problem)
-    assert summary.status == pycunls.AugmentedLagrangianMinimizerStatus.NotDetermined
-    assert not summary.converged() and summary.num_converged == 0
+    assert summary.termination_reason == pycunls.TerminationReason.NotDetermined
+    assert not summary.converged() and len(summary.num_problems_by_reason) == 0
     d = summary.to_dict()
     json.dumps(d, allow_nan=False)
-    assert d["status"] == "NotDetermined" and d["converged"] is False
+    assert d["termination_reason"] == "NotDetermined" and d["converged"] is False
     assert "NOT CONVERGED" in summary.report().splitlines()[0]
 
 

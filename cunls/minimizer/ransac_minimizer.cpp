@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "cunls/common/helper.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/ransac/ransac_context.h"
 #include "cunls/state/state_batch.h"
@@ -67,12 +68,32 @@ RansacMinimizer::RansacMinimizer(const RansacMinimizerOptions &options,
                                  const ransac_internal::SolverSettings &settings)
     : options_(options), settings_(settings) {}
 
-RansacSummary RansacMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
+MinimizerSummary RansacMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
   problem.CheckDevice("RansacMinimizer::Minimize", stream, &device_);
   // Derived state data (articulation link poses) must match the coordinates
   // before the hypothesis slots copy the states.
   for (StateBatch *batch : problem.GetStateBatches()) RefreshDerivedStateData(batch, stream);
-  return ransac_internal::RunRansac(stream, problem, options_, settings_, context_);
+  const MinimizerSummary summary =
+      ransac_internal::RunRansac(stream, problem, options_, settings_, context_, statistics_);
+  const int reason = static_cast<int>(summary.termination_reason);
+  if (reason_.size() == 0) {
+    reason_.resize(1);
+  }
+  THROW_ON_CUDA_ERROR(
+      cudaMemcpyAsync(reason_.data(), &reason, sizeof(int), cudaMemcpyHostToDevice, stream));
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  return summary;
+}
+
+void RansacMinimizer::Initialize(cudaStream_t stream, const Problem &problem) {
+  if (internal::StreamIsCapturing(stream)) {
+    throw std::invalid_argument(
+        "RansacMinimizer::Initialize: the stream is being captured into a CUDA graph, but the "
+        "setup synchronizes. Fix: call Initialize() before the capture (or not at all).");
+  }
+  problem.CheckDevice("RansacMinimizer::Initialize", stream, &device_);
+  ransac_internal::Prepare(stream, problem, options_, context_);
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 }
 
 const uint8_t *RansacMinimizer::InlierMask(size_t residual_batch_index) const {

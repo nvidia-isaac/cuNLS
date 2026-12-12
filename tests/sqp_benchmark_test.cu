@@ -857,7 +857,7 @@ void Bench(const std::string &name, SparseLinearSolverType solver, bool stages,
               return sqp.Minimize(s, scene.problem).num_iterations;
             }
             sqp.Minimize(s, scene.problem);
-            return al.Minimize(s, scene.problem).inner_iterations;
+            return al.Minimize(s, scene.problem).num_inner_iterations;
           },
           reps);
     } else if (method.rfind("sqp", 0) == 0) {
@@ -868,7 +868,7 @@ void Bench(const std::string &name, SparseLinearSolverType solver, bool stages,
     } else {
       AugmentedLagrangianMinimizer al(AlOptions(solver, real_time));
       o = Run(
-          scene, [&](cudaStream_t s) { return al.Minimize(s, scene.problem).inner_iterations; },
+          scene, [&](cudaStream_t s) { return al.Minimize(s, scene.problem).num_inner_iterations; },
           reps);
     }
     Report(name, method, solver, o);

@@ -24,6 +24,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -37,7 +38,9 @@
 #include "cunls/minimizer/gauss_newton_minimizer.h"
 #include "cunls/minimizer/levenberg_marquardt_minimizer.h"
 #include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/sequential_quadratic_minimizer.h"
 #include "cunls/state/vector_state_batch.h"
+#include "tests/utils.h"
 
 namespace cunls {
 namespace {
@@ -103,6 +106,38 @@ TEST(TerminationTest, GaussNewtonConvergesOnALinearProblem) {
   EXPECT_EQ(summary.num_free_parameters, 4u);
   EXPECT_GE(summary.solve_time_ms, 0.0);
   EXPECT_NE(summary.message.find("Converged"), std::string::npos) << summary.message;
+}
+
+// Every minimizer through the interface: one summary type, one outcome per subproblem.
+TEST(TerminationTest, EveryMinimizerThroughTheInterface) {
+  CudaStream stream;
+  LevenbergMarquardtMinimizerOptions lm;
+  lm.base_options = Options();
+  AugmentedLagrangianMinimizerOptions al;
+  al.base_options = Options();
+  SequentialQuadraticMinimizerOptions sqp;
+  sqp.base_options.max_num_iterations = 30;
+  std::vector<std::unique_ptr<Minimizer>> minimizers;
+  minimizers.push_back(std::make_unique<GaussNewtonMinimizer>(Options()));
+  minimizers.push_back(std::make_unique<LevenbergMarquardtMinimizer>(lm));
+  minimizers.push_back(std::make_unique<AugmentedLagrangianMinimizer>(al));
+  minimizers.push_back(std::make_unique<SequentialQuadraticMinimizer>(sqp));
+  for (size_t m = 0; m < minimizers.size(); ++m) {
+    PriorProblem p({50.f, -30.f, 4.f, 4.f, 0.f, 9.f}, /*partition=*/true);
+    Minimizer &minimizer = *minimizers[m];
+    minimizer.Initialize(stream.GetStream(), p.problem);
+    const MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), p.problem);
+    EXPECT_TRUE(summary.Converged()) << "minimizer " << m << ": " << summary.message;
+    EXPECT_EQ(Count(summary, summary.termination_reason) > 0, true) << "minimizer " << m;
+    ASSERT_EQ(minimizer.NumSubproblems(), 3u) << "minimizer " << m;
+    std::vector<int> reasons(3);
+    THROW_ON_CUDA_ERROR(cudaMemcpy(reasons.data(), minimizer.SubproblemTerminationReasons(),
+                                   3 * sizeof(int), cudaMemcpyDeviceToHost));
+    for (int r : reasons) {
+      EXPECT_TRUE(IsConvergence(static_cast<TerminationReason>(r)))
+          << "minimizer " << m << ": " << ToString(static_cast<TerminationReason>(r));
+    }
+  }
 }
 
 TEST(TerminationTest, IterationCapIsNotConvergence) {
@@ -511,19 +546,18 @@ TEST(TerminationTest, RealTimeAugmentedLagrangianWithoutConstraintsIsNotDetermin
   options.base_options.max_num_iterations = 1;
   options.max_outer_iterations = 1;
   AugmentedLagrangianMinimizer al(options);
-  const AugmentedLagrangianMinimizerSummary summary = al.Minimize(stream.GetStream(), p.problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kNotDetermined) << summary.message;
+  const MinimizerSummary summary = al.Minimize(stream.GetStream(), p.problem);
+  EXPECT_EQ(summary.termination_reason, TerminationReason::NotDetermined) << summary.message;
   EXPECT_FALSE(summary.Converged());
-  EXPECT_EQ(summary.num_converged, 0u);
+  EXPECT_EQ(test_utils::NumConverged(summary), 0u);
 
   // A converging call (the default budget) establishes the outcome.
   options.base_options = Options();
   options.max_outer_iterations = AugmentedLagrangianMinimizerOptions().max_outer_iterations;
   AugmentedLagrangianMinimizer converging(options);
-  const AugmentedLagrangianMinimizerSummary full =
-      converging.Minimize(stream.GetStream(), p.problem);
+  const MinimizerSummary full = converging.Minimize(stream.GetStream(), p.problem);
   EXPECT_TRUE(full.Converged()) << full.message;
-  EXPECT_EQ(full.num_converged, 1u);
+  EXPECT_EQ(test_utils::NumConverged(full), 1u);
 }
 
 TEST(TerminationTest, AllConstantStatesCountEverySubproblem) {
@@ -537,9 +571,9 @@ TEST(TerminationTest, AllConstantStatesCountEverySubproblem) {
   AugmentedLagrangianMinimizerOptions al_options;
   al_options.base_options = Options();
   AugmentedLagrangianMinimizer al(al_options);
-  const AugmentedLagrangianMinimizerSummary wrapped = al.Minimize(stream.GetStream(), p.problem);
+  const MinimizerSummary wrapped = al.Minimize(stream.GetStream(), p.problem);
   EXPECT_TRUE(wrapped.Converged()) << wrapped.message;
-  EXPECT_EQ(wrapped.num_converged, 3u);
+  EXPECT_EQ(test_utils::NumConverged(wrapped), 3u);
 }
 
 // A solver reused on an all-constant problem with more subproblems reports one

@@ -777,7 +777,7 @@ TEST(ArticulationSolve, BoundedIKReachesTargetsWithinLimits) {
   options.base_options.max_num_iterations = 100;
   AugmentedLagrangianMinimizer solver(options);
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_NE(summary.status, AugmentedLagrangianMinimizerStatus::kInnerSolveFailed);
+  EXPECT_LT(summary.termination_reason, TerminationReason::NonFiniteStep);
 
   dvector<float> q(size_t(n) * C);
   states.GetJointQ(q.data(), n, stream.GetStream());
@@ -844,7 +844,7 @@ TEST(ArticulationSolve, ZeroWidthBoundsFreezeADof) {
   options.base_options.max_num_iterations = 100;
   AugmentedLagrangianMinimizer solver(options);
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_NE(summary.status, AugmentedLagrangianMinimizerStatus::kInnerSolveFailed);
+  EXPECT_LT(summary.termination_reason, TerminationReason::NonFiniteStep);
 
   dvector<float> q(size_t(n) * C);
   states.GetJointQ(q.data(), n, stream.GetStream());
@@ -893,7 +893,7 @@ TEST(ArticulationSolve, MimicJointHolds) {
   AugmentedLagrangianMinimizer solver;
   CudaStream stream;
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   dvector<float> q(2 * n);
   states.GetJointQ(q.data(), n, stream.GetStream());
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
@@ -1639,7 +1639,7 @@ struct LoopComposition {
  * the summary and the solved joint_q.
  */
 template <typename AddLoop>
-std::pair<AugmentedLagrangianMinimizerSummary, std::vector<float>> SolveFourBar(AddLoop add_loop) {
+std::pair<MinimizerSummary, std::vector<float>> SolveFourBar(AddLoop add_loop) {
   const float G = 1.0f, L1 = 0.4f, L2 = 1.0f, L3 = 0.8f;
   ArticulationDescription d;
   AddJoint(d, JT::kFixed, -1, Pose(0, 0, 0), Pose(0, 0, 0), {});
@@ -1706,8 +1706,7 @@ TEST(LoopComposition, FourBarAssembles) {
     for (auto &c : composition->constraints) out.push_back(c.get());
     return std::make_pair(0, out);
   });
-  EXPECT_EQ(result.first.status, AugmentedLagrangianMinimizerStatus::kConverged)
-      << result.first.message;
+  EXPECT_TRUE(result.first.Converged()) << result.first.message;
   EXPECT_LT(result.first.max_violation, 1e-5f);
   ArticulationDescription d;
   AddJoint(d, JT::kFixed, -1, Pose(0, 0, 0), Pose(0, 0, 0), {});

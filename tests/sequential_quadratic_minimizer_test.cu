@@ -154,15 +154,14 @@ TEST_P(SqpBoxTest, ProjectsOntoTheBox) {
   CudaStream stream;
   SequentialQuadraticMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   EXPECT_LE(summary.max_violation, 1e-5f);
   const auto result = test_utils::ToHost(b.x);
   for (size_t i = 0; i < result.size(); ++i) {
     EXPECT_NEAR(result[i], b.Projection(i), 1e-4f) << "component " << i;
   }
-  const auto status = ToHostInts(solver.SubproblemStatus(), solver.NumSubproblems());
-  for (int s : status)
-    EXPECT_EQ(s, static_cast<int>(SequentialQuadraticMinimizerStatus::kConverged));
+  const auto status = ToHostInts(solver.SubproblemTerminationReasons(), solver.NumSubproblems());
+  for (int s : status) EXPECT_TRUE(IsConvergence(static_cast<TerminationReason>(s)));
 }
 
 INSTANTIATE_TEST_SUITE_P(Variants, SqpBoxTest,
@@ -207,7 +206,7 @@ TEST(SequentialQuadraticMinimizerTest, AffineEqualityMatchesKkt) {
 
   SequentialQuadraticMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   EXPECT_LE(summary.max_violation, 1e-5f);
   // A linear problem: the first QP is exact.
   EXPECT_LE(summary.num_iterations, 3u);
@@ -234,20 +233,19 @@ TEST(SequentialQuadraticMinimizerTest, BatchFinishesBesideAnInfeasibleSubproblem
   CudaStream stream;
   SequentialQuadraticMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kInfeasible) << summary.message;
-  EXPECT_EQ(summary.num_converged, static_cast<size_t>(kBatch - 1));
-  EXPECT_EQ(summary.num_infeasible, 1u);
+  EXPECT_EQ(summary.termination_reason, TerminationReason::Infeasible) << summary.message;
+  EXPECT_EQ(test_utils::NumConverged(summary), static_cast<size_t>(kBatch - 1));
+  EXPECT_EQ(test_utils::NumStopped(summary, TerminationReason::Infeasible), 1u);
   const auto result = test_utils::ToHost(b.x);
-  const auto status = ToHostInts(solver.SubproblemStatus(), kBatch);
+  const auto status = ToHostInts(solver.SubproblemTerminationReasons(), kBatch);
   const auto violation = ToHostFloats(solver.SubproblemViolations(), kBatch);
   for (int i = 0; i < kBatch; ++i) {
     if (i == kInfeasible) {
-      EXPECT_EQ(status[i], static_cast<int>(SequentialQuadraticMinimizerStatus::kInfeasible));
+      EXPECT_EQ(status[i], static_cast<int>(TerminationReason::Infeasible));
       EXPECT_GT(violation[i], 0.5f);
       continue;
     }
-    EXPECT_EQ(status[i], static_cast<int>(SequentialQuadraticMinimizerStatus::kConverged))
-        << "subproblem " << i;
+    EXPECT_TRUE(IsConvergence(static_cast<TerminationReason>(status[i]))) << "subproblem " << i;
     EXPECT_LE(violation[i], 1e-5f) << "subproblem " << i;
     EXPECT_NEAR(result[i], b.Projection(i), 1e-4f) << "subproblem " << i;
   }
@@ -310,7 +308,7 @@ TEST(SequentialQuadraticMinimizerTest, Hs6NonlinearEquality) {
   problem.AddFactorBatch(&constraint, {states.StateDevicePtr(0)});
   const auto summary =
       SequentialQuadraticMinimizer(Options()).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   EXPECT_LE(summary.max_violation, 1e-5f);
   const auto result = test_utils::ToHost(x);
   EXPECT_NEAR(result[0], 1.f, 1e-3f);
@@ -340,8 +338,7 @@ TEST(SequentialQuadraticMinimizerTest, Hs2ActiveBound) {
     }
     const auto summary =
         SequentialQuadraticMinimizer(Options()).Minimize(stream.GetStream(), problem);
-    EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged)
-        << summary.message << " (state_bounds " << state_bounds << ")";
+    EXPECT_TRUE(summary.Converged()) << summary.message << " (state_bounds " << state_bounds << ")";
     const auto result = test_utils::ToHost(x);
     EXPECT_NEAR(result[0], 1.2243707f, 2e-4f) << "state_bounds " << state_bounds;
     EXPECT_NEAR(result[1], 1.5f, 2e-4f) << "state_bounds " << state_bounds;
@@ -368,7 +365,7 @@ TEST(SequentialQuadraticMinimizerTest, WarmStartedQpReachesTheSameSolutions) {
     problem.AddFactorBatch(&constraint, {states.StateDevicePtr(0)});
     const auto summary =
         SequentialQuadraticMinimizer(options).Minimize(stream.GetStream(), problem);
-    EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+    EXPECT_TRUE(summary.Converged()) << summary.message;
     const auto result = test_utils::ToHost(x);
     EXPECT_NEAR(result[0], 1.f, 1e-3f);
     EXPECT_NEAR(result[1], 1.f, 1e-3f);
@@ -387,7 +384,7 @@ TEST(SequentialQuadraticMinimizerTest, WarmStartedQpReachesTheSameSolutions) {
     problem.AddFactorBatch(&objective, {states.StateDevicePtr(0)});
     const auto summary =
         SequentialQuadraticMinimizer(options).Minimize(stream.GetStream(), problem);
-    EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+    EXPECT_TRUE(summary.Converged()) << summary.message;
     const auto result = test_utils::ToHost(x);
     EXPECT_NEAR(result[0], 1.2243707f, 2e-4f);
     EXPECT_NEAR(result[1], 1.5f, 2e-4f);
@@ -400,7 +397,7 @@ TEST(SequentialQuadraticMinimizerTest, WarmStartedQpReachesTheSameSolutions) {
     SequentialQuadraticMinimizer solver(options);
     for (int call = 0; call < 2; ++call) {  // the second call starts warm from the first
       const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-      EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+      EXPECT_TRUE(summary.Converged()) << summary.message;
       const auto result = test_utils::ToHost(b.x);
       for (size_t i = 0; i < result.size(); ++i) {
         EXPECT_NEAR(result[i], b.Projection(i), 1e-4f) << "call " << call << ", component " << i;
@@ -424,7 +421,7 @@ TEST(SequentialQuadraticMinimizerTest, UnconstrainedProblem) {
   options.base_options.max_num_iterations = 100;
   options.base_options.max_line_search_steps = 20;
   const auto summary = SequentialQuadraticMinimizer(options).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   const auto result = test_utils::ToHost(x);
   EXPECT_NEAR(result[0], 1.f, 1e-3f);
   EXPECT_NEAR(result[1], 1.f, 1e-3f);
@@ -447,7 +444,7 @@ TEST(SequentialQuadraticMinimizerTest, RealTimeBudgetAndGraphCapture) {
   THROW_ON_CUDA_ERROR(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal));
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
   THROW_ON_CUDA_ERROR(cudaStreamEndCapture(stream.GetStream(), &graph));
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kNotDetermined);
+  EXPECT_EQ(summary.termination_reason, TerminationReason::NotDetermined);
   cudaGraphExec_t exec;
   THROW_ON_CUDA_ERROR(cudaGraphInstantiate(&exec, graph, 0));
   THROW_ON_CUDA_ERROR(cudaGraphLaunch(exec, stream.GetStream()));
@@ -561,8 +558,7 @@ TEST_P(SqpSolverTest, SolutionsAgreeWithTheDenseReference) {
   ConstrainedChains reference(B, n);
   const auto ref_summary =
       SequentialQuadraticMinimizer(Options()).Minimize(stream.GetStream(), reference.problem);
-  ASSERT_EQ(ref_summary.status, SequentialQuadraticMinimizerStatus::kConverged)
-      << ref_summary.message;
+  ASSERT_TRUE(ref_summary.Converged()) << ref_summary.message;
   const auto expected = test_utils::ToHost(reference.x);
 
   ConstrainedChains chains(B, n);
@@ -570,7 +566,7 @@ TEST_P(SqpSolverTest, SolutionsAgreeWithTheDenseReference) {
   options.base_options.sparse_linear_solver_type = type;
   SequentialQuadraticMinimizer solver(options);
   const auto summary = solver.Minimize(stream.GetStream(), chains.problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   EXPECT_LE(summary.max_violation, 1e-4f);
   const auto result = test_utils::ToHost(chains.x);
   // A looser tolerance for the iterative solver.
@@ -648,7 +644,7 @@ TEST(SequentialQuadraticMinimizerTest, MultipliersAreTheKktMultipliers) {
   CudaStream stream;
   const auto summary =
       SequentialQuadraticMinimizer(Options()).Minimize(stream.GetStream(), p.problem);
-  ASSERT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  ASSERT_TRUE(summary.Converged()) << summary.message;
   std::array<double, 2> y{};
   std::array<double, 4> expected{};
   p.Solution(y, expected);
@@ -670,7 +666,7 @@ TEST(SequentialQuadraticMinimizerTest, NumericConstraintJacobiansAndRobustObject
   CudaStream stream;
   const auto summary =
       SequentialQuadraticMinimizer(Options()).Minimize(stream.GetStream(), p.problem);
-  ASSERT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  ASSERT_TRUE(summary.Converged()) << summary.message;
   std::array<double, 2> y{};
   std::array<double, 4> expected{};
   p.Solution(y, expected);
@@ -743,7 +739,7 @@ TEST(SequentialQuadraticMinimizerTest, SE3PosesLeaveTheirSpheres) {
   SequentialQuadraticMinimizerOptions options = Options();
   options.base_options.sparse_linear_solver_type = SparseLinearSolverType::BlockSparseCholesky;
   const auto summary = SequentialQuadraticMinimizer(options).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   const auto result = test_utils::ToHost(x);
   for (int i = 0; i < n; ++i) {
     std::array<double, 3> expected{};
@@ -888,7 +884,7 @@ TEST(SequentialQuadraticMinimizerTest, ArmReachesAPointWithAnActiveLimit) {
   options.base_options.sparse_linear_solver_type = SparseLinearSolverType::BlockSparseCholesky;
   options.base_options.max_num_iterations = 60;
   const auto summary = SequentialQuadraticMinimizer(options).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   dvector<float> q(size_t(n) * C);
   states.GetJointQ(q.data(), n, stream.GetStream());
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
@@ -939,7 +935,7 @@ TEST(SequentialQuadraticMinimizerTest, MixedStructuresInOneProblem) {
   options.base_options.sparse_linear_solver_type = SparseLinearSolverType::BlockSparseCholesky;
   SequentialQuadraticMinimizer solver(options);
   const auto summary = solver.Minimize(stream.GetStream(), eq.problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   std::array<double, 2> y{};
   std::array<double, 4> expected{};
   eq.Solution(y, expected);
@@ -953,9 +949,9 @@ TEST(SequentialQuadraticMinimizerTest, MixedStructuresInOneProblem) {
     EXPECT_NEAR(r_box[i], projection, 1e-4f) << "box component " << i;
   }
   EXPECT_NEAR(test_utils::ToHost(fx)[0], -2.f, 1e-4f);
-  const auto status = ToHostInts(solver.SubproblemStatus(), 4);
+  const auto status = ToHostInts(solver.SubproblemTerminationReasons(), 4);
   for (int s : status) {
-    EXPECT_EQ(s, static_cast<int>(SequentialQuadraticMinimizerStatus::kConverged));
+    EXPECT_TRUE(IsConvergence(static_cast<TerminationReason>(s)));
   }
 }
 
@@ -969,15 +965,14 @@ TEST(SequentialQuadraticMinimizerTest, ReuseStructureFollowsChangedCounts) {
   SequentialQuadraticMinimizerOptions options = Options();
   options.base_options.reuse_structure = true;
   SequentialQuadraticMinimizer solver(options);
-  ASSERT_EQ(solver.Minimize(stream.GetStream(), b.problem).status,
-            SequentialQuadraticMinimizerStatus::kConverged);
+  ASSERT_TRUE(solver.Minimize(stream.GetStream(), b.problem).Converged());
   // Restart from 0 with only the first state and its factors.
   THROW_ON_CUDA_ERROR(cudaMemset(b.x.data(), 0, 6 * sizeof(float)));
   b.states.SetNumActiveStates(1);
   b.prior.SetNumActiveFactors(1);
   b.bounds.SetNumActiveFactors(1);
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   const auto result = test_utils::ToHost(b.x);
   for (int i = 0; i < 3; ++i) {
     EXPECT_NEAR(result[i], b.Projection(i), 1e-4f) << "component " << i;
@@ -1007,7 +1002,7 @@ TEST(SequentialQuadraticMinimizerTest, ConstantStateInAConstraint) {
   CudaStream stream;
   const auto summary =
       SequentialQuadraticMinimizer(Options()).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   const auto result = test_utils::ToHost(x);
   EXPECT_EQ(result[0], 2.f);
   EXPECT_NEAR(result[1], 2.5f, 1e-4f);
@@ -1024,7 +1019,7 @@ TEST(SequentialQuadraticMinimizerTest, LargeSingleChain) {
   CudaStream stream;
   const auto summary =
       SequentialQuadraticMinimizer(options).Minimize(stream.GetStream(), chain.problem);
-  EXPECT_EQ(summary.status, SequentialQuadraticMinimizerStatus::kConverged) << summary.message;
+  EXPECT_TRUE(summary.Converged()) << summary.message;
   EXPECT_LE(summary.max_violation, 1e-4f);
   const auto result = test_utils::ToHost(chain.x);
   bool ok = true;

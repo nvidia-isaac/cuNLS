@@ -97,7 +97,7 @@ struct AugmentedLagrangianMinimizerOptions : LevenbergMarquardtMinimizerOptions 
   /**
    * @brief Penalty cap ρ_max: keeps the float32 normal equations usable. A
    * subproblem whose violation stops decreasing at the cap ends with
-   * AugmentedLagrangianMinimizerStatus::kMaxPenalty. Default: 1e8
+   * TerminationReason::Infeasible. Default: 1e8
    */
   float max_penalty = 1e8f;
 
@@ -131,60 +131,6 @@ struct AugmentedLagrangianMinimizerOptions : LevenbergMarquardtMinimizerOptions 
   size_t max_bound_refinements = 3;
 };
 
-/** @brief Why the outer loop stopped. */
-enum class AugmentedLagrangianMinimizerStatus {
-  kConverged = 0,           ///< Every subproblem is feasible and stationary.
-  kMaxOuterIterations = 1,  ///< Some subproblem ran out of outer iterations.
-  kMaxPenalty = 2,          ///< Some subproblem cannot reduce its violation at ρ_max.
-  /// Convergence was not checked: a real-time (fixed-iteration) call without
-  /// constraint batches reads nothing back, so nothing is known about it.
-  kNotDetermined = 3,
-  /// The inner solve of some subproblem stopped on a non-finite cost or step
-  /// (TerminationReason NonFiniteCost / NonFiniteStep), feasible or not.
-  kInnerSolveFailed = 4,
-};
-
-/** @brief Result of AugmentedLagrangianMinimizer::Minimize. */
-struct AugmentedLagrangianMinimizerSummary {
-  /** @brief Outcome of the call; see AugmentedLagrangianMinimizerStatus and #message. */
-  AugmentedLagrangianMinimizerStatus status = AugmentedLagrangianMinimizerStatus::kNotDetermined;
-
-  /** @brief Outer iterations performed. */
-  size_t outer_iterations = 0;
-
-  /** @brief Inner iterations, summed over the outer iterations. */
-  size_t inner_iterations = 0;
-
-  /** @brief Largest violation (see constraint_tolerance) over all rows and subproblems. */
-  float max_violation = 0.f;
-
-  /** @brief Objective (the cost of the non-constraint factors) before the call. */
-  float initial_cost = 0.f;
-  /** @brief Objective after the call. */
-  float final_cost = 0.f;
-
-  /** @brief Subproblems in total (Problem::NumProblems()). */
-  size_t num_problems = 1;
-  /** @brief Subproblems with established convergence (not kNotDetermined ones). */
-  size_t num_converged = 0;
-  /** @brief Subproblems stopped at the penalty cap (kMaxPenalty). */
-  size_t num_max_penalty = 0;
-  /** @brief Subproblems whose inner solve failed (kInnerSolveFailed). */
-  size_t num_inner_failed = 0;
-
-  /**
-   * @brief One or two sentences for a person or an agent: the outcome and,
-   * when not converged, the likely causes and what to try.
-   */
-  std::string message;
-
-  /** @brief Wall time of the Minimize() call in milliseconds. */
-  double solve_time_ms = 0.0;
-
-  /** @brief status == kConverged. */
-  bool Converged() const { return status == AugmentedLagrangianMinimizerStatus::kConverged; }
-};
-
 /**
  * @brief Solves problems with constraint factor batches
  * (ConstraintFactorBatchBase: ConstraintFactorBatch, BoundFactorBatch) or
@@ -214,12 +160,21 @@ struct AugmentedLagrangianMinimizerSummary {
  * call takes one outer iteration when that solve converges. The budget of a
  * call is in AugmentedLagrangianMinimizerOptions.
  *
+ * Outcome per subproblem (SubproblemTerminationReasons()): the convergence
+ * reason of its final inner solve (CostTolerance to NoCostDecrease) when it
+ * is feasible after a converged full solve; Infeasible when its violation
+ * stops decreasing at max_penalty; the inner solve's NonFiniteCost /
+ * NonFiniteStep when that failed; MaxIterations when the outer iterations ran
+ * out; NotDetermined after a real-time call. MinimizerSummary::num_iterations
+ * counts the outer iterations, num_inner_iterations the inner ones, and the
+ * costs are the objective (the cost of the non-constraint factors).
+ *
  * The multipliers and penalties live in the constraint batches, so the batches
  * may be solved again with warm_start, also by another minimizer: options are
  * fixed at construction, and switching a converged solve to a real-time budget
  * means a second minimizer with the real-time options and warm_start.
  */
-class AugmentedLagrangianMinimizer {
+class AugmentedLagrangianMinimizer : public Minimizer {
  public:
   /**
    * @brief Builds the minimizer and its private inner Levenberg-Marquardt
@@ -246,7 +201,8 @@ class AugmentedLagrangianMinimizer {
    *
    * @param stream CUDA stream for all device work.
    * @param problem Problem to solve; its states are updated in place.
-   * @return Outer and inner iteration counts, violation, costs and status.
+   * @return Outer (num_iterations) and inner iteration counts, the largest
+   *         violation, the objective and the outcome (see the class comment).
    * @throws std::invalid_argument if a constraint batch has a robust loss, or
    *         as Minimizer::Minimize for an invalid problem, or if `stream` is
    *         being captured into a CUDA graph and the call would synchronize:
@@ -256,7 +212,7 @@ class AugmentedLagrangianMinimizer {
    *         set up, or any call without base_options.reuse_structure). It
    *         throws before enqueuing any work, so the capture stays valid.
    */
-  AugmentedLagrangianMinimizerSummary Minimize(cudaStream_t stream, Problem &problem);
+  MinimizerSummary Minimize(cudaStream_t stream, Problem &problem) override;
 
   /**
    * @brief Sets the problem's structure up without solving: the work a
@@ -280,19 +236,20 @@ class AugmentedLagrangianMinimizer {
    *         graph, or for a problem Minimize() rejects.
    * @throws std::runtime_error if the linear solver rejects the system.
    */
-  void Initialize(cudaStream_t stream, const Problem &problem);
+  void Initialize(cudaStream_t stream, const Problem &problem) override;
+
+  /** @copydoc Minimizer::SubproblemTerminationReasons */
+  const int *SubproblemTerminationReasons() const override { return reasons_.data(); }
+
+  /** @copydoc Minimizer::NumSubproblems */
+  size_t NumSubproblems() const override { return num_problems_; }
 
   /**
-   * @brief Device array of the last Minimize() call's subproblem count of ints
-   * (Problem::NumProblems()): the TerminationReason value of each
-   * subproblem's last inner solve (see Minimizer::SubproblemTerminationReasons).
+   * @brief Device array of NumSubproblems() floats: the largest constraint
+   * violation of each subproblem after the last outer iteration of the last
+   * Minimize() call (0 for a subproblem without constraint rows).
    */
-  const int *SubproblemTerminationReasons() const {
-    return minimizer_.SubproblemTerminationReasons();
-  }
-
-  /** @brief Number of entries of SubproblemTerminationReasons(). */
-  size_t NumSubproblems() const { return minimizer_.NumSubproblems(); }
+  const float *SubproblemViolations() const { return violation_max_.data(); }
 
  private:
   /**
@@ -351,7 +308,11 @@ class AugmentedLagrangianMinimizer {
   /// [p]: -1 polishing (next inner solve is its full solve), 0 running,
   /// 1 converged, 2 max penalty, 3 failed; positive entries are frozen.
   dvector<int> problem_status_;
-  dvector<int> at_cap_;         ///< [p]: last inner solve stopped by its cap.
+  dvector<int> reasons_;                 ///< [p]: TerminationReason of the last call.
+  dvector<float> violation_max_;         ///< [p]: largest violation after the last outer iteration.
+  dvector<unsigned int> reason_counts_;  ///< Subproblems per TerminationReason (device).
+  PinnedVector<unsigned int> h_reason_counts_;  ///< Host mirror of reason_counts_.
+  dvector<int> at_cap_;                         ///< [p]: last inner solve stopped by its cap.
   dvector<int> iteration_cap_;  ///< [p]: inner iteration cap of the next solve (not real time).
   dvector<float> values_;       ///< Constraint values of every batch, concatenated.
   dvector<float> d_out_;        ///< Read-back scalars.

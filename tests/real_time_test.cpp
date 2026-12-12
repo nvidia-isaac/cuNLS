@@ -171,12 +171,12 @@ TEST(RealTime, WarmStartedCallsStayFeasibleAndFollowNewBounds) {
     m.Measure(call);
     const auto summary = m.solver->Minimize(stream.GetStream(), m.problem);
     if (call == 0) {
-      EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+      EXPECT_TRUE(summary.Converged());
       // The real-time budget: a second minimizer, warm-started from the multipliers and
       // penalties the first left in the constraint batches.
       m.solver = std::make_unique<AugmentedLagrangianMinimizer>(m.real_time_options);
     } else {
-      EXPECT_EQ(summary.outer_iterations, 2u) << "call " << call;
+      EXPECT_EQ(summary.num_iterations, 2u) << "call " << call;
       EXPECT_LE(summary.max_violation, 5e-2f) << "call " << call;
     }
   }

@@ -78,14 +78,19 @@ Python example
    solver = pycunls.AugmentedLagrangianMinimizer()
    wp.synchronize_stream(wp.get_stream())   # the uploads (Warp's stream) before the solve
    summary = solver.minimize(pycunls.CudaStream(), problem)
-   print(summary.status, summary.max_violation, summary.outer_iterations)
+   print(summary.termination_reason, summary.max_violation, summary.num_iterations)
    print(summary.message)   # the outcome and, when not converged, what to try
 
-``summary.status`` is an ``AugmentedLagrangianMinimizerStatus``: ``Converged``,
-``MaxOuterIterations`` (raise ``max_outer_iterations`` or ``initial_penalty``),
-``MaxPenalty`` (the constraints are likely infeasible) or ``InnerSolveFailed`` (an
-inner solve hit a non-finite cost or step: check the factors and initial states);
-``summary.converged()`` is ``status == Converged``.
+Every minimizer returns a ``MinimizerSummary``. Here ``summary.termination_reason``
+is a convergence reason (``CostTolerance``, ``StateTolerance``,
+``RelativeReductionTolerance``, ``NoCostDecrease``: feasible and stationary),
+``MaxIterations`` (raise ``max_outer_iterations`` or ``initial_penalty``),
+``Infeasible`` (the violation stopped decreasing at the penalty cap: the
+constraints are likely infeasible) or ``NonFiniteCost`` / ``NonFiniteStep`` (an
+inner solve hit a non-finite cost or step: check the factors and initial
+states); ``summary.converged()`` is True when every subproblem converged.
+``num_iterations`` counts the outer iterations, ``num_inner_iterations`` the
+inner ones.
 
 ``AugmentedLagrangianMinimizer`` works on any problem: without constraint batches every
 subproblem is feasible from the start, so the call is one full inner solve
@@ -232,12 +237,14 @@ Line search
    ``base_options.max_num_iterations`` or ``max_outer_iterations`` when a solve
    stops at its iteration cap.
 
-Status
-   ``Converged`` (every subproblem feasible and stationary),
-   ``MaxOuterIterations``, ``MaxPenalty`` (a subproblem's violation stopped
-   decreasing at the penalty cap: typically an infeasible problem), or
-   ``InnerSolveFailed`` (an inner solve stopped on a non-finite cost or step,
-   counted in ``num_inner_failed``).
+Outcome
+   Per subproblem (``subproblem_termination_reasons()``, counted in
+   ``summary.num_problems_by_reason``): the convergence reason of its final
+   inner solve when it is feasible after a converged full solve,
+   ``MaxIterations`` (the outer iterations ran out), ``Infeasible`` (its
+   violation stopped decreasing at the penalty cap: typically an infeasible
+   problem), or the inner solve's ``NonFiniteCost`` / ``NonFiniteStep``;
+   ``subproblem_violations()`` gives every subproblem's largest violation.
    ``summary.final_cost`` is the objective: the cost of the non-constraint
    factors.
 
@@ -330,14 +337,17 @@ Options (``SequentialQuadraticMinimizerOptions``)
    is accepted with a warning (its inexact solves can stall the interior
    point).
 
-Status
-   ``SequentialQuadraticMinimizerStatus``: ``Converged``, ``MaxIterations``,
-   ``Infeasible`` (no progress while infeasible at ``max_elastic_penalty``:
-   the constraints cannot hold together near the reached point; check the
-   subproblems ``subproblem_status()`` names), ``Failed`` (a non-finite
-   value), ``NotDetermined`` (real time). ``subproblem_status()`` and
-   ``subproblem_violations()`` give every subproblem's outcome and largest
-   violation; the summary has ``num_iterations``, ``num_qp_iterations``,
+Outcome
+   Per subproblem (``subproblem_termination_reasons()``): ``StateTolerance``
+   (feasible, negligible QP step), ``RelativeReductionTolerance`` (feasible,
+   negligible predicted decrease), ``NoCostDecrease`` (feasible, no more
+   progress), ``MaxIterations``, ``Infeasible`` (no progress while infeasible
+   at ``max_elastic_penalty``: the constraints cannot hold together near the
+   reached point; check the subproblems it names), ``NonFiniteCost`` (a
+   non-finite value), ``NotDetermined`` (still iterating after a real-time
+   call). ``subproblem_violations()`` gives every subproblem's largest
+   violation; the ``MinimizerSummary`` has ``num_iterations`` (SQP
+   iterations), ``num_inner_iterations`` (interior-point iterations),
    ``max_violation``, the objective before and after, and a ``message``.
 
 Real time
@@ -363,8 +373,8 @@ Cost and convergence
 
    solver = pycunls.SequentialQuadraticMinimizer()       # or with options
    summary = solver.minimize(stream, problem)
-   print(summary.status, summary.max_violation, summary.message)
-   status = solver.subproblem_status()                    # one per subproblem
+   print(summary.termination_reason, summary.max_violation, summary.message)
+   reasons = solver.subproblem_termination_reasons()     # one per subproblem
 
 With ``ProblemBuilder``, ``solve(method="sqp", qp_iterations=..., ...)``;
 ``pycunls.mpc`` takes ``Horizon.build(method="sqp")``. Example:
@@ -390,9 +400,9 @@ C++
 
    cunls::AugmentedLagrangianMinimizerOptions options;  // constraint_tolerance, base_options, ...
    cunls::AugmentedLagrangianMinimizer solver(options);
-   cunls::AugmentedLagrangianMinimizerSummary summary = solver.Minimize(stream, problem);
+   cunls::MinimizerSummary summary = solver.Minimize(stream, problem);
 
    // Or by sequential quadratic programming (the same problem):
    cunls::SequentialQuadraticMinimizerOptions sqp_options;  // constraint_tolerance, qp_iterations
    cunls::SequentialQuadraticMinimizer sqp(sqp_options);
-   cunls::SequentialQuadraticMinimizerSummary sqp_summary = sqp.Minimize(stream, problem);
+   cunls::MinimizerSummary sqp_summary = sqp.Minimize(stream, problem);

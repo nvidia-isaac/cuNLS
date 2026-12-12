@@ -390,7 +390,7 @@ void BoundedChains(const std::string &name, int chains, int n, SparseLinearSolve
     Print(name, label, Time(reps, reset, [&] {
             const auto s = solver_al.Minimize(stream.GetStream(), problem);
             MinimizerSummary out;
-            out.num_iterations = s.inner_iterations;
+            out.num_iterations = s.num_inner_iterations;
             out.final_cost = s.final_cost;
             return out;
           }));
@@ -496,9 +496,9 @@ void ConstrainedChains(const std::string &name, int chains, int n, double infeas
               },
               [&] {
                 const auto summary = solver.Minimize(stream.GetStream(), problem);
-                outer = summary.outer_iterations;
+                outer = summary.num_iterations;
                 MinimizerSummary out;
-                out.num_iterations = summary.inner_iterations;
+                out.num_iterations = summary.num_inner_iterations;
                 out.final_cost = summary.final_cost;
                 return out;
               }));
@@ -593,9 +593,9 @@ TEST(MinimizerBenchmark, DISABLED_RealTimeMpc) {
     THROW_ON_CUDA_ERROR(cudaMemcpy(controls.data(), init_controls.data(),
                                    zeros.size() * sizeof(float), cudaMemcpyDeviceToDevice));
   };
-  auto summary = [](const AugmentedLagrangianMinimizerSummary &s) {
+  auto summary = [](const MinimizerSummary &s) {
     MinimizerSummary out;
-    out.num_iterations = s.inner_iterations;
+    out.num_iterations = s.num_inner_iterations;
     out.final_cost = s.final_cost;
     return out;
   };

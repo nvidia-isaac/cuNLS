@@ -121,17 +121,20 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
                                float violation_decrease, float penalty_increase, float max_penalty,
                                bool full_solve, bool polish, const int *at_cap,
                                const int *inner_reason, const float *violation,
-                               float *prev_violation, float *penalty, int *status, float *out) {
+                               float *prev_violation, float *penalty, int *status, int *reason,
+                               float *violation_max, float *out) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (p >= num_problems) return;
   float vp = 0.f;
   for (int c = 0; c < num_constraints; ++c) vp = fmaxf(vp, violation[c * num_problems + p]);
   AtomicMaxNonNegative(out + kMaxViolation, vp);
+  violation_max[p] = vp;
   const bool iterating = status[p] == kRunning || status[p] == kPolishing;
   if (iterating && inner_reason != nullptr &&
       (inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteCost) ||
        inner_reason[p] == static_cast<int>(TerminationReason::NonFiniteStep))) {
     status[p] = kFailed;
+    reason[p] = inner_reason[p];
   }
   if (status[p] == kRunning || status[p] == kPolishing) {
     // The inner solve just run was a full solve for this subproblem.
@@ -159,10 +162,21 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
     }
     // Done: feasible after an inner solve that converged on its own
     // (stationary), not one cut off by its iteration cap.
+    // The outcome is recorded when the inner solve's reason is known (not in real time).
     if (vp <= tolerance && solved_fully && at_cap[p] == 0) {
       status[p] = kDone;
+      if (inner_reason != nullptr) {
+        const int r = inner_reason[p];
+        const bool converged = r == static_cast<int>(TerminationReason::NoFreeStates) ||
+                               (r >= static_cast<int>(TerminationReason::CostTolerance) &&
+                                r <= static_cast<int>(TerminationReason::NoCostDecrease));
+        reason[p] = converged ? r : static_cast<int>(TerminationReason::StateTolerance);
+      }
     } else if (stalled) {
       status[p] = kStalled;
+      if (inner_reason != nullptr) {
+        reason[p] = static_cast<int>(TerminationReason::Infeasible);
+      }
     } else if (polish) {
       status[p] = vp <= tolerance ? kPolishing : kRunning;
     }
@@ -176,6 +190,14 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
     atomicAdd(out + kNumFailed, 1.f);
   } else {
     atomicAdd(out + kNumStalled, 1.f);
+  }
+}
+
+/** Subproblems still iterating at the end of a converging call ran out of outer iterations. */
+__global__ void finish_reasons_kernel(size_t num_problems, const int *status, int *reason) {
+  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (p < num_problems && (status[p] == kRunning || status[p] == kPolishing)) {
+    reason[p] = static_cast<int>(TerminationReason::MaxIterations);
   }
 }
 
@@ -351,72 +373,59 @@ void GatherPenalties(cudaStream_t stream, const std::vector<ConstraintBatchState
   }
 }
 
-/** AugmentedLagrangianMinimizerSummary::message of a call. */
-std::string Describe(const AugmentedLagrangianMinimizerSummary &summary,
-                     const AugmentedLagrangianMinimizerOptions &options) {
+/** The subproblems of `summary` that stopped for `reason`. */
+size_t Count(const MinimizerSummary &summary, TerminationReason reason) {
+  const auto r = static_cast<size_t>(reason);
+  return r < summary.num_problems_by_reason.size() ? summary.num_problems_by_reason[r] : 0;
+}
+
+/** MinimizerSummary::message of a call. */
+std::string Describe(const MinimizerSummary &summary,
+                     const AugmentedLagrangianMinimizerOptions &options, size_t num_problems) {
   std::ostringstream out;
   out.precision(4);
-  const size_t not_converged = summary.num_problems - summary.num_converged;
   if (options.base_options.real_time) {
-    out << "Real-time solve: " << summary.outer_iterations << " outer iterations, max violation "
+    out << "Real-time solve: " << summary.num_iterations << " outer iterations, max violation "
         << summary.max_violation << " (tolerance " << options.constraint_tolerance << ").";
     return out.str();
   }
-  switch (summary.status) {
-    case AugmentedLagrangianMinimizerStatus::kConverged:
-      out << "Converged: feasible (max violation " << summary.max_violation
-          << " <= constraint_tolerance " << options.constraint_tolerance
-          << ") and stationary; objective " << summary.initial_cost << " -> " << summary.final_cost
-          << " in " << summary.outer_iterations << " outer / " << summary.inner_iterations
-          << " inner iterations.";
-      break;
-    case AugmentedLagrangianMinimizerStatus::kMaxOuterIterations:
-      out << "Not converged: reached max_outer_iterations (" << options.max_outer_iterations
-          << ") with max violation " << summary.max_violation << " (constraint_tolerance "
-          << options.constraint_tolerance << "); " << not_converged << " of "
-          << summary.num_problems
-          << " subproblems still running. Fix: raise max_outer_iterations, or "
-             "base_options.max_num_iterations when the inner solves stop at their iteration "
-             "cap; with constraints also initial_penalty, and check that they can be met "
-             "together.";
-      break;
-    case AugmentedLagrangianMinimizerStatus::kMaxPenalty:
-      out << "Not converged: " << summary.num_max_penalty << " of " << summary.num_problems
-          << " subproblems cannot reduce their violation (max " << summary.max_violation
-          << ") at max_penalty: the constraints are likely infeasible or contradict each other "
-             "(check bounds and targets), or the objective outweighs them (raise max_penalty).";
-      break;
-    case AugmentedLagrangianMinimizerStatus::kInnerSolveFailed:
-      out << "Failed: the inner solve of " << summary.num_inner_failed << " of "
-          << summary.num_problems << " subproblems stopped on a non-finite cost or step (objective "
-          << summary.initial_cost << " -> " << summary.final_cost
-          << "). A factor returns NaN or Inf at the states, or the linear system is singular. "
-             "Fix: check that measurements and initial states are finite (pycunls.evaluate "
-             "shows the cost per factor batch) and that every gauge is fixed.";
-      break;
-    case AugmentedLagrangianMinimizerStatus::kNotDetermined:
-      out << "Convergence not determined after " << summary.outer_iterations
-          << " outer iterations (nothing was read back).";
-      break;
+  const TerminationReason reason = summary.termination_reason;
+  if (summary.Converged()) {
+    out << "Converged: feasible (max violation " << summary.max_violation
+        << " <= constraint_tolerance " << options.constraint_tolerance
+        << ") and stationary; objective " << summary.initial_cost << " -> " << summary.final_cost
+        << " in " << summary.num_iterations << " outer / " << summary.num_inner_iterations
+        << " inner iterations.";
+  } else if (reason == TerminationReason::NonFiniteCost ||
+             reason == TerminationReason::NonFiniteStep) {
+    out << "Failed: the inner solve of "
+        << Count(summary, TerminationReason::NonFiniteCost) +
+               Count(summary, TerminationReason::NonFiniteStep)
+        << " of " << num_problems << " subproblems stopped on a non-finite cost or step (objective "
+        << summary.initial_cost << " -> " << summary.final_cost
+        << "). A factor returns NaN or Inf at the states, or the linear system is singular. "
+           "Fix: check that measurements and initial states are finite (pycunls.evaluate "
+           "shows the cost per factor batch) and that every gauge is fixed.";
+  } else if (reason == TerminationReason::Infeasible) {
+    out << "Not converged: " << Count(summary, TerminationReason::Infeasible) << " of "
+        << num_problems << " subproblems cannot reduce their violation (max "
+        << summary.max_violation
+        << ") at max_penalty: the constraints are likely infeasible or contradict each other "
+           "(check bounds and targets), or the objective outweighs them (raise max_penalty).";
+  } else if (reason == TerminationReason::MaxIterations) {
+    out << "Not converged: reached max_outer_iterations (" << options.max_outer_iterations
+        << ") with max violation " << summary.max_violation << " (constraint_tolerance "
+        << options.constraint_tolerance << "); " << Count(summary, TerminationReason::MaxIterations)
+        << " of " << num_problems
+        << " subproblems still running. Fix: raise max_outer_iterations, or "
+           "base_options.max_num_iterations when the inner solves stop at their iteration "
+           "cap; with constraints also initial_penalty, and check that they can be met "
+           "together.";
+  } else {
+    out << "Convergence not determined after " << summary.num_iterations
+        << " outer iterations (nothing was read back).";
   }
   return out.str();
-}
-
-/** Fills the summary's violation and status from the control kernel's read-back slots. */
-void FillStatus(const float *out, AugmentedLagrangianMinimizerSummary &summary) {
-  summary.max_violation = out[kMaxViolation];
-  summary.num_converged = static_cast<size_t>(out[kNumDone]);
-  summary.num_max_penalty = static_cast<size_t>(out[kNumStalled]);
-  summary.num_inner_failed = static_cast<size_t>(out[kNumFailed]);
-  if (summary.num_converged == summary.num_problems) {
-    summary.status = AugmentedLagrangianMinimizerStatus::kConverged;
-  } else if (summary.num_inner_failed > 0) {
-    summary.status = AugmentedLagrangianMinimizerStatus::kInnerSolveFailed;
-  } else if (out[kNumRunning] > 0.f) {
-    summary.status = AugmentedLagrangianMinimizerStatus::kMaxOuterIterations;
-  } else {
-    summary.status = AugmentedLagrangianMinimizerStatus::kMaxPenalty;
-  }
 }
 
 /**
@@ -606,6 +615,10 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   }
   violation_.resize(num_slots);
   problem_status_.resize(num_problems_);
+  reasons_.resize(num_problems_);
+  violation_max_.resize(num_problems_);
+  reason_counts_.resize(kNumTerminationReasons);
+  h_reason_counts_.resize(kNumTerminationReasons);
   at_cap_.resize(num_problems_);
   iteration_cap_.resize(num_problems_);
   if (d_out_.size() < kNumOut) d_out_.resize(kNumOut);
@@ -627,16 +640,14 @@ void AugmentedLagrangianMinimizer::Initialize(cudaStream_t stream, const Problem
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 }
 
-AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream,
-                                                                           Problem &problem) {
+MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
   problem.CheckDevice("AugmentedLagrangianMinimizer::Minimize", stream, &device_);
   // A robust loss on the objective is fine (the inner solver applies it); on a
   // constraint it would down-weight large violations of a hard constraint and
   // corrupt the multiplier update, so it is rejected.
   internal::RejectConstraintLosses(problem, "AugmentedLagrangianMinimizer");
   const auto start = std::chrono::steady_clock::now();
-  AugmentedLagrangianMinimizerSummary summary;
-  summary.num_problems = problem.NumProblems();
+  MinimizerSummary summary;
   auto elapsed_ms = [&]() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
         .count();
@@ -746,6 +757,13 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   const bool feasible = constraints_.empty();
   const bool track = !(feasible && options_.base_options.real_time);
   static_assert(kPolishing == -1, "the memset below writes -1 (bytes 0xff)");
+  // Every subproblem's outcome is not determined until the control kernel records it.
+  static_assert(static_cast<int>(TerminationReason::NotDetermined) == 0, "memset writes 0");
+  if (num_problems_ > 0) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(reasons_.data(), 0, num_problems_ * sizeof(int), stream));
+    THROW_ON_CUDA_ERROR(
+        cudaMemsetAsync(violation_max_.data(), 0, num_problems_ * sizeof(float), stream));
+  }
   if (track) {
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(problem_status_.data(), feasible ? 0xff : 0,
                                         num_problems_ * sizeof(int), stream));
@@ -801,8 +819,9 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
     inner_solve.reuse_structure = true;
     const MinimizerSummary inner =
         internal::InnerMinimize(minimizer_, stream, problem, inner_solve);
-    summary.inner_iterations += inner.num_iterations;
-    summary.outer_iterations = k + 1;
+    summary.num_inner_iterations += inner.num_iterations;
+    summary.num_iterations = k + 1;
+    summary.num_free_parameters = inner.num_free_parameters;
     if (feasible && !real_time) {
       if (k == 0) summary.initial_cost = inner.initial_cost;
       summary.final_cost = inner.final_cost;
@@ -838,7 +857,7 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
         options_.violation_decrease, options_.penalty_increase, options_.max_penalty, full_solve,
         !real_time, at_cap_.data(), real_time ? nullptr : minimizer_.SubproblemTerminationReasons(),
         violation_.data(), prev_violation_.data(), penalty_.data(), problem_status_.data(),
-        d_out_.data());
+        reasons_.data(), violation_max_.data(), d_out_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     // Multiplier updates of the subproblems still running.
     offset = 0;
@@ -872,22 +891,34 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   if (!track) {
     // Nothing to report without constraint batches: no read-back, so the call
     // can be captured in a CUDA graph.
-    summary.status = AugmentedLagrangianMinimizerStatus::kNotDetermined;
-    summary.message = Describe(summary, options_);
+    summary.message = Describe(summary, options_, num_problems_);
     summary.solve_time_ms = elapsed_ms();
     return summary;
   }
   if (real_time) {
-    // The one read-back of a real-time call: the last outer iteration's status.
+    // The one read-back of a real-time call: the last outer iteration's violation (the
+    // outcome is not determined, as for every real-time call).
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(out.data(), d_out_.data(), kNumOut * sizeof(float),
                                         cudaMemcpyDeviceToHost, stream));
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+  } else {
+    // Why each subproblem stopped, counted and read back.
+    finish_reasons_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(
+        num_problems_, problem_status_.data(), reasons_.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+    internal::CountTerminationReasons(stream, reasons_.data(), num_problems_,
+                                      reason_counts_.data());
+    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(h_reason_counts_.data(), reason_counts_.data(),
+                                        kNumTerminationReasons * sizeof(unsigned int),
+                                        cudaMemcpyDeviceToHost, stream));
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+    internal::SetTermination(h_reason_counts_.data(), summary);
   }
-  FillStatus(out.data(), summary);
+  summary.max_violation = out[kMaxViolation];
   if (evaluate_objective) {
     summary.final_cost = ComputeObjective(stream, problem, scratch_, partials_, d_out_);
   }
-  summary.message = Describe(summary, options_);
+  summary.message = Describe(summary, options_, num_problems_);
   summary.solve_time_ms = elapsed_ms();
   if (!real_time) LogMessage("{}", summary.message);
   return summary;

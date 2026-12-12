@@ -8,10 +8,16 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 - `problem.h`: `Problem` (non-owning graph of states and factors; `FindStructureError` returns the
   first structural problem with its fix). `residual_batch.h`: `ResidualBatch` (factor + loss),
   `EvaluateFactorCosts`.
-- `minimizer.h`: `TerminationReason` (ordered by severity), `MinimizerOptions`, `MinimizerSummary`,
-  `Minimizer` (the one iteration loop: linear system, line search, structure reuse, per-subproblem
-  bookkeeping; the private hooks `UpdateSystem` / `ClassifySteps` are the whole GN / LM
-  difference; behaviour lives in free functions in `minimizer.cu`). `internal::InnerSolve` /
+- `minimizer.h`: `TerminationReason` (ordered by severity; `Infeasible` for the constrained
+  minimizers), `MinimizerOptions`, `MinimizerSummary` (one summary for every minimizer:
+  `num_inner_iterations`, `max_violation`), `Minimizer` (the interface every minimizer
+  implements: virtual `Minimize` / `Initialize` / `SubproblemTerminationReasons` /
+  `NumSubproblems`; options fixed at construction, no `Options()` getter), and
+  `internal::UnconstrainedMinimizer` (the GN / LM loop: linear system, line search, structure
+  reuse, per-subproblem bookkeeping; the private hooks `UpdateSystem` / `ClassifySteps` are the
+  whole GN / LM difference; behaviour lives in free functions in `minimizer.cu`).
+  `internal::CountTerminationReasons` / `SetTermination` give AL and SQP the same per-reason
+  counts. `internal::InnerSolve` /
   `InnerMinimize` are the AL's channel into the loop; `Initialize` is the one structure setup
   (`InnerMinimize` runs it when the structure is not set up, the AL's `SetUp` for its inner
   solver; it accepts constraint batches and bounds, `Minimize` rejects them for GN / LM);
@@ -23,13 +29,16 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   `StepControl`, deterministic reductions, one-subproblem fast paths); `ComputeFactorProblemIds`;
   `internal::FindConstraintBatches` / `RejectConstraintLosses`, the constraint-batch discovery the
   AL and the SQP share.
-- `augmented_lagrangian_minimizer.h`: AL outer loop around a GN / LM `Minimizer &`; finds
+- `augmented_lagrangian_minimizer.h`: AL outer loop (a `Minimizer`) around its private LM; finds
   constraint batches by type; per-subproblem penalties and stopping on the device. The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
-  active-set refinements. GN / LM / RANSAC reject bounded problems.
-- `sequential_quadratic_minimizer.h`: `SequentialQuadraticMinimizer`, a minimizer of its own (not
-  a `Minimizer` subclass). Per SQP iteration: `BuildSystem` of the objective batches only (H,
+  active-set refinements. GN / LM / RANSAC reject bounded problems. Its own per-subproblem
+  reasons (`control_kernel` records them: the inner solve's convergence reason when feasible
+  after a converged full solve, Infeasible at the penalty cap, the inner NonFinite*;
+  `finish_reasons_kernel` MaxIterations) and `SubproblemViolations()`.
+- `sequential_quadratic_minimizer.h`: `SequentialQuadraticMinimizer` (a `Minimizer`; its status
+  array holds `TerminationReason` values, NotDetermined while running). Per SQP iteration: `BuildSystem` of the objective batches only (H,
   -g), the constraint rows through `ConstraintFactorBatchBase::EvaluateConstraint` (numeric
   Jacobians through `NumericDiffJacobianBuilder::Compute`'s function argument), the QP, an l1
   merit line search, `control_kernel` (per-subproblem status, damping = the curvature the model
@@ -58,8 +67,10 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 - `hessian_structure.h` (GPU sparsity), `block_hessian_assembler.h` (one kernel for H and rhs),
   `bsr_matrix.h`, `sparse_matrix.h` (CSR diagonal positions / extraction, SpMV, element-wise
   ops), `minimizer_state.h` (snapshots).
-- `ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64);
-  internals in `ransac/` (`RansacLayout`, `SlotSet`, `HypothesisScorer`, `RunRansac`, kernels).
+- `ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64), a `Minimizer`
+  (one subproblem; `Minimize` returns the refinement's summary, `Statistics()` the rounds and
+  inliers, `Initialize` runs `Prepare`); internals in `ransac/` (`RansacLayout`, `SlotSet`,
+  `HypothesisScorer`, `RunRansac`, kernels).
 
 ## Iteration
 

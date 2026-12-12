@@ -231,7 +231,7 @@ struct Runner {
   Method method;
   std::unique_ptr<Minimizer> regular;
   std::unique_ptr<RansacMinimizer> ransac;
-  RansacSummary last;
+  RansacStatistics last;  ///< Of the last RANSAC run.
 
   Runner(Method m, int cameras, size_t hypotheses = 256, size_t max_rounds = 8,
          SparseLinearSolverType solver = SparseLinearSolverType::DenseLDLT)
@@ -259,7 +259,8 @@ struct Runner {
 
   void Run(cudaStream_t stream, Problem &problem) {
     if (ransac) {
-      last = ransac->Minimize(stream, problem);
+      ransac->Minimize(stream, problem);
+      last = ransac->Statistics();
     } else {
       regular->Minimize(stream, problem);
     }

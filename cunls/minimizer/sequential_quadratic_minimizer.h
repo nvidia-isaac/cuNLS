@@ -49,10 +49,10 @@ namespace cunls {
  *   room (see initial_damping), stops. Default: 5
  * - base_options.real_time: exactly max_num_iterations SQP iterations,
  *   qp_iterations interior-point iterations and max_line_search_steps
- *   line-search evaluations, no host synchronization, one status per
- *   subproblem on the device (SubproblemStatus()) and NaN costs in the
- *   summary. With reuse_structure, a call on a structure Initialize() set up
- *   allocates nothing and can be captured in a CUDA graph.
+ *   line-search evaluations, no host synchronization, the outcome of each
+ *   subproblem on the device (SubproblemTerminationReasons(), NotDetermined
+ *   for those still iterating) and NaN costs in the summary. With reuse_structure, a call on a
+ * structure Initialize() set up allocates nothing and can be captured in a CUDA graph.
  * - base_options.reuse_structure: see MinimizerOptions::reuse_structure.
  * - base_options.jacobian_mode / numeric_diff_options: apply to constraint
  *   batches too (their scaled rows are differentiated).
@@ -107,7 +107,7 @@ struct SequentialQuadraticMinimizerOptions {
   /**
    * @brief Largest elastic penalty M a subproblem grows to (see
    * elastic_penalty); a subproblem still infeasible and without progress at
-   * it stops as kInfeasible. Default: 1e6
+   * it stops as TerminationReason::Infeasible. Default: 1e6
    */
   float max_elastic_penalty = 1e6f;
 
@@ -145,57 +145,10 @@ struct SequentialQuadraticMinimizerOptions {
   float initial_damping = 1e-6f;
 };
 
-/** @brief Outcome of SequentialQuadraticMinimizer, per subproblem and for a call. */
-enum class SequentialQuadraticMinimizerStatus {
-  /// Feasible and stationary: the QP step fell below state_tolerance, or its
-  /// predicted objective decrease below relative_decrease_tolerance.
-  kConverged = 0,
-  kMaxIterations = 1,  ///< Still iterating when the iteration budget ended.
-  /// No step makes progress while the constraints do not hold: the constraints
-  /// cannot be met together near this point (or need a multiplier above
-  /// max_elastic_penalty).
-  kInfeasible = 2,
-  kFailed = 3,  ///< A non-finite cost, constraint value or step.
-  /// Not checked: a real-time call reads nothing back (the per-subproblem
-  /// statuses are on the device).
-  kNotDetermined = 4,
-};
-
-/** @brief Result of SequentialQuadraticMinimizer::Minimize. */
-struct SequentialQuadraticMinimizerSummary {
-  /** @brief The most severe subproblem outcome; see #message. */
-  SequentialQuadraticMinimizerStatus status = SequentialQuadraticMinimizerStatus::kNotDetermined;
-  /** @brief SQP iterations performed. */
-  size_t num_iterations = 0;
-  /** @brief Interior-point iterations performed, summed over the SQP iterations. */
-  size_t num_qp_iterations = 0;
-  /** @brief Largest violation (see constraint_tolerance) over all rows and subproblems. */
-  float max_violation = 0.f;
-  /** @brief Objective (the cost of the non-constraint factors) before the call. */
-  float initial_cost = 0.f;
-  /** @brief Objective after the call. */
-  float final_cost = 0.f;
-  /** @brief Subproblems in total (Problem::NumProblems()). */
-  size_t num_problems = 1;
-  /** @brief Subproblems that converged (kConverged). */
-  size_t num_converged = 0;
-  /** @brief Subproblems stopped as locally infeasible (kInfeasible). */
-  size_t num_infeasible = 0;
-  /** @brief Subproblems stopped on a non-finite value (kFailed). */
-  size_t num_failed = 0;
-  /** @brief One or two sentences: the outcome and, when not converged, what to try. */
-  std::string message;
-  /** @brief Wall time of the Minimize() call in milliseconds. */
-  double solve_time_ms = 0.0;
-  /** @brief status == kConverged. */
-  bool Converged() const { return status == SequentialQuadraticMinimizerStatus::kConverged; }
-};
-
 /**
  * @brief Sequential quadratic programming (SQP) for least-squares objectives
- * with constraint batches and box-bounded states: a minimizer of its own,
- * beside GaussNewtonMinimizer, LevenbergMarquardtMinimizer and
- * AugmentedLagrangianMinimizer.
+ * with constraint batches and box-bounded states, beside
+ * AugmentedLagrangianMinimizer (a Minimizer).
  *
  * Minimizes ½ Σ ρ(‖r‖²) of the non-constraint factors subject to the rows of
  * every ConstraintFactorBatchBase (scaled c(x) = 0 or c(x) <= 0) and the box
@@ -219,9 +172,15 @@ struct SequentialQuadraticMinimizerSummary {
  *   4. stops when feasible and stationary (a negligible QP step, or a
  *      negligible predicted decrease), or when it makes no progress.
  * Every decision is taken per subproblem on the device; a subproblem never
- * waits for another. Unlike the augmented Lagrangian, nothing grows a
- * penalty: the constraints hold to constraint_tolerance once the iteration
- * converges, in float32.
+ * waits for another. Outcome per subproblem (SubproblemTerminationReasons()):
+ * StateTolerance (feasible, negligible QP step), RelativeReductionTolerance
+ * (feasible, negligible predicted decrease), NoCostDecrease (feasible, no
+ * more progress), Infeasible (no progress while infeasible), NonFiniteCost
+ * (a non-finite cost or constraint value), MaxIterations (still iterating at
+ * the end of a converging call), NoFreeStates. MinimizerSummary::num_iterations
+ * counts the SQP iterations, num_inner_iterations the interior-point ones. Unlike the augmented
+ * Lagrangian, nothing grows a penalty: the constraints hold to constraint_tolerance once the
+ * iteration converges, in float32.
  *
  * Constraint batches are read only through EvaluateConstraint (their values
  * and Jacobians, numerically differentiated for kNumeric batches); their
@@ -230,7 +189,7 @@ struct SequentialQuadraticMinimizerSummary {
  * factor order, for the scaled rows s·c: μ >= 0 for inequalities, λ for
  * equalities). Constraint batches may not have a robust loss.
  */
-class SequentialQuadraticMinimizer {
+class SequentialQuadraticMinimizer : public Minimizer {
  public:
   /**
    * @throws std::invalid_argument for options out of range (constraint_tolerance,
@@ -256,7 +215,7 @@ class SequentialQuadraticMinimizer {
    * @throws std::runtime_error if the linear solver rejects the system or a
    *         factor fails to evaluate.
    */
-  SequentialQuadraticMinimizerSummary Minimize(cudaStream_t stream, Problem &problem);
+  MinimizerSummary Minimize(cudaStream_t stream, Problem &problem) override;
 
   /**
    * @brief Sets the problem's structure up without solving: the part of a
@@ -266,15 +225,10 @@ class SequentialQuadraticMinimizer {
    *
    * @throws std::invalid_argument as Minimize(), or if `stream` is being captured.
    */
-  void Initialize(cudaStream_t stream, const Problem &problem);
+  void Initialize(cudaStream_t stream, const Problem &problem) override;
 
-  /**
-   * @brief Device array of NumSubproblems() ints: the last Minimize() call's
-   * outcome of each subproblem as a SequentialQuadraticMinimizerStatus value
-   * (kMaxIterations for those still iterating as the budget ended, also in
-   * real time). Written on the device, without a read-back.
-   */
-  const int *SubproblemStatus() const { return status_.data(); }
+  /** @copydoc Minimizer::SubproblemTerminationReasons */
+  const int *SubproblemTerminationReasons() const override { return status_.data(); }
 
   /**
    * @brief Device array of NumSubproblems() floats: each subproblem's largest
@@ -283,8 +237,8 @@ class SequentialQuadraticMinimizer {
    */
   const float *SubproblemViolations() const { return violation_max_.data(); }
 
-  /** @brief Subproblems of the last call (Problem::NumProblems()). */
-  size_t NumSubproblems() const { return num_problems_; }
+  /** @copydoc Minimizer::NumSubproblems */
+  size_t NumSubproblems() const override { return num_problems_; }
 
  private:
   /** @brief The setup of Initialize() without its checks. */
@@ -327,14 +281,16 @@ class SequentialQuadraticMinimizer {
   dvector<float> previous_violation_;                         ///< Σ violation before it.
   dvector<float> penalty_;                                    ///< Elastic penalty M.
   dvector<float> trial_objective_, trial_violation_sum_, trial_violation_max_;
-  dvector<float> alpha_, accepted_alpha_;  ///< Line search.
-  dvector<float> step_squared_;            ///< ‖δ‖² of the QP step.
-  dvector<float> curvature_;               ///< δᵀHδ.
-  dvector<int> status_, stalled_;          ///< Outcome, iterations without progress.
-  dvector<float> lambda_;                  ///< QP damping λ.
-  dvector<float> predicted_;               ///< QP's predicted objective decrease.
-  dvector<float> d_out_;                   ///< Read-back slots.
-  PinnedVector<float> h_out_;              ///< Host mirror of d_out_.
+  dvector<float> alpha_, accepted_alpha_;       ///< Line search.
+  dvector<float> step_squared_;                 ///< ‖δ‖² of the QP step.
+  dvector<float> curvature_;                    ///< δᵀHδ.
+  dvector<int> status_, stalled_;               ///< Outcome, iterations without progress.
+  dvector<float> lambda_;                       ///< QP damping λ.
+  dvector<float> predicted_;                    ///< QP's predicted objective decrease.
+  dvector<float> d_out_;                        ///< Read-back slots.
+  PinnedVector<float> h_out_;                   ///< Host mirror of d_out_.
+  dvector<unsigned int> reason_counts_;         ///< Subproblems per TerminationReason (device).
+  PinnedVector<unsigned int> h_reason_counts_;  ///< Host mirror of reason_counts_.
   profiler::Domain profiler_domain_{"SequentialQuadraticMinimizer"};
 };
 

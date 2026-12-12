@@ -476,7 +476,7 @@ Step 4: use it with any minimizer
    cunls::RansacMinimizerOptions options;
    options.default_inlier_threshold = 0.05f;  // ~3 sigma of the y noise
    cunls::RansacGaussNewtonMinimizer ransac(options);
-   cunls::RansacSummary summary = ransac.Minimize(stream, problem);
+   cunls::MinimizerSummary summary = ransac.Minimize(stream, problem);
    // d_ab now holds (a, b); ransac.InlierMask(0) the classification.
 
 ===============================================================================

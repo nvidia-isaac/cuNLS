@@ -295,7 +295,7 @@ class MinimizerOptions:
 
 class TerminationReason(enum.IntEnum):
     """
-    Why a minimizer stopped iterating a (sub)problem, ordered by severity. Convergence: CostTolerance, StateTolerance, RelativeReductionTolerance (Levenberg-Marquardt), NoCostDecrease (Gauss-Newton: a step no longer lowered the cost). Not converged: MaxIterations, MaxRejectedSteps, NonFiniteStep (a failed linear solve or NaN at the trial states), NonFiniteCost (NaN/Inf initial cost). Also NoFreeStates (all states constant) and NotDetermined (real-time solves).
+    Why a minimizer stopped iterating a (sub)problem, ordered by severity. Convergence: CostTolerance, StateTolerance, RelativeReductionTolerance (Levenberg-Marquardt), NoCostDecrease (Gauss-Newton: a step no longer lowered the cost). Not converged: MaxIterations, MaxRejectedSteps, Infeasible (augmented Lagrangian / SQP: the constraints are violated and the violation no longer decreases), NonFiniteStep (a failed linear solve or NaN at the trial states), NonFiniteCost (NaN/Inf cost). Also NoFreeStates (all states constant) and NotDetermined (real-time solves). Every minimizer reports these.
     """
 
     NotDetermined = 0
@@ -326,17 +326,24 @@ class TerminationReason(enum.IntEnum):
     Not converged: max_consecutive_rejected_steps steps were rejected in a row.
     """
 
-    NonFiniteStep = 8
+    Infeasible = 8
+    """
+    Not converged (AugmentedLagrangianMinimizer, SequentialQuadraticMinimizer): the constraints are violated and the violation no longer decreases; they cannot be met together near this point.
+    """
+
+    NonFiniteStep = 9
     """
     Not converged: the last trial steps were not finite (a failed linear solve or NaN at the trial states).
     """
 
-    NonFiniteCost = 9
-    """Not started: the initial cost is NaN or infinite."""
+    NonFiniteCost = 10
+    """
+    Not started, or stopped: a cost or constraint value is NaN or infinite.
+    """
 
 class MinimizerSummary:
     """
-    Result of Minimizer.minimize(): iterations, costs, why the solve stopped (termination_reason, message) and the wall time. Check converged() first; message says what went wrong and what to try. to_dict() gives a JSON-ready dict, report() a multi-line text.
+    Result of every minimizer's minimize(): iterations, costs, the largest constraint violation, why the solve stopped (termination_reason, message) and the wall time. Check converged() first; message says what went wrong and what to try. to_dict() gives a JSON-ready dict, report() a multi-line text.
     """
 
     def to_dict(self) -> dict:
@@ -347,11 +354,21 @@ class MinimizerSummary:
 
     @property
     def num_iterations(self) -> int:
-        """Iterations performed (each builds and solves one linear system)."""
+        """
+        Iterations performed: Gauss-Newton / Levenberg-Marquardt iterations, the outer iterations of the augmented Lagrangian, the SQP iterations, the RANSAC refinement's iterations.
+        """
+
+    @property
+    def num_inner_iterations(self) -> int:
+        """
+        Iterations inside them, summed: the augmented Lagrangian's inner Levenberg-Marquardt iterations, SQP's interior-point iterations; 0 otherwise.
+        """
 
     @property
     def initial_cost(self) -> float:
-        """Total cost 1/2 sum rho(|r|^2) of the states passed in."""
+        """
+        Total cost 1/2 sum rho(|r|^2) of the states passed in (with constraint batches: the objective, the cost of the other factors).
+        """
 
     @property
     def final_cost(self) -> float:
@@ -359,7 +376,15 @@ class MinimizerSummary:
 
     @property
     def iteration_costs(self) -> list[float]:
-        """Total cost at the start of each iteration."""
+        """
+        Total cost at the start of each iteration (Gauss-Newton, Levenberg-Marquardt; empty otherwise).
+        """
+
+    @property
+    def max_violation(self) -> float:
+        """
+        Largest constraint violation over all rows and subproblems (measured as constraint_tolerance is); 0 without constraint batches.
+        """
 
     @property
     def termination_reason(self) -> TerminationReason:
@@ -2358,12 +2383,12 @@ class ScaledLossFunctionBatch(LossFunctionBatch):
 
 class Minimizer:
     """
-    Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer. Not constructible; accepts either.
+    The interface of every minimizer (GaussNewtonMinimizer, LevenbergMarquardtMinimizer, AugmentedLagrangianMinimizer, SequentialQuadraticMinimizer, the RANSAC minimizers): minimize() returns a MinimizerSummary, subproblem_termination_reasons() the outcome per subproblem. Not constructible; accepts any of them. A minimizer's options are fixed at construction.
     """
 
     def minimize(self, stream: CudaStream, problem: Problem) -> MinimizerSummary:
         """
-        Minimize the problem's cost from its current states; the states are updated in place. Returns a MinimizerSummary.
+        Minimize the problem from its current states (subject to its constraint batches and bounds for the constrained minimizers); the states are updated in place. Returns a MinimizerSummary.
         """
 
     def initialize(self, stream: CudaStream, problem: Problem) -> None:
@@ -2374,12 +2399,6 @@ class Minimizer:
     def subproblem_termination_reasons(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
         """
         The last minimize() call's TerminationReason value of every subproblem (Problem.set_problem_partition), as a numpy int array: e.g. np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems that did not converge.
-        """
-
-    @property
-    def options(self) -> MinimizerOptions:
-        """
-        Options the minimizer runs with (a copy; for Levenberg-Marquardt the base options with max_consecutive_rejected_steps widened by the damping's escalation room).
         """
 
 class GaussNewtonMinimizer(Minimizer):
@@ -2479,124 +2498,16 @@ class AugmentedLagrangianMinimizerOptions(LevenbergMarquardtMinimizerOptions):
     @max_bound_refinements.setter
     def max_bound_refinements(self, arg: int, /) -> None: ...
 
-class AugmentedLagrangianMinimizerStatus(enum.Enum):
-    """
-    Outcome of AugmentedLagrangianMinimizer.minimize(); the summary's message explains it.
-    """
-
-    Converged = 0
-    """Every subproblem is feasible and stationary."""
-
-    MaxOuterIterations = 1
-    """
-    Some subproblem ran out of outer iterations (raise max_outer_iterations).
-    """
-
-    MaxPenalty = 2
-    """
-    Some subproblem cannot reduce its violation at max_penalty (likely infeasible).
-    """
-
-    NotDetermined = 3
-    """
-    Convergence was not checked: a real-time call without constraint batches reads nothing back. converged() is False.
-    """
-
-    InnerSolveFailed = 4
-    """
-    The inner solve of some subproblem stopped on a non-finite cost or step (a factor returned NaN or Inf, or the system is singular), feasible or not.
-    """
-
-class AugmentedLagrangianMinimizerSummary:
-    """Summary of a constrained minimization run."""
-
-    def to_dict(self) -> dict:
-        """All fields as a JSON-ready dict (enums as names, NaN as None) plus ``converged``."""
-
-    def report(self) -> str:
-        """A short multi-line text: the outcome and message first, then the numbers."""
-
-    @property
-    def status(self) -> AugmentedLagrangianMinimizerStatus:
-        """
-        AugmentedLagrangianMinimizerStatus: Converged, MaxOuterIterations, MaxPenalty, InnerSolveFailed or NotDetermined.
-        """
-
-    @property
-    def outer_iterations(self) -> int:
-        """Outer (multiplier update) iterations performed."""
-
-    @property
-    def inner_iterations(self) -> int:
-        """Inner minimizer iterations, summed over the outer iterations."""
-
-    @property
-    def max_violation(self) -> float:
-        """
-        Largest constraint violation over all rows and subproblems (compare with constraint_tolerance).
-        """
-
-    @property
-    def initial_cost(self) -> float:
-        """Objective (cost of the non-constraint factors) before the solve."""
-
-    @property
-    def final_cost(self) -> float:
-        """Objective after the solve (NaN in real time)."""
-
-    @property
-    def num_problems(self) -> int:
-        """Number of subproblems (Problem.set_problem_partition; 1 without)."""
-
-    @property
-    def num_converged(self) -> int:
-        """Subproblems that are feasible and stationary."""
-
-    @property
-    def num_max_penalty(self) -> int:
-        """
-        Subproblems stopped at the penalty cap (constraints likely infeasible).
-        """
-
-    @property
-    def num_inner_failed(self) -> int:
-        """Subproblems whose inner solve stopped on a non-finite cost or step."""
-
-    @property
-    def message(self) -> str:
-        """
-        The outcome and, when not converged, the likely causes and what to try.
-        """
-
-    @property
-    def solve_time_ms(self) -> float:
-        """Wall time of the minimize() call in milliseconds."""
-
-    def converged(self) -> bool:
-        """status == AugmentedLagrangianMinimizerStatus.Converged."""
-
-    def __repr__(self) -> str: ...
-
-class AugmentedLagrangianMinimizer:
+class AugmentedLagrangianMinimizer(Minimizer):
     """
     Augmented Lagrangian solver for problems with constraint factor batches (ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states (VectorStateBatch.set_bounds), with a private inner Levenberg-Marquardt solver built from options (an AugmentedLagrangianMinimizerOptions).
     """
 
     def __init__(self, options: AugmentedLagrangianMinimizerOptions = ...) -> None: ...
 
-    def minimize(self, stream: CudaStream, problem: Problem) -> AugmentedLagrangianMinimizerSummary:
+    def subproblem_violations(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None,))]:
         """
-        Minimize the objective subject to the constraint batches. Returns a AugmentedLagrangianMinimizerSummary.
-        """
-
-    def initialize(self, stream: CudaStream, problem: Problem) -> None:
-        """
-        Set the problem's structure up without solving: the part of a first minimize() call that synchronizes (constraint maps, bounded columns, the inner solver's setup). Optional: minimize() does it itself when the structure is not set up. Call it before capturing minimize() in a CUDA graph (base_options.real_time and reuse_structure set, no constraint batches). Leaves the states unchanged; the multipliers and penalties of a new constraint layout start as in a first call. Synchronizes the stream. Raises ValueError on a stream being captured.
-        """
-
-    def subproblem_termination_reasons(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
-        """
-        The TerminationReason value of every subproblem's last inner solve in the last minimize() call (Problem.set_problem_partition), as a numpy int array.
+        Every subproblem's largest constraint violation after the last outer iteration of the last minimize() call, as a numpy float array.
         """
 
 class SequentialQuadraticMinimizerOptions:
@@ -2699,109 +2610,12 @@ class SequentialQuadraticMinimizerOptions:
     @initial_damping.setter
     def initial_damping(self, arg: float, /) -> None: ...
 
-class SequentialQuadraticMinimizerStatus(enum.Enum):
+class SequentialQuadraticMinimizer(Minimizer):
     """
-    Outcome of SequentialQuadraticMinimizer, per subproblem (subproblem_status()) and for a call (the summary's status, the most severe one).
-    """
-
-    Converged = 0
-    """Feasible and stationary."""
-
-    MaxIterations = 1
-    """Still iterating when the budget ended."""
-
-    Infeasible = 2
-    """No progress while the constraints do not hold (locally infeasible)."""
-
-    Failed = 3
-    """A non-finite objective, constraint value or step."""
-
-    NotDetermined = 4
-    """
-    A real-time call reads nothing back; subproblem_status() has the outcomes.
-    """
-
-class SequentialQuadraticMinimizerSummary:
-    """Summary of a SequentialQuadraticMinimizer call."""
-
-    @property
-    def status(self) -> SequentialQuadraticMinimizerStatus:
-        """
-        SequentialQuadraticMinimizerStatus: the most severe subproblem outcome.
-        """
-
-    @property
-    def num_iterations(self) -> int:
-        """SQP iterations performed."""
-
-    @property
-    def num_qp_iterations(self) -> int:
-        """Interior-point iterations performed, summed over the SQP iterations."""
-
-    @property
-    def max_violation(self) -> float:
-        """Largest scaled constraint violation over all rows and subproblems."""
-
-    @property
-    def initial_cost(self) -> float:
-        """
-        Objective (cost of the non-constraint factors) before the call (NaN in real time).
-        """
-
-    @property
-    def final_cost(self) -> float:
-        """Objective after the call (NaN in real time)."""
-
-    @property
-    def num_problems(self) -> int:
-        """Number of subproblems."""
-
-    @property
-    def num_converged(self) -> int:
-        """Subproblems that converged."""
-
-    @property
-    def num_infeasible(self) -> int:
-        """Subproblems stopped as locally infeasible."""
-
-    @property
-    def num_failed(self) -> int:
-        """Subproblems stopped on a non-finite value."""
-
-    @property
-    def message(self) -> str:
-        """The outcome and, when not converged, what to try."""
-
-    @property
-    def solve_time_ms(self) -> float:
-        """Wall time of the minimize() call in milliseconds."""
-
-    def converged(self) -> bool:
-        """status == SequentialQuadraticMinimizerStatus.Converged."""
-
-    def __repr__(self) -> str: ...
-
-class SequentialQuadraticMinimizer:
-    """
-    Sequential quadratic programming for problems with constraint factor batches (ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states (VectorStateBatch.set_bounds, articulation joint limits): per iteration a QP (Gauss-Newton objective, linearized constraints, bounds) solved by a batched interior point on the problem's own linear solver, then an l1 merit line search; every decision per subproblem. A minimizer of its own beside GaussNewtonMinimizer, LevenbergMarquardtMinimizer and AugmentedLagrangianMinimizer: no penalty grows, the constraints hold to constraint_tolerance at convergence (in float32). Constraint batches are read through their scaled values and Jacobians (numeric Jacobians and Warp factors included; no robust loss on a constraint). Construct with options (a SequentialQuadraticMinimizerOptions; defaults when omitted).
+    Sequential quadratic programming for problems with constraint factor batches (ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states (VectorStateBatch.set_bounds, articulation joint limits): per iteration a QP (Gauss-Newton objective, linearized constraints, bounds) solved by a batched interior point on the problem's own linear solver, then an l1 merit line search; every decision per subproblem. A Minimizer beside AugmentedLagrangianMinimizer: no penalty grows, the constraints hold to constraint_tolerance at convergence (in float32). Constraint batches are read through their scaled values and Jacobians (numeric Jacobians and Warp factors included; no robust loss on a constraint). Construct with options (a SequentialQuadraticMinimizerOptions; defaults when omitted).
     """
 
     def __init__(self, options: SequentialQuadraticMinimizerOptions = ...) -> None: ...
-
-    def minimize(self, stream: CudaStream, problem: Problem) -> SequentialQuadraticMinimizerSummary:
-        """
-        Minimize the objective subject to the constraint batches and bounds, starting from the problem's states (bounded components clamped into their box first). On return the states hold the result and every constraint batch's multipliers the solution's multipliers. Returns a SequentialQuadraticMinimizerSummary.
-        """
-
-    def initialize(self, stream: CudaStream, problem: Problem) -> None:
-        """
-        Set the problem's structure up without solving (the part of a first minimize() call that synchronizes). Optional: minimize() does it itself when the structure is not set up. Call it before capturing minimize() in a CUDA graph (base_options.real_time and reuse_structure set). Leaves the states unchanged. Raises ValueError on a stream being captured.
-        """
-
-    def subproblem_status(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
-        """
-        The outcome of every subproblem in the last minimize() call, as a numpy int array of SequentialQuadraticMinimizerStatus values (MaxIterations: still iterating as the budget ended, also in real time).
-        """
 
     def subproblem_violations(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None,))]:
         """
@@ -3190,8 +3004,10 @@ class RansacLevenbergMarquardtMinimizerOptions:
     @lambda_downscale_threshold.setter
     def lambda_downscale_threshold(self, arg: float, /) -> None: ...
 
-class RansacSummary(MinimizerSummary):
-    """Result of a RANSAC minimization."""
+class RansacStatistics:
+    """
+    Rounds, hypotheses, inliers and score of a RANSAC minimization (RansacMinimizer.statistics()); minimize() returns the refinement's MinimizerSummary.
+    """
 
     @property
     def num_rounds(self) -> int:
@@ -3225,24 +3041,20 @@ class RansacSummary(MinimizerSummary):
 
     def __repr__(self) -> str: ...
 
-class RansacMinimizer:
+class RansacMinimizer(Minimizer):
     """
-    Common base of RansacGaussNewtonMinimizer and RansacLevenbergMarquardtMinimizer: RANSAC over an ordinary Problem. Not constructible; accepts either. The total free tangent dimension must be <= 64.
+    Common base of RansacGaussNewtonMinimizer and RansacLevenbergMarquardtMinimizer: RANSAC over an ordinary Problem, on the Minimizer interface (minimize() writes the estimate into the problem's state batches and returns the refinement's MinimizerSummary). Not constructible; accepts either. The total free tangent dimension must be <= 64.
     """
 
-    def minimize(self, stream: CudaStream, problem: Problem) -> RansacSummary:
+    def statistics(self) -> RansacStatistics:
         """
-        Run RANSAC; the estimate is written into the problem's state batches. Returns a RansacSummary.
+        RansacStatistics of the last minimize() call (rounds, hypotheses, inliers, score; a copy).
         """
 
     def inlier_mask(self, residual_batch_index: int) -> Annotated[NDArray[numpy.uint8], dict(shape=(None,))]:
         """
         Inlier mask (numpy uint8, 1 = inlier) of a sampled residual batch, for the problem of the last minimize(). Raises RuntimeError for an out-of-range index, an always_on batch, or before any run.
         """
-
-    @property
-    def options(self) -> RansacMinimizerOptions:
-        """Options common to all RANSAC minimizers, as constructed (a copy)."""
 
 class RansacGaussNewtonMinimizer(RansacMinimizer):
     """

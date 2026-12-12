@@ -175,7 +175,7 @@ Options go by name: `pb.solve(max_num_iterations=100, cost_tolerance=1e-10)`.
 | `MaxIterations` | not finished | raise `max_num_iterations`; check the cost history |
 | `No residual batch has active factors` | forgot `set_num_active_factors` | set the active counts |
 | `... box-bounded states ... AugmentedLagrangianMinimizer` | bounds with GN/LM | solve with `SequentialQuadraticMinimizer()` or `AugmentedLagrangianMinimizer()` (`ProblemBuilder.solve(method="sqp")` / `"al"`; `fit` uses the AL; `method="gn"` with bounds raises) |
-| SQP `Infeasible` | the constraints cannot hold together near the reached point, or need a multiplier above `max_elastic_penalty` | check the subproblems `subproblem_status()` names; scale the constraint rows (`ConstraintFactorBatch(..., scale=)`); another start |
+| `Infeasible` (SQP, AL) | the constraints cannot hold together near the reached point (SQP: or need a multiplier above `max_elastic_penalty`; AL: at `max_penalty`) | check the subproblems `subproblem_termination_reasons()` names (`subproblem_violations()`); scale the constraint rows (`ConstraintFactorBatch(..., scale=)`); another start |
 | SQP `MaxIterations` while feasible | slow final convergence along curved active constraints | raise `max_num_iterations`, or accept: the objective is usually within 1e-4 relative |
 | `ImportError: the driver supports CUDA 12.x but pycunls is built with CUDA 13` | pre-R580 driver | install an R580+ driver; on CUDA 12 systems use the C++ library |
 | warning `Gauge freedom` | relative factors only | `constant=[0]` or a prior |

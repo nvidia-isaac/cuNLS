@@ -34,8 +34,6 @@
 namespace cunls {
 namespace {
 
-using Status = SequentialQuadraticMinimizerStatus;
-
 constexpr int kThreads = 256;
 /// Rejections the QP damping needs to escalate from 1e-4 to its cap 1e8; added
 /// to max_consecutive_rejected_steps (as Levenberg-Marquardt widens it).
@@ -47,14 +45,16 @@ unsigned Blocks(size_t n) { return static_cast<unsigned>((n + kThreads - 1) / kT
 constexpr int kOutObjective = 0;
 constexpr int kOutMaxViolation = 1;
 constexpr int kOutRunning = 2;
-constexpr int kOutConverged = 3;
-constexpr int kOutInfeasible = 4;
-constexpr int kOutFailed = 5;
-constexpr int kOutPending = 6;    ///< Line search: running subproblems without an accepted step.
-constexpr int kOutQpRunning = 7;  ///< Interior point: subproblems whose QP is not done.
-constexpr int kNumOut = 8;
+constexpr int kOutPending = 3;    ///< Line search: running subproblems without an accepted step.
+constexpr int kOutQpRunning = 4;  ///< Interior point: subproblems whose QP is not done.
+constexpr int kNumOut = 5;
 
-constexpr int kRunning = static_cast<int>(Status::kMaxIterations);
+/// A subproblem still iterating: its outcome (a TerminationReason) is not determined yet.
+constexpr int kRunning = static_cast<int>(TerminationReason::NotDetermined);
+
+__host__ __device__ constexpr int Reason(TerminationReason reason) {
+  return static_cast<int>(reason);
+}
 
 __device__ __forceinline__ int ProblemOf(const int *map, size_t i) {
   return map != nullptr ? map[i] : 0;
@@ -183,7 +183,7 @@ __global__ void control_kernel(size_t num_problems, const float *objective,
     return;
   }
   if (!isfinite(objective[p]) || !isfinite(violation_sum[p])) {
-    status[p] = static_cast<int>(Status::kFailed);
+    status[p] = Reason(TerminationReason::NonFiniteCost);
     return;
   }
   // Stationary: the QP's own step is negligible, or the objective change it
@@ -193,7 +193,8 @@ __global__ void control_kernel(size_t num_problems, const float *objective,
   const bool small = step_squared[p] <= state_tolerance;
   const bool flat = fabsf(predicted[p]) <= relative_decrease_tolerance * fabsf(objective[p]);
   if (feasible && (small || flat)) {
-    status[p] = static_cast<int>(Status::kConverged);
+    status[p] = small ? Reason(TerminationReason::StateTolerance)
+                      : Reason(TerminationReason::RelativeReductionTolerance);
     return;
   }
   // The QP's multipliers at the elastic penalty (ν = 1.1 max |z| + 1e-3) while
@@ -221,11 +222,13 @@ __global__ void control_kernel(size_t num_problems, const float *objective,
     lambda[p] = fminf(fmaxf(10.f * lambda[p], fmaxf(initial_damping, 1e-4f)), 1e8f);
   }
   if (max_stalled > 0 && stalled[p] >= max_stalled) {
-    status[p] = static_cast<int>(feasible ? Status::kConverged : Status::kInfeasible);
+    // No more progress: at a feasible point that is convergence, as for Gauss-Newton.
+    status[p] = feasible ? Reason(TerminationReason::NoCostDecrease)
+                         : Reason(TerminationReason::Infeasible);
   }
 }
 
-/** Counts per status, the objective sum and the largest violation into d_out. */
+/** The running subproblems, the objective sum and the largest violation into d_out. */
 __global__ void report_kernel(size_t num_problems, const int *status, const float *objective,
                               const float *violation_max, float *out) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -234,19 +237,16 @@ __global__ void report_kernel(size_t num_problems, const int *status, const floa
   }
   atomicAdd(out + kOutObjective, objective[p]);
   AtomicMaxNonNegative(out + kOutMaxViolation, violation_max[p]);
-  switch (static_cast<Status>(status[p])) {
-    case Status::kMaxIterations:
-      atomicAdd(out + kOutRunning, 1.f);
-      break;
-    case Status::kConverged:
-      atomicAdd(out + kOutConverged, 1.f);
-      break;
-    case Status::kInfeasible:
-      atomicAdd(out + kOutInfeasible, 1.f);
-      break;
-    default:
-      atomicAdd(out + kOutFailed, 1.f);
-      break;
+  if (status[p] == kRunning) {
+    atomicAdd(out + kOutRunning, 1.f);
+  }
+}
+
+/** Subproblems still iterating at the end of a converging call ran out of iterations. */
+__global__ void finish_status_kernel(size_t num_problems, int *status) {
+  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (p < num_problems && status[p] == kRunning) {
+    status[p] = Reason(TerminationReason::MaxIterations);
   }
 }
 
@@ -282,50 +282,50 @@ void Plus(cudaStream_t stream, StateBatchOps &state_ops, const MinimizerState &x
   state_ops.Plus(stream, in, step, result);
 }
 
+/** The subproblems of `summary` that stopped for `reason`. */
+size_t Count(const MinimizerSummary &summary, TerminationReason reason) {
+  const auto r = static_cast<size_t>(reason);
+  return r < summary.num_problems_by_reason.size() ? summary.num_problems_by_reason[r] : 0;
+}
+
 /** The summary's message. */
-std::string Describe(const SequentialQuadraticMinimizerSummary &s,
-                     const SequentialQuadraticMinimizerOptions &options) {
+std::string Describe(const MinimizerSummary &s, const SequentialQuadraticMinimizerOptions &options,
+                     size_t num_problems) {
   std::ostringstream out;
   out.precision(4);
   if (options.base_options.real_time) {
     out << "Real-time solve: " << s.num_iterations
-        << " SQP iterations; the per-subproblem outcome is in SubproblemStatus().";
+        << " SQP iterations; the per-subproblem outcome is in SubproblemTerminationReasons().";
     return out.str();
   }
-  switch (s.status) {
-    case Status::kConverged:
-      out << "Converged: every subproblem is feasible (max violation " << s.max_violation
-          << " <= constraint_tolerance " << options.constraint_tolerance
-          << ") and stationary; objective " << s.initial_cost << " -> " << s.final_cost << " in "
-          << s.num_iterations << " SQP iterations (" << s.num_qp_iterations
-          << " interior-point iterations).";
-      break;
-    case Status::kMaxIterations:
-      out << "Not converged: "
-          << (s.num_problems - s.num_converged - s.num_infeasible - s.num_failed) << " of "
-          << s.num_problems << " subproblems still iterating after " << s.num_iterations
-          << " SQP iterations (max violation " << s.max_violation
-          << "). Fix: raise base_options.max_num_iterations, or start closer to a feasible "
-             "point.";
-      break;
-    case Status::kInfeasible:
-      out << "Not converged: " << s.num_infeasible << " of " << s.num_problems
-          << " subproblems make no progress while their constraints do not hold (max violation "
-          << s.max_violation
-          << "): the constraints cannot be met together near the reached point, or need a "
-             "multiplier above max_elastic_penalty. Fix: check the constraints and bounds of those "
-             "subproblems (SubproblemStatus() names them), scale the constraint rows (the batch "
-             "scale), or start from another guess.";
-      break;
-    case Status::kFailed:
-      out << "Failed: " << s.num_failed << " of " << s.num_problems
-          << " subproblems reached a non-finite objective, constraint value or step. Fix: check "
-             "that measurements and initial states are finite and that every factor and "
-             "constraint is defined at the states.";
-      break;
-    case Status::kNotDetermined:
-      out << "Not determined.";
-      break;
+  const TerminationReason reason = s.termination_reason;
+  if (s.Converged()) {
+    out << "Converged: every subproblem is feasible (max violation " << s.max_violation
+        << " <= constraint_tolerance " << options.constraint_tolerance
+        << ") and stationary; objective " << s.initial_cost << " -> " << s.final_cost << " in "
+        << s.num_iterations << " SQP iterations (" << s.num_inner_iterations
+        << " interior-point iterations).";
+  } else if (reason == TerminationReason::NonFiniteCost) {
+    out << "Failed: " << Count(s, TerminationReason::NonFiniteCost) << " of " << num_problems
+        << " subproblems reached a non-finite objective, constraint value or step. Fix: check "
+           "that measurements and initial states are finite and that every factor and "
+           "constraint is defined at the states.";
+  } else if (reason == TerminationReason::Infeasible) {
+    out << "Not converged: " << Count(s, TerminationReason::Infeasible) << " of " << num_problems
+        << " subproblems make no progress while their constraints do not hold (max violation "
+        << s.max_violation
+        << "): the constraints cannot be met together near the reached point, or need a "
+           "multiplier above max_elastic_penalty. Fix: check the constraints and bounds of those "
+           "subproblems (SubproblemTerminationReasons() names them), scale the constraint rows "
+           "(the batch scale), or start from another guess.";
+  } else if (reason == TerminationReason::MaxIterations) {
+    out << "Not converged: " << Count(s, TerminationReason::MaxIterations) << " of " << num_problems
+        << " subproblems still iterating after " << s.num_iterations
+        << " SQP iterations (max violation " << s.max_violation
+        << "). Fix: raise base_options.max_num_iterations, or start closer to a feasible "
+           "point.";
+  } else {
+    out << "Not determined.";
   }
   return out.str();
 }
@@ -428,6 +428,8 @@ void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   }
   d_out_.resize(kNumOut);
   h_out_.resize(kNumOut);
+  reason_counts_.resize(kNumTerminationReasons);
+  h_reason_counts_.resize(kNumTerminationReasons);
   if (num_free == 0) {
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
     structure_.problem = &problem;
@@ -506,8 +508,7 @@ void SequentialQuadraticMinimizer::EvaluateMerit(cudaStream_t stream, const Prob
   rows_.Violations(stream, trial_values_.data(), violation_sum, violation_max, num_problems_);
 }
 
-SequentialQuadraticMinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream,
-                                                                           Problem &problem) {
+MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
   const MinimizerOptions &base = options_.base_options;
   const bool fixed = base.real_time;
   const bool set_up = base.reuse_structure && structure_.problem == &problem &&
@@ -535,10 +536,9 @@ SequentialQuadraticMinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaS
   problem.CheckDevice("SequentialQuadraticMinimizer::Minimize", stream, &device_);
   auto range = profiler_domain_.CreateDomainRange("Minimize");
   const auto start = std::chrono::steady_clock::now();
-  SequentialQuadraticMinimizerSummary summary;
-  summary.num_problems = problem.NumProblems();
+  MinimizerSummary summary;
   auto done = [&]() {
-    summary.message = Describe(summary, options_);
+    summary.message = Describe(summary, options_, num_problems_);
     summary.solve_time_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (!fixed) {
@@ -574,11 +574,12 @@ SequentialQuadraticMinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaS
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   };
   if (num_free == 0) {
-    FillInt(stream, status_.data(), num_problems_, static_cast<int>(Status::kConverged));
+    FillInt(stream, status_.data(), num_problems_, Reason(TerminationReason::NoFreeStates));
     Zero(stream, violation_max_.data(), num_problems_);
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-    summary.status = Status::kConverged;
-    summary.num_converged = num_problems_;
+    summary.termination_reason = TerminationReason::NoFreeStates;
+    summary.num_problems_by_reason.assign(kNumTerminationReasons, 0);
+    summary.num_problems_by_reason[Reason(TerminationReason::NoFreeStates)] = num_problems_;
     return done();
   }
 
@@ -625,7 +626,7 @@ SequentialQuadraticMinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaS
     // 2. The QP.
     {
       auto qp_range = profiler_domain_.CreateDomainRange("QP");
-      summary.num_qp_iterations +=
+      summary.num_inner_iterations +=
           qp_.Solve(stream, problem, linear, system_.factor_jacobians.data(), rows_, row_problem,
                     neg_gradient_, lambda_.data(), status_.data(), kRunning, qp,
                     d_out_.data() + kOutQpRunning, h_out_.data() + kOutQpRunning);
@@ -712,25 +713,20 @@ SequentialQuadraticMinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaS
   }
   report();
   if (fixed) {
-    summary.status = Status::kNotDetermined;
     summary.initial_cost = summary.final_cost = std::numeric_limits<float>::quiet_NaN();
     return done();
   }
+  // Why each subproblem stopped, counted and read back with the final slots.
+  finish_status_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, status_.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  internal::CountTerminationReasons(stream, status_.data(), num_problems_, reason_counts_.data());
+  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(h_reason_counts_.data(), reason_counts_.data(),
+                                      kNumTerminationReasons * sizeof(unsigned int),
+                                      cudaMemcpyDeviceToHost, stream));
   read_back();
   summary.final_cost = h_out_[kOutObjective];
   summary.max_violation = h_out_[kOutMaxViolation];
-  summary.num_converged = static_cast<size_t>(h_out_[kOutConverged]);
-  summary.num_infeasible = static_cast<size_t>(h_out_[kOutInfeasible]);
-  summary.num_failed = static_cast<size_t>(h_out_[kOutFailed]);
-  if (summary.num_failed > 0) {
-    summary.status = Status::kFailed;
-  } else if (summary.num_infeasible > 0) {
-    summary.status = Status::kInfeasible;
-  } else if (h_out_[kOutRunning] > 0.f) {
-    summary.status = Status::kMaxIterations;
-  } else {
-    summary.status = Status::kConverged;
-  }
+  internal::SetTermination(h_reason_counts_.data(), summary);
   return done();
 }
 

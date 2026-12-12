@@ -38,9 +38,9 @@ namespace cunls {
  *   - the subproblem has converged if ‖δ‖² < state_tolerance, the trial cost
  *     is below cost_tolerance, or the step does not lower the cost.
  *
- * See Minimizer for the iteration and MinimizerOptions for the settings.
+ * See internal::UnconstrainedMinimizer for the iteration and MinimizerOptions for the settings.
  */
-class GaussNewtonMinimizer : public Minimizer {
+class GaussNewtonMinimizer : public internal::UnconstrainedMinimizer {
  public:
   /** @brief Constructs the minimizer; see MinimizerOptions. */
   explicit GaussNewtonMinimizer(const MinimizerOptions &options = MinimizerOptions());
