@@ -74,9 +74,14 @@ class NormalEquations : public LinearSystem {
   /** @copydoc LinearSystem::JacobianValuesSize */
   size_t JacobianValuesSize() const override { return assembler_.JacobianValuesSize(); }
 
-  /** @brief Assembles `H` and `rhs` = -Jᵀr. */
+  /** @brief Assembles `H` and `rhs` = -Jᵀr over `batches` (nullptr: all). */
   void Assemble(cudaStream_t stream, const Problem &problem, const float *jacobians,
-                const float *residuals, dvector<float> &rhs) override;
+                const float *residuals, dvector<float> &rhs,
+                const std::vector<bool> *batches = nullptr) override;
+
+  /** @copydoc LinearSystem::SetAddedTerm */
+  void SetAddedTerm(cudaStream_t stream, const float *jacobians,
+                    const std::vector<bool> &batches) override;
 
   /** @copydoc LinearSystem::ExtractHessianDiagonal */
   void ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const override;
@@ -91,12 +96,16 @@ class NormalEquations : public LinearSystem {
   /** @brief Writes the working left-hand side into the solver's storage and solves with it. */
   bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) override;
 
+  /** @copydoc LinearSystem::SolveAgain */
+  bool SolveAgain(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) override;
+
   /** @brief δᵀHδ per subproblem, from H δ (SpMV) in either layout. */
   void StepCurvature(cudaStream_t stream, const dvector<float> &step, ProblemPartition &partition,
                      float *out) const override;
 
   /** @brief y = H x with the assembled, undamped Hessian, in either layout. */
-  void MultiplyHessian(cudaStream_t stream, const dvector<float> &x, dvector<float> &y) const;
+  void MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
+                       dvector<float> &y) const override;
 
   /** @brief True when the block layout is live for the current problem. */
   bool UsesBlockStorage() const { return block_size_ > 1; }
@@ -119,6 +128,8 @@ class NormalEquations : public LinearSystem {
   BSRSparseMatrix bsr_hessian_;  ///< Block layout: H as assembled.
   /// Row of each entry of H (scalar layout) or block row of each tile (block layout).
   dvector<int> row_of_entry_;
+  /// Values of the added term C (SetAddedTerm()), laid out like H; sized on first use.
+  dvector<float> added_values_;
 
   // Scratch of MultiplyHessian() / StepCurvature().
   mutable cuSPARSEHandle cusparse_handle_;  ///< Scalar-layout SpMV.

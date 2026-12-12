@@ -88,6 +88,10 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
   void ClearMatrixStorage(cudaStream_t stream) override;
 
   /** @brief Factors the blocks in MatrixStorage() and solves (see the class comment). */
+  /** @brief The two block substitutions with the factors of the last SolveStoredMatrix(). */
+  bool SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
+                     dvector<float> &result) override;
+
   bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
                          dvector<float> &result) override;
 

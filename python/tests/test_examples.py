@@ -38,6 +38,7 @@ CASES = {
     "custom_warp_factor.py": [],
     "custom_warp_state.py": [],
     "robot_custom_objective.py": [],
+    "constrained_ik.py": [],
 }
 
 

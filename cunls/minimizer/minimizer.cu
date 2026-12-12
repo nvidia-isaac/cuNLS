@@ -117,7 +117,8 @@ float const *const *GatherItemStatePointers(cudaStream_t stream, const int *orde
  */
 void ComputeResidualAndJacobian(cudaStream_t stream, const Problem &problem,
                                 const MinimizerState &state, const MinimizerOptions &options,
-                                MinimizerSystem &system, MinimizerScratch &scratch) {
+                                MinimizerSystem &system, MinimizerScratch &scratch,
+                                const std::vector<bool> *batches) {
   const auto &state_pointers = state.GetStatePointers();
   const auto &residual_batches = problem.GetResidualBatches();
   size_t max_n = 0;
@@ -134,7 +135,9 @@ void ComputeResidualAndJacobian(cudaStream_t stream, const Problem &problem,
     const auto &rb = residual_batches[i];
     auto ptrs = state_pointers[i].data();
     const auto &factor_batch = rb.GetFactorBatch();
-    if (problem.JacobianModeFor(i, options.jacobian_mode) == JacobianMode::kAnalytic) {
+    if (batches != nullptr && !(*batches)[i]) {
+      // Not evaluated: its slots keep their contents.
+    } else if (problem.JacobianModeFor(i, options.jacobian_mode) == JacobianMode::kAnalytic) {
       // Items in the linear system's order (residuals and Jacobians alike);
       // the state pointers are per item (FactorBatch::Evaluate).
       const int *order = system.linear_system->EvaluationOrder(i);
@@ -302,11 +305,11 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
 
 void BuildSystem(cudaStream_t stream, const Problem &problem, const MinimizerState &state,
                  const MinimizerOptions &options, MinimizerSystem &system,
-                 MinimizerScratch &scratch) {
-  ComputeResidualAndJacobian(stream, problem, state, options, system, scratch);
+                 MinimizerScratch &scratch, const std::vector<bool> *batches) {
+  ComputeResidualAndJacobian(stream, problem, state, options, system, scratch, batches);
   LinearSystem &linear_system = *system.linear_system;
   linear_system.Assemble(stream, problem, system.factor_jacobians.data(), system.residuals.data(),
-                         system.rhs);
+                         system.rhs, batches);
   linear_system.ClearModifications();
   if (options.column_scaling != ColumnScaling::None) {
     // H_jj = ||J_{:,j}||^2: scaling by the Hessian diagonal is scaling by the

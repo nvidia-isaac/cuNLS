@@ -72,6 +72,12 @@ bool DenseQRSolver::FactorizeAndSolve(cudaStream_t stream, int n, const dvector<
     }
   }
 
+  return SolveWithFactors(stream, n, rhs, result);
+}
+
+bool DenseQRSolver::SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                                     dvector<float> &result) {
+  auto cusolver = static_cast<cusolverDnHandle_t>(cusolver_handle_.GetHandle(stream));
   // 3. Copy rhs into result (ormqr and trsm operate in place on it).
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(result.data(), rhs.data(), n * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream));

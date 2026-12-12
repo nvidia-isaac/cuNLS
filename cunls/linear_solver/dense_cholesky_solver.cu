@@ -50,6 +50,12 @@ bool DenseCholeskySolver::FactorizeAndSolve(cudaStream_t stream, int n, const dv
     }
   }
 
+  return SolveWithFactors(stream, n, rhs, result);
+}
+
+bool DenseCholeskySolver::SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                                           dvector<float> &result) {
+  auto handle = static_cast<cusolverDnHandle_t>(cusolver_handle_.GetHandle(stream));
   // potrs solves in-place on the RHS buffer, so copy rhs -> result first.
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(result.data(), rhs.data(), n * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream));

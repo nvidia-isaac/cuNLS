@@ -269,6 +269,8 @@ if(BUILD_TESTING)
     tests/pose_prior_factor_batch_test.cpp
     tests/reprojection_reference_test.cpp
     tests/augmented_lagrangian_nonlinear_test.cu
+    tests/sequential_quadratic_minimizer_test.cu
+    tests/sqp_benchmark_test.cu
   )
 
   if(CUNLS_BUILD_NUMERIC_DIFF_E2E_PERF_TEST)

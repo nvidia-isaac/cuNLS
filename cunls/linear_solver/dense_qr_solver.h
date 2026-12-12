@@ -64,6 +64,10 @@ class DenseQRSolver : public DenseLinearSolverBase {
    * @param result Output vector x.
    * @return true on success, false on a singular or rank-deficient matrix.
    */
+  /** @brief Qᵀb and the triangular solve with the factors of the last FactorizeAndSolve(). */
+  bool SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                        dvector<float> &result) override;
+
   bool FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
                          dvector<float> &result) final;
 

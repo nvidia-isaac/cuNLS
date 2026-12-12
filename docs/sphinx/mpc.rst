@@ -6,7 +6,11 @@ Model Predictive Control
 the dynamics factors (:doc:`dynamics`), the existing cost factors and the
 constraints (:doc:`constraints`), and runs them in closed loop. It is a thin
 builder: everything it creates is an ordinary ``pycunls.Problem`` solved
-by ``pycunls.AugmentedLagrangianMinimizer``, so any factor can be added
+by ``pycunls.AugmentedLagrangianMinimizer`` (``Horizon.build(method="al")``,
+the default) or ``pycunls.SequentialQuadraticMinimizer``
+(``Horizon.build(method="sqp")``: the dynamics and limits hold to the
+constraint tolerance without a penalty cap; ``real_time=(iterations,
+qp_iterations)`` then sets its per-step budget), so any factor can be added
 to it.
 
 ===============================================================================

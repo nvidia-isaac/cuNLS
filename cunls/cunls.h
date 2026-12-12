@@ -93,6 +93,7 @@
 #include "cunls/minimizer/minimizer.h"
 #include "cunls/minimizer/problem.h"
 #include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/sequential_quadratic_minimizer.h"
 #include "cunls/robustifier/arctan_loss_function_batch.h"
 #include "cunls/robustifier/cauchy_loss_function_batch.h"
 #include "cunls/robustifier/huber_loss_function_batch.h"

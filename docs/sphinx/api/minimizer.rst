@@ -437,6 +437,41 @@ unchanged.
   are used.
 - **Raises** ``ValueError`` unless ``0 < lambda_min <= lambda_max``.
 
+--------------------------------------------------------------------------------
+``pycunls.SequentialQuadraticMinimizer``
+--------------------------------------------------------------------------------
+
+Sequential quadratic programming for problems with constraint batches and
+bounded states (not a :ref:`Minimizer <py-minimizer-label>` subclass: a
+minimizer of its own, like ``AugmentedLagrangianMinimizer``). Theory, options
+and when to choose it: :ref:`sqp`.
+
+**Constructor**
+
+.. code-block:: python
+
+   minimizer = pycunls.SequentialQuadraticMinimizer(
+       options=pycunls.SequentialQuadraticMinimizerOptions())
+
+- **options** (``SequentialQuadraticMinimizerOptions``, optional) — the SQP
+  and interior-point settings and ``base_options`` (linear solver, Jacobian
+  mode, budget). **Raises** ``ValueError`` for options out of range, a
+  ``SchurComplement`` linear system or column scaling.
+
+**Methods**
+
+- ``minimize(stream, problem)`` → ``SequentialQuadraticMinimizerSummary``:
+  solves from the problem's states (bounded components clamped first); the
+  states hold the result and every constraint batch's multipliers the
+  solution's.
+- ``initialize(stream, problem)``: the structure setup alone (call it before
+  capturing a real-time ``minimize`` in a CUDA graph).
+- ``subproblem_status()`` (numpy int array of
+  ``SequentialQuadraticMinimizerStatus`` values) and
+  ``subproblem_violations()`` (numpy float array): per subproblem, after the
+  last call.
+- ``options`` (read-only).
+
 .. _py-ransac-label:
 
 --------------------------------------------------------------------------------
@@ -1142,6 +1177,39 @@ More robust than Gauss-Newton when the initial guess is far from the solution.
   :param ``options``: [in] LM options (damping, accept/reject thresholds, etc.).
 
   Throws ``std::invalid_argument`` unless ``0 < lambda_min <= lambda_max``.
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+:code:`SequentialQuadraticMinimizer`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Purpose:** Sequential quadratic programming over the constraint batches
+(:code:`ConstraintFactorBatchBase`, read through :code:`EvaluateConstraint`)
+and the box bounds of the states: per iteration a batched interior-point QP
+on the problem's own :code:`LinearSystem` (:code:`SetAddedTerm`,
+:code:`SolveAgain`), an :math:`\ell_1` merit line search and per-subproblem
+control on the device (header
+:code:`cunls/minimizer/sequential_quadratic_minimizer.h`). See :ref:`sqp`.
+
+.. cpp:function:: explicit SequentialQuadraticMinimizer(const SequentialQuadraticMinimizerOptions& options = SequentialQuadraticMinimizerOptions())
+
+  Throws ``std::invalid_argument`` for options out of range, a
+  ``SchurComplement`` linear system or column scaling.
+
+.. cpp:function:: SequentialQuadraticMinimizerSummary Minimize(cudaStream_t stream, Problem& problem)
+
+  Solves from the problem's states; synchronizes unless
+  ``base_options.real_time``. Throws ``std::invalid_argument`` for a
+  constraint batch with a robust loss or a capture that would synchronize.
+
+.. cpp:function:: void Initialize(cudaStream_t stream, const Problem& problem)
+
+  The structure setup of a first :code:`Minimize` (before a CUDA-graph capture).
+
+.. cpp:function:: const int* SubproblemStatus() const
+
+  Device array: the :code:`SequentialQuadraticMinimizerStatus` of every
+  subproblem in the last call (:code:`SubproblemViolations()`: its largest
+  violation).
 
 .. _ransac-classes-label:
 

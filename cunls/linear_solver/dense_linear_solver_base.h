@@ -87,6 +87,9 @@ class DenseLinearSolverBase : public SparseLinearSolver {
   bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
                          dvector<float> &result) final;
 
+  /** @brief SolveWithFactors() for the backends that keep their factors. */
+  bool SolveFactored(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &result) final;
+
  protected:
   /**
    * @brief Allocates the backend's working buffers for an `n x n` system.
@@ -115,6 +118,16 @@ class DenseLinearSolverBase : public SparseLinearSolver {
    */
   virtual bool FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
                                  dvector<float> &result) = 0;
+
+  /**
+   * @brief Solves against the factors the last FactorizeAndSolve() left in
+   * @ref dense_matrix_ (SolveFactored); false for backends that do not keep
+   * them (the default).
+   */
+  virtual bool SolveWithFactors(cudaStream_t /*stream*/, int /*n*/, const dvector<float> & /*rhs*/,
+                                dvector<float> & /*result*/) {
+    return false;
+  }
 
   /**
    * @brief Dense row-major copy of the coefficient matrix; `n * n` floats.

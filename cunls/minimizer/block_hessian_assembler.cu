@@ -116,9 +116,12 @@ __global__ void AssembleBlockHessianKernel(
   for (int i = lane; i < residual_dim * tangent_dim; i += kWarpSize) {
     s_jacobian[i] = j_src[i];
   }
-  const float *r_src = residuals + static_cast<size_t>(factor) * residual_dim;
-  for (int i = lane; i < residual_dim; i += kWarpSize) {
-    s_residual[i] = r_src[i];
+  // Without residuals only H is formed (BlockHessianAssembler::AssembleValues).
+  if (residuals != nullptr) {
+    const float *r_src = residuals + static_cast<size_t>(factor) * residual_dim;
+    for (int i = lane; i < residual_dim; i += kWarpSize) {
+      s_residual[i] = r_src[i];
+    }
   }
   const int *wo_src = write_offsets + static_cast<size_t>(factor) * num_blocks * num_blocks;
   for (int i = lane; i < num_blocks * num_blocks; i += kWarpSize) {
@@ -143,7 +146,7 @@ __global__ void AssembleBlockHessianKernel(
   __syncwarp();
 
   for (int p = lane; p < tangent_dim; p += kWarpSize) {
-    if (s_global_col[p] < 0) {
+    if (residuals == nullptr || s_global_col[p] < 0) {
       continue;
     }
     float acc = 0.f;
@@ -320,20 +323,31 @@ void BlockHessianAssembler::BuildPlans(const Problem &problem) {
 
 void BlockHessianAssembler::Assemble(cudaStream_t stream, const float *jacobian_values,
                                      const float *residuals, CSRSparseMatrix &hessian,
-                                     dvector<float> &rhs) {
+                                     dvector<float> &rhs, const std::vector<bool> *batches) {
   auto range = profiler_domain_.CreateDomainRange("Assemble");
   PrepareOutputs(stream, hessian.values, rhs);
   LaunchAssembly(stream, jacobian_values, residuals, hessian.row_offsets.data(),
-                 hessian.values.data(), rhs.data(), /*block_storage=*/false);
+                 hessian.values.data(), rhs.data(), /*block_storage=*/false, batches);
 }
 
 void BlockHessianAssembler::Assemble(cudaStream_t stream, const float *jacobian_values,
                                      const float *residuals, BSRSparseMatrix &hessian,
-                                     dvector<float> &rhs) {
+                                     dvector<float> &rhs, const std::vector<bool> *batches) {
   auto range = profiler_domain_.CreateDomainRange("Assemble");
   PrepareOutputs(stream, hessian.values, rhs);
   LaunchAssembly(stream, jacobian_values, residuals, hessian.row_offsets.data(),
-                 hessian.values.data(), rhs.data(), /*block_storage=*/true);
+                 hessian.values.data(), rhs.data(), /*block_storage=*/true, batches);
+}
+
+void BlockHessianAssembler::AssembleValues(cudaStream_t stream, const float *jacobian_values,
+                                           const std::vector<bool> &batches, const int *row_offsets,
+                                           float *values, size_t num_values, bool block_storage) {
+  auto range = profiler_domain_.CreateDomainRange("AssembleValues");
+  if (num_values > 0) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(values, 0, num_values * sizeof(float), stream));
+  }
+  LaunchAssembly(stream, jacobian_values, nullptr, row_offsets, values, nullptr, block_storage,
+                 &batches);
 }
 
 void BlockHessianAssembler::PrepareOutputs(cudaStream_t stream, dvector<float> &values,
@@ -345,16 +359,20 @@ void BlockHessianAssembler::PrepareOutputs(cudaStream_t stream, dvector<float> &
 
 void BlockHessianAssembler::LaunchAssembly(cudaStream_t stream, const float *jacobian_values,
                                            const float *residuals, const int *row_offsets,
-                                           float *hessian_values, float *rhs, bool block_storage) {
+                                           float *hessian_values, float *rhs, bool block_storage,
+                                           const std::vector<bool> *batches) {
   const int *factor_cols = structure_builder_.FactorCols().data();
   const int *write_offsets = structure_builder_.WriteOffsets().data();
 
   for (size_t i = 0; i < plans_.size(); ++i) {
     const BatchPlan &plan = plans_[i];
     const HessianBatchLayout &layout = plan.layout;
-    if (layout.num_factors == 0 || layout.tangent_dim == 0) {
+    if (layout.num_factors == 0 || layout.tangent_dim == 0 ||
+        (batches != nullptr && !(*batches)[i])) {
       continue;
     }
+    const float *batch_residuals =
+        residuals != nullptr ? residuals + layout.residual_offset : nullptr;
 
     size_t shared_bytes = 0;
     int warps = PickWarpsPerBlock(i, layout.residual_dim, layout.tangent_dim, layout.num_blocks,
@@ -365,16 +383,16 @@ void BlockHessianAssembler::LaunchAssembly(cudaStream_t stream, const float *jac
     if (block_storage) {
       AssembleBlockHessianKernel<true><<<grid, threads, shared_bytes, stream>>>(
           layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks,
-          block_size_, jacobian_values + layout.jacobian_offset, residuals + layout.residual_offset,
+          block_size_, jacobian_values + layout.jacobian_offset, batch_residuals,
           plan.block_of_col.data(), plan.offset_in_block.data(), plan.tile_of_col.data(),
           plan.sub_of_col.data(), plan.triangular_pairs.data(), factor_cols + layout.col_offset,
           write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
     } else {
       AssembleBlockHessianKernel<false><<<grid, threads, shared_bytes, stream>>>(
           layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks, 1,
-          jacobian_values + layout.jacobian_offset, residuals + layout.residual_offset,
-          plan.block_of_col.data(), plan.offset_in_block.data(), plan.tile_of_col.data(),
-          plan.sub_of_col.data(), plan.triangular_pairs.data(), factor_cols + layout.col_offset,
+          jacobian_values + layout.jacobian_offset, batch_residuals, plan.block_of_col.data(),
+          plan.offset_in_block.data(), plan.tile_of_col.data(), plan.sub_of_col.data(),
+          plan.triangular_pairs.data(), factor_cols + layout.col_offset,
           write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
     }
     THROW_ON_CUDA_ERROR(cudaGetLastError());

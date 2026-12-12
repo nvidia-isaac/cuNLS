@@ -3,6 +3,7 @@ add_library(cunls_minimizer OBJECT
   bsr_matrix.cu
   augmented_lagrangian_minimizer.cu
   hessian_structure.cu
+  interior_point_qp.cu
   device_reduction.cu
   gauss_newton_minimizer.cu
   levenberg_marquardt_minimizer.cu
@@ -25,5 +26,6 @@ add_library(cunls_minimizer OBJECT
   ransac/slot_set.cpp
   residual_batch.cu
   schur_system.cu
+  sequential_quadratic_minimizer.cu
   sparse_matrix.cu
 )

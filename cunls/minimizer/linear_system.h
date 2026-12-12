@@ -113,9 +113,39 @@ class LinearSystem {
    *        Kept by pointer: must stay unchanged until the next Assemble().
    * @param residuals Residuals, laid out the same way; kept like `jacobians`.
    * @param[out] rhs b, one entry per free tangent column (unscaled, unmasked).
+   * @param batches Residual batches to include (`(*batches)[i]` for batch i),
+   *        or nullptr for all; the others contribute nothing to H and b
+   *        (SequentialQuadraticMinimizer assembles its objective without the
+   *        constraint batches). Only the assembled normal equations accept a
+   *        subset; SchurSystem throws std::invalid_argument.
    */
   virtual void Assemble(cudaStream_t stream, const Problem &problem, const float *jacobians,
-                        const float *residuals, dvector<float> &rhs) = 0;
+                        const float *residuals, dvector<float> &rhs,
+                        const std::vector<bool> *batches = nullptr) = 0;
+
+  /**
+   * @brief Declares an added term C = Σ JᵀJ over the residual batches with
+   * `batches[i]` true, from `jacobians` (laid out as in Assemble()): until
+   * ClearModifications(), Solve() works on S (H + C) S + diag(a) (masked). H
+   * itself is unchanged, so another call replaces C without a new Assemble()
+   * (SequentialQuadraticMinimizer: its constraint rows weighted by the
+   * interior point, once per interior-point iteration, on the objective's H
+   * assembled once per SQP iteration). Assembled immediately; `jacobians` is
+   * not kept.
+   *
+   * @throws std::logic_error from linear systems without the assembled H (SchurSystem).
+   */
+  virtual void SetAddedTerm(cudaStream_t stream, const float *jacobians,
+                            const std::vector<bool> &batches);
+
+  /**
+   * @brief y = H x with the H of the last Assemble() (undamped, unscaled, without
+   * the added term).
+   *
+   * @throws std::logic_error from linear systems without the assembled H (SchurSystem).
+   */
+  virtual void MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
+                               dvector<float> &y) const;
 
   /** @brief diag(H), unscaled and undamped, one entry per column. */
   virtual void ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const = 0;
@@ -143,6 +173,17 @@ class LinearSystem {
    * @return false on a solver failure.
    */
   virtual bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) = 0;
+
+  /**
+   * @brief Solve() for another right-hand side of the same system (no
+   * Assemble() or modification since the last Solve()), reusing its
+   * factorization where the solver keeps one
+   * (SparseLinearSolver::SolveFactored); otherwise a full Solve(), with the
+   * same result. The default is Solve().
+   */
+  virtual bool SolveAgain(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) {
+    return Solve(stream, rhs, step);
+  }
 
   /**
    * @brief out[p] = δᵀ H δ over the rows of subproblem p, with the undamped,
@@ -187,11 +228,12 @@ class LinearSystem {
    * (SparseLinearSolver::SetRowActivity) and may ignore it otherwise.
    */
   void SetRowActivity(const dvector<int> *row_active) { row_active_ = row_active; }
-  /** @brief Clears the column scale, damping and mask (a new linearization). */
+  /** @brief Clears the column scale, damping, mask and added term (a new linearization). */
   void ClearModifications() {
     column_scale_ = nullptr;
     damping_ = nullptr;
     mask_ = nullptr;
+    added_term_ = false;
   }
 
   /** @brief diag(S H S): the diagonal of the scaled, undamped system. */
@@ -206,12 +248,17 @@ class LinearSystem {
   const dvector<float> *Mask() const { return mask_; }
   /** @brief The declared row activity (SetRowActivity()); nullptr: every row is needed. */
   const dvector<int> *RowActivity() const { return row_active_; }
+  /** @brief Whether SetAddedTerm() declared a term since the last ClearModifications(). */
+  bool HasAddedTerm() const { return added_term_; }
+  /** @brief Marks the added term as declared (implementations of SetAddedTerm()). */
+  void MarkAddedTerm() { added_term_ = true; }
 
  private:
   const dvector<float> *column_scale_ = nullptr;  ///< See SetColumnScale().
   const dvector<float> *damping_ = nullptr;       ///< See SetDamping().
   const dvector<float> *mask_ = nullptr;          ///< See SetMask().
   const dvector<int> *row_active_ = nullptr;      ///< See SetRowActivity().
+  bool added_term_ = false;                       ///< See SetAddedTerm().
 };
 
 }  // namespace cunls

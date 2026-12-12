@@ -21,7 +21,8 @@ dynamics factors of a :class:`Model`, cost factors (existing priors,
 betweens, weights), constraint wrappers and the subproblem partition (one
 subproblem per trajectory). Everything it builds is an ordinary
 :class:`pycunls.Problem`; :meth:`Horizon.build` returns a :class:`Controller`
-that solves it with :class:`pycunls.AugmentedLagrangianMinimizer` and runs the
+that solves it with :class:`pycunls.AugmentedLagrangianMinimizer` (or, with
+``method="sqp"``, :class:`pycunls.SequentialQuadraticMinimizer`) and runs the
 receding horizon (:meth:`Controller.step`: shift, set the measured state,
 solve, return the first control).
 
@@ -466,9 +467,15 @@ class Horizon:
 
     # --- build -------------------------------------------------------------------------
 
-    def build(self, options: Optional[pycunls.AugmentedLagrangianMinimizerOptions] = None,
-              real_time: Optional[Tuple[int, int]] = None):
+    def build(self, options=None, real_time: Optional[Tuple[int, int]] = None,
+              method: str = "al"):
         """Assemble the problem and return a :class:`Controller`.
+
+        ``method``: ``"al"`` (default) solves with
+        :class:`pycunls.AugmentedLagrangianMinimizer`, ``"sqp"`` with
+        :class:`pycunls.SequentialQuadraticMinimizer` (the dynamics and limits
+        hold to its constraint tolerance without growing penalties). ``options``,
+        when given, must be the options class of the method.
 
         ``options`` default to the block-tridiagonal linear solver (the problem
         declares its stages), a state tolerance of 1e-5, a warm start, structure
@@ -482,8 +489,18 @@ class Horizon:
         (``base_options.real_time`` of :class:`pycunls.AugmentedLagrangianMinimizerOptions`), with
         the penalty capped at :data:`REAL_TIME_MAX_PENALTY`. The warm start
         carries the solution and the multipliers forward, so the iterations of
-        consecutive steps add up, as in real-time iteration schemes.
+        consecutive steps add up, as in real-time iteration schemes. With
+        ``method="sqp"``, ``real_time=(iterations, qp_iterations)``: that many
+        SQP iterations of that many interior-point iterations each.
         """
+        if method not in ("al", "sqp"):
+            raise ValueError(f"Horizon.build: method must be 'al' or 'sqp' (got {method!r})")
+        options_class = (pycunls.SequentialQuadraticMinimizerOptions if method == "sqp" else
+                         pycunls.AugmentedLagrangianMinimizerOptions)
+        if options is not None and not isinstance(options, options_class):
+            raise ValueError(f"Horizon.build: method={method!r} takes a "
+                             f"{options_class.__name__} (got a {type(options).__name__}). Fix: "
+                             "pass the options of the method, or the method of the options.")
         problem = pycunls.Problem()
         problem.add_state_batch(self.pose_states)
         for name, _ in self.model.vectors:
@@ -503,7 +520,13 @@ class Horizon:
         stages.append(to_device(np.tile(np.arange(N, dtype=np.int32), B)))
         self._keep += stages
         problem.set_state_stages(stages)
-        if options is None:
+        if options is None and method == "sqp":
+            options = pycunls.SequentialQuadraticMinimizerOptions()
+            options.base_options.sparse_linear_solver_type = (
+                pycunls.SparseLinearSolverType.BlockTridiagonal)
+            options.base_options.state_tolerance = 1e-5
+            options.base_options.reuse_structure = True
+        elif options is None:
             options = pycunls.AugmentedLagrangianMinimizerOptions()
             options.base_options.sparse_linear_solver_type = (
                 pycunls.SparseLinearSolverType.BlockTridiagonal)
@@ -534,7 +557,9 @@ class Controller:
 
     def __init__(self, horizon: Horizon, problem, options, real_time=None):
         self.horizon, self.problem = horizon, problem
-        self.solver = pycunls.AugmentedLagrangianMinimizer(options)
+        self._sqp = isinstance(options, pycunls.SequentialQuadraticMinimizerOptions)
+        self.solver = (pycunls.SequentialQuadraticMinimizer(options) if self._sqp else
+                       pycunls.AugmentedLagrangianMinimizer(options))
         self.summary = None
         self._started = False
         self._real_time = real_time
@@ -555,7 +580,17 @@ class Controller:
         warp_stream(stream).wait_stream(device_stream)
         self.summary = self.solver.minimize(stream, self.problem)
         device_stream.wait_stream(warp_stream(stream))  # later writes and reads wait for the solve
-        if self._real_time is not None and not self.solver.options.base_options.real_time:
+        if (self._real_time is not None and self._sqp and
+                not self.solver.options.base_options.real_time):
+            iterations, qp_iterations = self._real_time
+            o = self.solver.options
+            o.base_options.real_time = True
+            o.base_options.max_num_iterations = int(iterations)
+            o.base_options.max_line_search_steps = 2
+            o.base_options.reuse_structure = True
+            o.qp_iterations = int(qp_iterations)
+            self.solver = pycunls.SequentialQuadraticMinimizer(o)
+        elif self._real_time is not None and not self.solver.options.base_options.real_time:
             outer, inner = self._real_time
             o = self.solver.options
             o.base_options.real_time = True

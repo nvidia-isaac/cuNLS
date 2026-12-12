@@ -109,6 +109,10 @@ class cuDSSLinearSolver : public SparseLinearSolver {
   void ClearMatrixStorage(cudaStream_t) final {}
 
   /** @brief Solve() with the pattern of Initialize() and the values in MatrixStorage(). */
+  /** @brief The solve phase alone, with the factors of the last SolveStoredMatrix(). */
+  bool SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
+                     dvector<float> &result) override;
+
   bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
                          dvector<float> &result) final;
 

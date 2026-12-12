@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -128,10 +129,19 @@ class NumericDiffJacobianBuilder {
    * Jacobian output region (same layout `FactorBatch::Evaluate` would have
    * written).
    * @param options Finite-difference method and step size.
+   * @param evaluate The function to differentiate, residual-only, with
+   *        FactorBatch::Evaluate's layout and item contract (out, state
+   *        pointers, stream; returns false on failure), or empty for the
+   *        batch's own FactorBatch::Evaluate. SequentialQuadraticMinimizer
+   *        passes ConstraintFactorBatchBase::EvaluateConstraint, so that its
+   *        numeric constraint Jacobians are those of the scaled rows s·c;
+   *        `baseline_residuals` must then be values of the same function.
    */
-  void Compute(cudaStream_t stream, const Problem &problem, size_t residual_batch_index,
-               const MinimizerState &minimizer_state, const float *baseline_residuals,
-               float *jacobian_out, const NumericDiffOptions &options);
+  void Compute(
+      cudaStream_t stream, const Problem &problem, size_t residual_batch_index,
+      const MinimizerState &minimizer_state, const float *baseline_residuals, float *jacobian_out,
+      const NumericDiffOptions &options,
+      const std::function<bool(float *, float const *const *, cudaStream_t)> &evaluate = {});
 
  private:
   /** @brief Per-residual-batch structural perturbation plan (host-only). */

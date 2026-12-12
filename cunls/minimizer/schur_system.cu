@@ -1849,7 +1849,14 @@ void SchurSystem::AllocateNumericBuffers(cudaStream_t stream, const SetupScratch
 }
 
 void SchurSystem::Assemble(cudaStream_t stream, const Problem &, const float *jacobians,
-                           const float *residuals, dvector<float> &rhs) {
+                           const float *residuals, dvector<float> &rhs,
+                           const std::vector<bool> *batches) {
+  if (batches != nullptr) {
+    throw std::invalid_argument(
+        "SchurSystem::Assemble: a subset of the residual batches was given (got a batch mask, "
+        "expected nullptr): the Schur complement assembles every batch. Fix: use "
+        "LinearSystemType::Assembled.");
+  }
   jacobians_ = jacobians;
   rhs.resize(num_cols_);
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(rhs.data(), 0, rhs.size() * sizeof(float), stream));

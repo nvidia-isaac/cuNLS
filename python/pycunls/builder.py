@@ -60,6 +60,44 @@ _LM_OPTIONS = ("initial_lambda", "relative_reduction_tolerance", "lambda_upscale
 _AL_OPTIONS = ("constraint_tolerance", "max_outer_iterations", "inner_iterations",
                "initial_penalty", "penalty_increase", "max_penalty", "violation_decrease",
                "max_bound_refinements")
+_SQP_OPTIONS = ("constraint_tolerance", "qp_iterations", "qp_tolerance", "elastic_penalty",
+                "max_elastic_penalty", "regularization", "relative_decrease_tolerance",
+                "qp_warm_start", "initial_damping")
+_METHODS = ("lm", "gn", "al", "sqp")
+
+
+def _method_options(method: str, constrained: bool) -> tuple:
+    """The option names (besides MinimizerOptions') that ``method`` takes."""
+    if method == "gn":
+        return ()
+    if method == "sqp":
+        return _SQP_OPTIONS
+    if method == "al" or constrained:
+        return _LM_OPTIONS + _AL_OPTIONS
+    return _LM_OPTIONS
+
+
+def _check_options(method: str, constrained: bool, options: dict, caller: str) -> None:
+    """Raises ValueError for an unknown method, an unknown option name, or an option of another
+    method (named with the methods it belongs to)."""
+    if method not in _METHODS:
+        raise ValueError(f"{caller}: method must be one of {', '.join(map(repr, _METHODS))} "
+                         f"(got {method!r})")
+    valid = _MINIMIZER_OPTIONS + _LM_OPTIONS + _AL_OPTIONS + _SQP_OPTIONS
+    unknown = sorted(set(options) - set(valid))
+    if unknown:
+        raise ValueError(f"{caller}: unknown option(s) {unknown}; valid: "
+                         f"{', '.join(dict.fromkeys(valid))}")
+    allowed = set(_MINIMIZER_OPTIONS + _method_options(method, constrained))
+    foreign = sorted(set(options) - allowed)
+    if foreign:
+        owners = {k: [m for m in _METHODS if k in _method_options(m, True)] for k in foreign}
+        detail = ", ".join(f"{k} ({'/'.join(v)})" for k, v in owners.items())
+        if method == "lm" and not constrained and set(foreign) <= set(_AL_OPTIONS):
+            raise ValueError(f"{caller}: augmented Lagrangian options given for a problem "
+                             f"without bounds or constraint factors: {detail}")
+        raise ValueError(f"{caller}: option(s) {detail} do not apply to method={method!r}. Fix: "
+                         "drop them, or choose the method they belong to.")
 
 
 def _resolve(cls_or_name, base, kind: str):
@@ -344,18 +382,26 @@ class ProblemBuilder:
         """Solves the problem; the states are updated in place.
 
         Args:
-            method: ``"lm"`` (Levenberg-Marquardt, default) or ``"gn"`` (Gauss-Newton). With box
-                bounds (``add_states(..., bounds=...)``) or constraint factor batches,
-                Levenberg-Marquardt runs inside the augmented Lagrangian minimizer ("gn" raises),
-                and ``max_num_iterations`` caps its full inner solves.
+            method: ``"lm"`` (Levenberg-Marquardt, default), ``"gn"`` (Gauss-Newton), ``"al"``
+                (:class:`pycunls.AugmentedLagrangianMinimizer`) or ``"sqp"``
+                (:class:`pycunls.SequentialQuadraticMinimizer`). With box bounds
+                (``add_states(..., bounds=...)``) or constraint factor batches, ``"lm"`` is
+                ``"al"`` (Levenberg-Marquardt inside the augmented Lagrangian; ``"gn"``
+                raises), and ``max_num_iterations`` caps its full inner solves; ``"sqp"``
+                enforces them by sequential quadratic programming (tight tolerances, many
+                active constraints; ``max_num_iterations`` counts SQP iterations). Both also
+                solve problems without constraints.
             validate: Run :func:`pycunls.diagnose` before the first solve (and again after
                 add_states / add_factors): errors raise
                 ``ValueError`` (with the fix), warnings (e.g. a gauge freedom) warn.
             **options: Solver options by name: ``max_num_iterations``, ``state_tolerance``,
                 ``cost_tolerance``, ``sparse_linear_solver_type``, ``linear_system``, ... (the
                 fields of :class:`pycunls.MinimizerOptions`), Levenberg-Marquardt fields
-                (``initial_lambda``, ...) and augmented Lagrangian fields
-                (``constraint_tolerance``, ...). An unknown name raises with the valid ones.
+                (``initial_lambda``, ...), augmented Lagrangian fields
+                (``constraint_tolerance``, ``max_outer_iterations``, ...) and SQP fields
+                (``constraint_tolerance``, ``qp_iterations``, ``elastic_penalty``, ...). An
+                unknown name raises with the valid ones; a field of another method raises with
+                the method it belongs to.
                 Repeated solves with the same method and options reuse the minimizer and its
                 structure setup (new measurements or initial values are fine; ``add_states`` /
                 ``add_factors`` start over); ``reuse_structure=False`` forces a fresh setup.
@@ -373,20 +419,10 @@ class ProblemBuilder:
                                  "\n".join(str(i) for i in errors))
             for issue in issues:
                 warnings.warn(issue.message, stacklevel=2)
-        valid = _MINIMIZER_OPTIONS + _LM_OPTIONS + _AL_OPTIONS
-        unknown = sorted(set(options) - set(valid))
-        if unknown:
-            raise ValueError(f"unknown option(s) {unknown}; valid: {', '.join(valid)}")
-        if method not in ("lm", "gn"):
-            raise ValueError(f"method must be 'lm' or 'gn', got {method!r}")
-        if method == "gn" and any(k in options for k in _LM_OPTIONS):
-            raise ValueError("Levenberg-Marquardt options given with method='gn'")
         constrained = (any(getattr(h.batch, "has_bounds", False) for h in self.state_handles) or
                        any(isinstance(f.batch, _core.ConstraintFactorBatchBase)
                            for f in self.factor_handles))
-        if not constrained and any(k in options for k in _AL_OPTIONS):
-            raise ValueError("augmented Lagrangian options given for a problem without "
-                             "bounds or constraint factors")
+        _check_options(method, constrained, options, "ProblemBuilder.solve")
         reuse = options.pop("reuse_structure", None)
         key = (method, constrained, tuple(sorted((k, repr(v)) for k, v in options.items())))
         if self._solver is None or self._solver[0] != key or reuse is False:
@@ -402,13 +438,28 @@ class ProblemBuilder:
 
 
 def make_solver(method: str, constrained: bool, options: dict, caller: str):
-    """The solver for ``method`` ("lm" or "gn") and the solver ``options`` by name (as
-    :meth:`ProblemBuilder.solve` takes them): a ``constrained`` problem (bounds or constraint
-    factors) gets an :class:`pycunls.AugmentedLagrangianMinimizer`, whose ``max_num_iterations``
-    caps its full inner solves. ``caller`` names the API in errors."""
-    if constrained and method != "lm":
-        raise ValueError(f"{caller}: bounds and constraints are solved with Levenberg-Marquardt "
-                         f"(got method={method!r}, expected 'lm'). Fix: drop method={method!r}.")
+    """The solver for ``method`` ("lm", "gn", "al" or "sqp") and the solver ``options`` by name
+    (as :meth:`ProblemBuilder.solve` takes them): "al", and "lm" on a ``constrained`` problem
+    (bounds or constraint factors), get an :class:`pycunls.AugmentedLagrangianMinimizer`, whose
+    ``max_num_iterations`` caps its full inner solves; "sqp" a
+    :class:`pycunls.SequentialQuadraticMinimizer`. ``caller`` names the API in errors."""
+    _check_options(method, constrained, options, caller)
+    if constrained and method == "gn":
+        raise ValueError(f"{caller}: bounds and constraints need a constrained method (got "
+                         "method='gn', expected 'lm', 'al' or 'sqp'). Fix: use method='sqp' or "
+                         "method='al'.")
+    if method == "sqp":
+        sqp_options = _core.SequentialQuadraticMinimizerOptions()
+        for key in _MINIMIZER_OPTIONS:
+            if key in options:
+                setattr(sqp_options.base_options, key, options[key])
+        sqp_options.base_options.reuse_structure = True
+        for key in _SQP_OPTIONS:
+            if key in options:
+                setattr(sqp_options, key, options[key])
+        return _core.SequentialQuadraticMinimizer(sqp_options)
+    if method == "al":
+        constrained = True
     if constrained:
         solver_options = _core.AugmentedLagrangianMinimizerOptions()
     elif method == "lm":

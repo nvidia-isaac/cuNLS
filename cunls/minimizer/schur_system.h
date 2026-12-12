@@ -134,8 +134,10 @@ class SchurSystem : public LinearSystem {
   const int *EvaluationOrder(size_t batch) const override;
 
   /** @brief rhs = -Jᵀr, diag(H) and the landmark blocks D, one pass over the factors. */
+  /** @copydoc LinearSystem::Assemble; `batches` must be nullptr (throws otherwise). */
   void Assemble(cudaStream_t stream, const Problem &problem, const float *jacobians,
-                const float *residuals, dvector<float> &rhs) override;
+                const float *residuals, dvector<float> &rhs,
+                const std::vector<bool> *batches = nullptr) override;
 
   void ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const override;
 

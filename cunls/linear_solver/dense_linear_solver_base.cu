@@ -157,4 +157,15 @@ bool DenseLinearSolverBase::SolveStoredMatrix(cudaStream_t stream, const dvector
   return FactorizeAndSolve(stream, static_cast<int>(num_rows), rhs, result);
 }
 
+bool DenseLinearSolverBase::SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
+                                          dvector<float> &result) {
+  const size_t num_rows = rhs.size();
+  if (num_rows * num_rows != dense_matrix_.size() || result.size() != num_rows) {
+    LogError("Dense solver: rhs / result size does not match the system it was initialized for");
+    return false;
+  }
+  if (num_rows == 0) return true;
+  return SolveWithFactors(stream, static_cast<int>(num_rows), rhs, result);
+}
+
 }  // namespace cunls

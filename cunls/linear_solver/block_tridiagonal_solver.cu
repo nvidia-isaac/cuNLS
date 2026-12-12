@@ -293,7 +293,95 @@ __global__ void __launch_bounds__(kWarp *kWarps)
   }
 }
 
+/**
+ * The two substitutions alone, with the factors block_tridiagonal_kernel left
+ * (L_k over D_k, W_{k+1} over C_k; padding rows are identity rows): one warp
+ * per subproblem, lane i owns row i, L and W read from global memory.
+ *
+ *   y_k = L_k⁻¹ (b_k - W_kᵀ y_{k-1}),   x_k = L_k⁻ᵀ (y_k - W_{k+1} x_{k+1})
+ */
+template <int M>
+__global__ void block_tridiagonal_solve_kernel(int num_problems, int num_stages,
+                                               const float *__restrict__ blocks, size_t c_offset,
+                                               float *__restrict__ vectors) {
+  constexpr int MM = M * M;
+  constexpr unsigned kFull = 0xffffffffu;
+  const int p =
+      static_cast<int>((blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x) / kWarp);
+  if (p >= num_problems) {
+    return;  // the whole warp
+  }
+  const int lane = threadIdx.x % kWarp;
+  const int row = lane < M ? lane : 0;
+  const int K = num_stages;
+  const float *D = blocks + static_cast<size_t>(p) * K * MM;
+  const float *C = blocks + c_offset + static_cast<size_t>(p) * K * MM;
+  float *b = vectors + static_cast<size_t>(p) * K * M;
+  float y = 0.f;
+  for (int k = 0; k < K; ++k) {
+    const float *L = D + static_cast<size_t>(k) * MM;
+    float t = lane < M ? b[k * M + lane] : 0.f;
+    if (k > 0) {
+      const float *W = C + static_cast<size_t>(k - 1) * MM;  // W_k
+#pragma unroll
+      for (int r = 0; r < M; ++r) {
+        t -= W[r * M + row] * __shfl_sync(kFull, y, r);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < M; ++j) {
+      const float yj = __shfl_sync(kFull, t, j) / L[j * M + j];
+      if (lane == j) {
+        y = yj;
+      }
+      if (lane > j) {
+        t -= L[row * M + j] * yj;
+      }
+    }
+    if (lane < M) {
+      b[k * M + lane] = y;
+    }
+  }
+  float x_next = 0.f;
+  for (int k = K - 1; k >= 0; --k) {
+    const float *L = D + static_cast<size_t>(k) * MM;
+    float t = lane < M ? b[k * M + lane] : 0.f;
+    if (k + 1 < K) {
+      const float *Wn = C + static_cast<size_t>(k) * MM;  // W_{k+1}
+#pragma unroll
+      for (int c = 0; c < M; ++c) {
+        t -= Wn[row * M + c] * __shfl_sync(kFull, x_next, c);
+      }
+    }
+    float x = 0.f;
+#pragma unroll
+    for (int j = M - 1; j >= 0; --j) {
+      const float xj = __shfl_sync(kFull, t, j) / L[j * M + j];
+      if (lane == j) {
+        x = xj;
+      }
+      if (lane < j) {
+        t -= L[j * M + row] * xj;
+      }
+    }
+    if (lane < M) {
+      b[k * M + lane] = x;
+    }
+    x_next = x;
+  }
+}
+
 using KernelPtr = void (*)(int, int, const int *, float *, size_t, float *, int *);
+using SolveKernelPtr = void (*)(int, int, const float *, size_t, float *);
+
+template <int... Ms>
+constexpr std::array<SolveKernelPtr, sizeof...(Ms)> MakeSolveKernelTable(
+    std::integer_sequence<int, Ms...>) {
+  return {&block_tridiagonal_solve_kernel<Ms + 1>...};
+}
+
+/// block_tridiagonal_solve_kernel<M> for M = 1..32, indexed by M - 1.
+constexpr auto kSolveKernels = MakeSolveKernelTable(std::make_integer_sequence<int, 32>{});
 
 template <int... Ms>
 constexpr std::array<KernelPtr, sizeof...(Ms)> MakeKernelTable(std::integer_sequence<int, Ms...>) {
@@ -448,6 +536,26 @@ void BlockTridiagonalSolver::ClearMatrixStorage(cudaStream_t stream) {
   // The C blocks are read only with several stages.
   const size_t used = num_stages_ > 1 ? blocks_.size() : blocks_.size() / 2;
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(blocks_.data(), 0, used * sizeof(float), stream));
+}
+
+bool BlockTridiagonalSolver::SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
+                                           dvector<float> &result) {
+  if (rhs.size() != num_rows_ || result.size() != num_rows_) {
+    return Fail("rhs / result size does not match the system the solver was initialized for");
+  }
+  if (num_rows_ == 0) return true;
+  const size_t c_offset = blocks_.size() / 2;
+  THROW_ON_CUDA_ERROR(cudaMemsetAsync(vectors_.data(), 0, vectors_.size() * sizeof(float), stream));
+  gather_rhs_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(rhs.data(), row_slot_.data(),
+                                                                num_rows_, vectors_.data());
+  constexpr int kSolveWarps = 4;
+  const unsigned grid = static_cast<unsigned>((num_problems_ + kSolveWarps - 1) / kSolveWarps);
+  kSolveKernels[stage_size_ - 1]<<<grid, kWarp * kSolveWarps, 0, stream>>>(
+      static_cast<int>(num_problems_), num_stages_, blocks_.data(), c_offset, vectors_.data());
+  scatter_solution_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(
+      vectors_.data(), row_slot_.data(), num_rows_, result.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  return true;
 }
 
 bool BlockTridiagonalSolver::SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,

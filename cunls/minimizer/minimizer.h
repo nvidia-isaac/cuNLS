@@ -483,10 +483,16 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
  * rhs = -Jᵀr, then S H S z = S b with column scaling. Requires SetUpStructure
  * for the same problem. Internal; tests use it to assemble systems in
  * isolation.
+ *
+ * @param batches Residual batches to evaluate and assemble (`(*batches)[i]`
+ *        for batch i), or nullptr for all. The others are not evaluated (their
+ *        residual and Jacobian slots keep their contents) and contribute
+ *        nothing: SequentialQuadraticMinimizer builds its objective without
+ *        its constraint batches, which it evaluates itself.
  */
 void BuildSystem(cudaStream_t stream, const Problem &problem, const MinimizerState &state,
                  const MinimizerOptions &options, MinimizerSystem &system,
-                 MinimizerScratch &scratch);
+                 MinimizerScratch &scratch, const std::vector<bool> *batches = nullptr);
 
 }  // namespace internal
 

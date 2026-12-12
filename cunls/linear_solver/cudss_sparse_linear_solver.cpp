@@ -120,6 +120,33 @@ bool cuDSSLinearSolver::SolveStoredMatrix(cudaStream_t stream, const dvector<flo
   return SolveWithValues(stream, *pattern_, values_.data(), rhs, result);
 }
 
+bool cuDSSLinearSolver::SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
+                                      dvector<float> &result) {
+  if (pattern_ == nullptr) {
+    LogError("cuDSSLinearSolver::SolveFactored: not initialized. Fix: call Initialize().");
+    return false;
+  }
+  if (pattern_->NumRows() != rhs.size() || pattern_->NumRows() != result.size()) {
+    LogError("cuDSSLinearSolver::SolveFactored: rhs / result size does not match the system");
+    return false;
+  }
+  if (rhs.size() == 0) {
+    return true;
+  }
+  auto dss_handle = static_cast<cudssHandle_t>(Handle(stream));
+  auto cudss_data = reinterpret_cast<cudssData_t>(cudss_data_.GetData(dss_handle));
+  cuDSSDescription m_desc(*pattern_, values_.data());
+  cuDSSDescription rhs_desc(rhs);
+  cuDSSDescription result_desc(result);
+  cudssConfig_t cfg = reinterpret_cast<cudssConfig_t>(cudss_config_.GetData());
+  THROW_ON_CUDSS_ERROR(
+      GetCudssApi().Execute(dss_handle, CUDSS_PHASE_SOLVE, cfg, cudss_data,
+                            reinterpret_cast<cudssMatrix_t>(m_desc.GetDescription()),
+                            reinterpret_cast<cudssMatrix_t>(result_desc.GetDescription()),
+                            reinterpret_cast<cudssMatrix_t>(rhs_desc.GetDescription())));
+  return true;
+}
+
 bool cuDSSLinearSolver::SolveWithValues(cudaStream_t stream, const CSRSparseMatrix &spd_matrix,
                                         const float *values, const dvector<float> &rhs,
                                         dvector<float> &result) {

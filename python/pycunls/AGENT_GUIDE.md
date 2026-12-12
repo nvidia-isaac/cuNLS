@@ -17,8 +17,8 @@ the environment. Every class and function also documents itself: `help(pycunls.X
 | a fit that lands in a wrong local minimum (frequencies, phases) | `fit(..., bounds=..., starts=64)` | same |
 | poses / points / velocities linked by built-in factors (pose graph, bundle adjustment, ICP, PnP) | `pycunls.ProblemBuilder` or the one-call `pycunls.solve` | below |
 | gross outliers in geometric matches (PnP, registration) | `RansacLevenbergMarquardtMinimizer` | `python/examples/ransac_pnp.py` |
-| hard constraints, MPC | `AugmentedLagrangianMinimizer`, `pycunls.mpc` | `python/examples/supermarket_drones.py` |
-| a robot (URDF or joint arrays): inverse kinematics with hard joint limits | `ArticulationTopology` (`pycunls.articulation.topology_from_urdf`, or `topology_from_joint_arrays` for one articulation of a simulator scene's joint arrays), `ArticulationStateBatch`, `LinkPoseFactorBatch` + `AugmentedLagrangianMinimizer` | `python/tests/test_articulation.py`, `docs/sphinx/articulations.rst` |
+| hard constraints, MPC | `SequentialQuadraticMinimizer` (tight tolerances, many active constraints) or `AugmentedLagrangianMinimizer` (loose tolerances, cheap iterations); `pycunls.mpc` (`build(method="sqp")`); `ProblemBuilder.solve(method="sqp" / "al")` | `python/examples/constrained_ik.py`, `python/examples/supermarket_drones.py` |
+| a robot (URDF or joint arrays): inverse kinematics with hard joint limits | `ArticulationTopology` (`pycunls.articulation.topology_from_urdf`, or `topology_from_joint_arrays` for one articulation of a simulator scene's joint arrays), `ArticulationStateBatch`, `LinkPoseFactorBatch` + `SequentialQuadraticMinimizer` (or `AugmentedLagrangianMinimizer`) | `python/tests/test_articulation.py`, `docs/sphinx/articulations.rst` |
 | a robot objective of your own (look-at, stay above a table, clearance, a frame relative to an object pose) | an existing factor on a link frame view through `LinkFrameFactorBatch` (`FrameView.Pose`: SE3 factors; `Position`: vector factors such as `HalfspaceFactorBatch3`; `Orientation`: SO3 factors), or your own: `pycunls.warp.WarpFunctionFactorBatch` (a residual function of poses, rotations and vectors; autodiff Jacobian) or a `WarpFactorBatch` (analytic) | `python/examples/robot_custom_objective.py`, `docs/sphinx/articulations.rst` |
 | a robot with closed loops or mimic joints | the same, plus `pycunls.articulation.loop_closure(...)` constraints / `MimicJointFactorBatch` wrapped in `ConstraintFactorBatch(..., ConstraintKind.Equality)` | `docs/sphinx/articulations.rst` |
 | a residual no built-in factor computes, inside a larger graph | a Warp factor (`pycunls.warp.WarpFactorBatch`) | `python/examples/custom_warp_factor.py` |
@@ -88,6 +88,14 @@ Options go by name: `pb.solve(max_num_iterations=100, cost_tolerance=1e-10)`.
   (any `__cuda_array_interface__` array such as PyTorch or CuPy works too) or int device
   pointers. `fit` and `ProblemBuilder` convert NumPy for you. Read results back with
   `a.numpy()`; write into a bound buffer with `a.assign(np_array)`.
+- **Constraints: SQP or the augmented Lagrangian.** Constraint batches
+  (`ConstraintFactorBatch(batch, ConstraintKind.Equality / Inequality)`, `BoundFactorBatchN`) and
+  bounds (`set_bounds`, joint limits) need `SequentialQuadraticMinimizer` or
+  `AugmentedLagrangianMinimizer`; GN / LM / RANSAC reject them. SQP holds the constraints to
+  `constraint_tolerance` (1e-4) in float32 and suits many active rows; the AL is cheaper per
+  iteration and fine for loose tolerances. Neither is chosen for you: pass `method=` or build
+  the minimizer. A constraint batch has no robust loss; scale its rows (`scale=`) so 1e-4 means
+  the same in every batch.
 - **Streams.** Warp work (uploads, `assign`, kernels) runs on Warp's current stream. Every
   `stream=` argument of pycunls accepts a `wp.Stream` (or any `__cuda_stream__` object, or a
   `CudaStream`), so the simplest order is to solve on Warp's stream itself:
@@ -128,7 +136,7 @@ Options go by name: `pb.solve(max_num_iterations=100, cost_tolerance=1e-10)`.
   `ArticulationStateBatch.set_joint_q`, read it with `get_joint_q` (both take a `stride` for
   instances inside a larger array); `get_link_transforms` gives every link's world pose
   (position, quaternion x, y, z, w). Joint limits are hard bounds
-  (solve with `AugmentedLagrangianMinimizer`). Loop-closing joints are not tree joints: add them
+  (solve with `SequentialQuadraticMinimizer` or `AugmentedLagrangianMinimizer`). Loop-closing joints are not tree joints: add them
   as the equality constraints `pycunls.articulation.loop_closure` returns.
 - **Warp factor kernels.** For poses, rotations and vectors prefer
   `pycunls.warp.WarpFunctionFactorBatch` (a residual `@wp.func`, no kernel). A kernel factor is
@@ -166,7 +174,9 @@ Options go by name: `pb.solve(max_num_iterations=100, cost_tolerance=1e-10)`.
 | `MaxRejectedSteps` with a cost that stopped changing | float32 round-off at the minimum | usually fine: check residuals |
 | `MaxIterations` | not finished | raise `max_num_iterations`; check the cost history |
 | `No residual batch has active factors` | forgot `set_num_active_factors` | set the active counts |
-| `... box-bounded states ... AugmentedLagrangianMinimizer` | bounds with GN/LM | solve with `AugmentedLagrangianMinimizer()` (settings in `AugmentedLagrangianMinimizerOptions`; `fit`/`ProblemBuilder` do; `method="gn"` with bounds raises) |
+| `... box-bounded states ... AugmentedLagrangianMinimizer` | bounds with GN/LM | solve with `SequentialQuadraticMinimizer()` or `AugmentedLagrangianMinimizer()` (`ProblemBuilder.solve(method="sqp")` / `"al"`; `fit` uses the AL; `method="gn"` with bounds raises) |
+| SQP `Infeasible` | the constraints cannot hold together near the reached point, or need a multiplier above `max_elastic_penalty` | check the subproblems `subproblem_status()` names; scale the constraint rows (`ConstraintFactorBatch(..., scale=)`); another start |
+| SQP `MaxIterations` while feasible | slow final convergence along curved active constraints | raise `max_num_iterations`, or accept: the objective is usually within 1e-4 relative |
 | `ImportError: the driver supports CUDA 12.x but pycunls is built with CUDA 13` | pre-R580 driver | install an R580+ driver; on CUDA 12 systems use the C++ library |
 | warning `Gauge freedom` | relative factors only | `constant=[0]` or a prior |
 | fit: `TypeError: model must be a Warp function` | a Python/NumPy model | rewrite it as `@wp.func` of one sample |

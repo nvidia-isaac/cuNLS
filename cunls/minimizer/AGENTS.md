@@ -1,7 +1,7 @@
 # Module: minimizer
 
-Problem assembly, normal equations, and the GN / LM / augmented-Lagrangian / RANSAC loops. User
-guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
+Problem assembly, normal equations, and the GN / LM / augmented-Lagrangian / SQP / RANSAC loops.
+User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 
 ## Files
 
@@ -15,7 +15,8 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   `InnerMinimize` are the AL's channel into the loop; `Initialize` is the one structure setup
   (`InnerMinimize` runs it when the structure is not set up, the AL's `SetUp` for its inner
   solver; it accepts constraint batches and bounds, `Minimize` rejects them for GN / LM);
-  `internal::SetUpStructure` / `BuildSystem` also serve tests.
+  `internal::SetUpStructure` / `BuildSystem` also serve tests (`BuildSystem` takes an optional
+  subset of residual batches: the others are neither evaluated nor assembled).
 - `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h` (per-subproblem λ, fused
   λ-update + damping kernel; all LM state lives there).
 - `problem_partition.h`: `ProblemPartition` (subproblem maps and sums, the device step decision
@@ -25,9 +26,25 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
   active-set refinements. GN / LM / RANSAC reject bounded problems.
+- `sequential_quadratic_minimizer.h`: `SequentialQuadraticMinimizer`, a minimizer of its own (not
+  a `Minimizer` subclass). Per SQP iteration: `BuildSystem` of the objective batches only (H,
+  -g), the constraint rows through `ConstraintFactorBatchBase::EvaluateConstraint` (numeric
+  Jacobians through `NumericDiffJacobianBuilder::Compute`'s function argument), the QP, an l1
+  merit line search, `control_kernel` (per-subproblem status, damping = the curvature the model
+  missed along the accepted step, elastic penalty growth). Never calls `Evaluate()` on a
+  constraint batch.
+- `interior_point_qp.h` (internal): `ConstraintRows` (constraint rows and bounded components as
+  QP row pairs, natural factor order; A and c in its own buffers; products, Aᵀu, the weighted
+  rows √W·a written into the constraint batches' Jacobian slots) and `InteriorPointQp` (batched
+  Mehrotra predictor-corrector on the problem's `LinearSystem`: the constraint rows are the added
+  term `SetAddedTerm`, bound rows and ε + λ the damping, H·d by `MultiplyHessian`, the corrector
+  by `SolveAgain`).
 - `normal_equations.h`: `NormalEquations` owns H and its layout (BSR when tangent sizes share a
   factor and the solver supports it, else CSR; chosen here only) and writes the working LHS
-  (scale, damping, mask) into the solver's `MatrixStorage()` in one kernel.
+  (scale, damping, mask, added term) into the solver's `MatrixStorage()` in one kernel. `Assemble`
+  takes an optional subset of residual batches; `SetAddedTerm` assembles a second value array
+  (JᵀJ of a subset) added to H until `ClearModifications`; `SolveAgain` reuses the last
+  factorization (`SparseLinearSolver::SolveFactored`) or refactors.
 - `hessian_structure.h` (GPU sparsity), `block_hessian_assembler.h` (one kernel for H and rhs),
   `bsr_matrix.h`, `sparse_matrix.h` (CSR diagonal positions / extraction, SpMV, element-wise
   ops), `minimizer_state.h` (snapshots).
@@ -51,6 +68,13 @@ guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   single-problem results and iteration counts. The AL gives each feasible subproblem its own full
   inner solve while infeasible ones continue capped solves.
 - Problem pointers are non-owning; all buffers are on the device.
+- SQP: every decision per subproblem on the device; within the interior point only the
+  constraint batches' Jacobian slots are rewritten (the objective's H is assembled once per SQP
+  iteration); every buffer is sized by the setup (`SetUp` also creates the added term once), so a
+  real-time call after `Initialize` is capturable; constraint values, Jacobians and multipliers
+  are in natural factor order (the weighted slots are mapped through
+  `LinearSystem::EvaluationOrder`). Per-subproblem sums use warp-aggregated float atomics, like
+  the Hessian assembly: results are not bit-reproducible run to run (neither are GN / LM).
 - RANSAC uses only `FactorBatch::Evaluate` and `StateBatch::Plus` through their item
   (`factor_ids`) and replica (`num_replicas`) parameters, which every batch must honor. Each
   hypothesis owns a replica of every free state batch; samples are keyed Feistel permutations;

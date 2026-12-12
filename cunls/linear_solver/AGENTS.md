@@ -10,7 +10,12 @@ matrix buffer plus the map from each pattern value to its slot (null = identity)
 `NormalEquations` writes the working matrix straight into it (no copy on the solve path);
 `ClearMatrixStorage` zeroes it; `SolveStoredMatrix` factors and solves. `Solve(matrix)` is the
 convenience form (clear, copy through the map, solve), used by `SchurSystem`; PCG and cuDSS read
-the matrix in place. `SetRowActivity` is advisory. Factory: `sparse_linear_solver.h`
+the matrix in place. `SolveFactored` solves another right-hand side with the factors of the last
+`SolveStoredMatrix` (the SQP's predictor and corrector share one matrix): cuDSS (solve phase),
+dense Cholesky / QR (`SolveWithFactors`), `BlockTridiagonal` (a substitution-only kernel), PCG
+(another CG run); the default returns false and the caller refactors (`BlockSparseCholesky` fuses
+the forward substitution into its factorization and keeps no root factors; dense LDLT).
+`SetRowActivity` is advisory. Factory: `sparse_linear_solver.h`
 (`SparseLinearSolverType`, `CreateSparseLinearSolver`).
 
 ## Backends

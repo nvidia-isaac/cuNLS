@@ -89,13 +89,36 @@ class BlockHessianAssembler {
    * @param[in,out] hessian CSR Hessian initialized by Initialize(); values are
    *        zeroed and then accumulated.
    * @param[out] rhs Right-hand side `-J^T r`; resized to `num_cols`.
+   * @param batches Residual batches to assemble (`(*batches)[i]` for batch i),
+   *        or nullptr for all; the others contribute nothing.
    */
   void Assemble(cudaStream_t stream, const float *jacobian_values, const float *residuals,
-                CSRSparseMatrix &hessian, dvector<float> &rhs);
+                CSRSparseMatrix &hessian, dvector<float> &rhs,
+                const std::vector<bool> *batches = nullptr);
 
   /** @brief Same, into the BSR Hessian prepared by the block-size overload. */
   void Assemble(cudaStream_t stream, const float *jacobian_values, const float *residuals,
-                BSRSparseMatrix &hessian, dvector<float> &rhs);
+                BSRSparseMatrix &hessian, dvector<float> &rhs,
+                const std::vector<bool> *batches = nullptr);
+
+  /**
+   * @brief Assembles `J^T J` of the residual batches in `batches` into a
+   * separate value array laid out like the pattern of Initialize() (the
+   * Hessian passed there gives `row_offsets`): `values` is zeroed first and
+   * holds the result; no right-hand side. Used for a term added to the
+   * Hessian without reassembling it (LinearSystem::SetAddedTerm).
+   *
+   * @param stream CUDA stream.
+   * @param jacobian_values Per-factor Jacobian blocks, as Assemble().
+   * @param batches Residual batches to assemble (size: the problem's residual batches).
+   * @param row_offsets Row (block-row) offsets of the pattern.
+   * @param[out] values Pattern values (as many as the Hessian's), zeroed and accumulated.
+   * @param num_values Number of entries of `values`.
+   * @param block_storage Whether the pattern is the block (BSR) one.
+   */
+  void AssembleValues(cudaStream_t stream, const float *jacobian_values,
+                      const std::vector<bool> &batches, const int *row_offsets, float *values,
+                      size_t num_values, bool block_storage);
 
   /** @brief Total floats needed for the per-factor Jacobian value buffer. */
   size_t JacobianValuesSize() const { return structure_builder_.JacobianValuesSize(); }
@@ -125,10 +148,14 @@ class BlockHessianAssembler {
   /** @brief Zeroes the value array and the right-hand side. */
   void PrepareOutputs(cudaStream_t stream, dvector<float> &values, dvector<float> &rhs);
 
-  /** @brief Launches one assembly kernel per residual batch. */
+  /**
+   * @brief Launches one assembly kernel per residual batch (only those with
+   * `(*batches)[i]` when `batches` is not null). With `residuals` null the
+   * right-hand side is not formed (`rhs` is then a scratch vector).
+   */
   void LaunchAssembly(cudaStream_t stream, const float *jacobian_values, const float *residuals,
-                      const int *row_offsets, float *hessian_values, float *rhs,
-                      bool block_storage);
+                      const int *row_offsets, float *hessian_values, float *rhs, bool block_storage,
+                      const std::vector<bool> *batches);
 
   /// Owns the Hessian sparsity pattern and the per-factor scatter maps.
   HessianStructureBuilder structure_builder_;

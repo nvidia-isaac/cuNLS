@@ -303,6 +303,12 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
   void ClearMatrixStorage(cudaStream_t) final {}
 
   /** @brief Solve() with the pattern of Initialize() and the values in MatrixStorage(). */
+  /** @brief SolveStoredMatrix() again: CG keeps the matrix, not factors. */
+  bool SolveFactored(cudaStream_t stream, const dvector<float> &rhs,
+                     dvector<float> &result) override {
+    return SolveStoredMatrix(stream, rhs, result);
+  }
+
   bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
                          dvector<float> &result) final;
 

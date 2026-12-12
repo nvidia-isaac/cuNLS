@@ -62,6 +62,10 @@ class DenseCholeskySolver : public DenseLinearSolverBase {
    * @return true on success, false on a non-SPD matrix (devInfo > 0 from
    *         potrf, with safety checks enabled).
    */
+  /** @brief potrs with the Cholesky factor of the last FactorizeAndSolve(). */
+  bool SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                        dvector<float> &result) override;
+
   bool FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
                          dvector<float> &result) final;
 

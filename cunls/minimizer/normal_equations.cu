@@ -58,9 +58,9 @@ template <bool kBlock, typename Slot>
 __global__ void write_working_lhs_kernel(
     size_t num_values, int block_size, const int *__restrict__ rows,
     const int *__restrict__ col_ids, const float *__restrict__ hessian,
-    const Slot *__restrict__ entry_slot, const float *__restrict__ scale,
-    const float *__restrict__ damping, const float *__restrict__ mask,
-    float *__restrict__ storage) {
+    const float *__restrict__ added, const Slot *__restrict__ entry_slot,
+    const float *__restrict__ scale, const float *__restrict__ damping,
+    const float *__restrict__ mask, float *__restrict__ storage) {
   const size_t e = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (e >= num_values) return;
   int64_t slot = static_cast<int64_t>(e);
@@ -80,6 +80,7 @@ __global__ void write_working_lhs_kernel(
     c = col_ids[e];
   }
   float v = hessian[e];
+  if (added != nullptr) v += added[e];
   if (scale != nullptr) v *= scale[r] * scale[c];
   if (r == c && damping != nullptr) v += damping[r];
   if (mask != nullptr && (mask[r] == 0.f || mask[c] == 0.f)) {
@@ -148,12 +149,27 @@ void NormalEquations::Initialize(cudaStream_t stream, const Problem &problem, in
 }
 
 void NormalEquations::Assemble(cudaStream_t stream, const Problem &, const float *jacobians,
-                               const float *residuals, dvector<float> &rhs) {
+                               const float *residuals, dvector<float> &rhs,
+                               const std::vector<bool> *batches) {
   if (UsesBlockStorage()) {
-    assembler_.Assemble(stream, jacobians, residuals, bsr_hessian_, rhs);
+    assembler_.Assemble(stream, jacobians, residuals, bsr_hessian_, rhs, batches);
     return;
   }
-  assembler_.Assemble(stream, jacobians, residuals, csr_hessian_, rhs);
+  assembler_.Assemble(stream, jacobians, residuals, csr_hessian_, rhs, batches);
+}
+
+void NormalEquations::SetAddedTerm(cudaStream_t stream, const float *jacobians,
+                                   const std::vector<bool> &batches) {
+  const bool block = UsesBlockStorage();
+  const size_t num_values = block ? bsr_hessian_.values.size() : csr_hessian_.values.size();
+  if (added_values_.size() != num_values) {
+    added_values_.resize(num_values);
+  }
+  assembler_.AssembleValues(
+      stream, jacobians, batches,
+      block ? bsr_hessian_.row_offsets.data() : csr_hessian_.row_offsets.data(),
+      added_values_.data(), num_values, block);
+  MarkAddedTerm();
 }
 
 void NormalEquations::ExtractHessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const {
@@ -184,9 +200,10 @@ void NormalEquations::WriteWorkingLhsToSolver(cudaStream_t stream) {
   const float *scale = ColumnScale() != nullptr ? ColumnScale()->data() : nullptr;
   const float *damping = Damping() != nullptr ? Damping()->data() : nullptr;
   const float *mask = Mask() != nullptr ? Mask()->data() : nullptr;
+  const float *added = HasAddedTerm() ? added_values_.data() : nullptr;
   auto launch = [&](auto kernel, const auto *slot) {
     kernel<<<Blocks(num_values), kThreads, 0, stream>>>(num_values, block_size_, rows, col_ids,
-                                                        hessian, slot, scale, damping, mask,
+                                                        hessian, added, slot, scale, damping, mask,
                                                         storage.values);
   };
   if (storage.entry_slot64 != nullptr) {
@@ -232,6 +249,14 @@ bool NormalEquations::Solve(cudaStream_t stream, const dvector<float> &rhs, dvec
   solver_->SetRowActivity(RowActivity() != nullptr ? RowActivity()->data() : nullptr);
   WriteWorkingLhsToSolver(stream);
   return solver_->SolveStoredMatrix(stream, rhs, step);
+}
+
+bool NormalEquations::SolveAgain(cudaStream_t stream, const dvector<float> &rhs,
+                                 dvector<float> &step) {
+  if (solver_->SolveFactored(stream, rhs, step)) {
+    return true;
+  }
+  return Solve(stream, rhs, step);
 }
 
 }  // namespace cunls

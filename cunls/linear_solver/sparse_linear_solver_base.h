@@ -216,6 +216,21 @@ class SparseLinearSolver {
   virtual bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
                                  dvector<float> &result) = 0;
 
+  /**
+   * @brief Solves for another right-hand side with the factors of the last
+   * SolveStoredMatrix() (the matrix unchanged since), without factoring again
+   * (SequentialQuadraticMinimizer's predictor and corrector share one matrix).
+   * Same row activity as that call.
+   *
+   * @return false when the backend keeps no factors (the default): the caller
+   *         then writes the matrix again and calls SolveStoredMatrix(), with
+   *         the same result.
+   */
+  virtual bool SolveFactored(cudaStream_t /*stream*/, const dvector<float> & /*rhs*/,
+                             dvector<float> & /*result*/) {
+    return false;
+  }
+
   /** @brief Virtual destructor for proper cleanup of derived solver instances.
    */
   virtual ~SparseLinearSolver() = default;

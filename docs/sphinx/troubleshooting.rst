@@ -73,7 +73,13 @@ end of a solve; real-time solves skip it. ``RansacSummary`` and
 ``converged()`` too; the latter reports ``status``
 (``AugmentedLagrangianMinimizerStatus``), which is ``NotDetermined`` for a
 real-time call without constraint batches (nothing is read back, so
-``converged()`` is False).
+``converged()`` is False). ``SequentialQuadraticMinimizerSummary`` reports a
+``SequentialQuadraticMinimizerStatus``; ``subproblem_status()`` and
+``subproblem_violations()`` name the subproblems that ended ``Infeasible``
+(no progress at ``max_elastic_penalty``: conflicting constraints near the
+reached point, or rows that need a scale) or ``MaxIterations`` (often
+feasible and within 1e-4 of the optimum along curved active constraints;
+see :ref:`sqp`).
 
 ================================================================================
 Check a problem before solving: ``pycunls.diagnose``

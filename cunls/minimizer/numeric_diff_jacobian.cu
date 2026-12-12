@@ -227,11 +227,11 @@ void NumericDiffJacobianBuilder::BuildPlan(const Problem &problem, size_t residu
   caches_.erase(residual_batch_index);
 }
 
-void NumericDiffJacobianBuilder::Compute(cudaStream_t stream, const Problem &problem,
-                                         size_t residual_batch_index,
-                                         const MinimizerState &minimizer_state,
-                                         const float *baseline_residuals, float *jacobian_out,
-                                         const NumericDiffOptions &options) {
+void NumericDiffJacobianBuilder::Compute(
+    cudaStream_t stream, const Problem &problem, size_t residual_batch_index,
+    const MinimizerState &minimizer_state, const float *baseline_residuals, float *jacobian_out,
+    const NumericDiffOptions &options,
+    const std::function<bool(float *, float const *const *, cudaStream_t)> &evaluate) {
   auto plan_it = plans_.find(residual_batch_index);
   if (plan_it == plans_.end()) {
     PrepareResidualBatch(problem, residual_batch_index);
@@ -516,7 +516,8 @@ void NumericDiffJacobianBuilder::Compute(cudaStream_t stream, const Problem &pro
   for (size_t s = 0; s < S; ++s) {
     float *residuals_out = cache.perturbed_residuals.data() + s * F * residual_size;
     const float *const *ptrs = cache.state_pointer_scratch.data() + s * F * P;
-    CheckEvaluate(factor_batch->Evaluate(residuals_out, nullptr, ptrs, stream),
+    CheckEvaluate(evaluate ? evaluate(residuals_out, ptrs, stream)
+                           : factor_batch->Evaluate(residuals_out, nullptr, ptrs, stream),
                   residual_batch_index);
   }
 

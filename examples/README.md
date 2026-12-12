@@ -52,6 +52,11 @@ Available examples:
 - `ransac_pnp`: The same PnP problem with 50% gross outliers, solved with
   `RansacLevenbergMarquardtMinimizer`; compares against plain
   Levenberg-Marquardt and reports the inlier mask.
+- `constrained_trajectory`: 256 differential-drive robots plan 40-step
+  trajectories past disk obstacles with the dynamics as equality
+  constraints, wheel-speed bounds and wheel-acceleration limits, solved with
+  `SequentialQuadraticMinimizer` and, for comparison,
+  `AugmentedLagrangianMinimizer`.
 
 ## Build all examples locally
 

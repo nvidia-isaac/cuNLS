@@ -1195,7 +1195,7 @@ class ConstraintFactorBatch(ConstraintFactorBatchBase):
     ConstraintFactorBatch (factor)
       residual: scale * r_inner = 0 or <= 0
       relative: no
-      use: Turn any factor into hard equality / inequality constraints (AugmentedLagrangianMinimizer).
+      use: Turn any factor into hard equality / inequality constraints (AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer).
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
 
@@ -1227,7 +1227,7 @@ class BoundFactorBatch(ConstraintFactorBatchBase):
       lower: dim floats per factor
       upper: dim floats per factor
       relative: no
-      use: Box bounds on a vector state; needs AugmentedLagrangianMinimizer.
+      use: Box bounds on a vector state; needs AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       notes: For plain parameter bounds prefer VectorStateBatch.set_bounds (projected). Size: the dim keyword, else the trailing extent of the first array ((M, dim) or wp.vecN); the numbered names (e.g. PriorVectorFactorBatch3) fix it.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
@@ -1259,7 +1259,7 @@ class HalfspaceFactorBatch(FactorBatch):
       normals: dim floats per factor (a)
       offsets: 1 float per factor (b)
       relative: no
-      use: Linear inequality a^T x <= b: wrap in ConstraintFactorBatch(..., ConstraintKind.Inequality) and solve with AugmentedLagrangianMinimizer.
+      use: Linear inequality a^T x <= b: wrap in ConstraintFactorBatch(..., ConstraintKind.Inequality) and solve with AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       notes: Size: the dim keyword, else the trailing extent of the first array ((M, dim) or wp.vecN); the numbered names (e.g. PriorVectorFactorBatch3) fix it.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
@@ -2140,7 +2140,7 @@ class LinkPositionFactorBatch(FactorBatch):
       weights: 3 floats per factor or None
       relative: no
       use: Inverse kinematics: a point on a link should reach a world position.
-      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer.
+      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
 
@@ -2201,7 +2201,7 @@ class LinkFrameFactorBatch(FactorBatch):
       frame_offsets: capacity x len(frame_slots) x 7 floats (position, quaternion per factor and frame slot, not broadcast): the frame in its link, or None
       relative: no
       use: Custom kinematic objectives: existing factors on frames of robot links (SE3 prior/between/sphere clearance on a Pose, vector prior/halfspace/between on a Position, SO3 prior/between on an Orientation, a Warp factor); the inner factor's other slots (an object pose, a camera) stay states.
-      notes: States: [articulation instance] + inner_factor's slots that are not frame slots. Views use the convention of their state type (Pose: row-major 4x4, body tangent [omega, v], X' = X Exp(delta); Position: world 3-vector; Orientation: row-major 3x3, R' = R Exp(omega)). For constraints wrap this batch in ConstraintFactorBatch, never the inner one. LinkPose/Position/OrientationFactorBatch are faster for what they cover. Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer.
+      notes: States: [articulation instance] + inner_factor's slots that are not frame slots. Views use the convention of their state type (Pose: row-major 4x4, body tangent [omega, v], X' = X Exp(delta); Position: world 3-vector; Orientation: row-major 3x3, R' = R Exp(omega)). For constraints wrap this batch in ConstraintFactorBatch, never the inner one. LinkPose/Position/OrientationFactorBatch are faster for what they cover. Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
 
@@ -2231,7 +2231,7 @@ class LinkOrientationFactorBatch(FactorBatch):
       weights: 3 floats per factor or None
       relative: no
       use: Inverse kinematics: a link frame should reach a world orientation.
-      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer.
+      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
 
@@ -2251,7 +2251,7 @@ class LinkPoseFactorBatch(FactorBatch):
       weights: 6 floats per factor or None
       relative: no
       use: Inverse kinematics: a link frame should reach a world pose.
-      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer.
+      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
 
@@ -2269,7 +2269,7 @@ class PostureFactorBatch(FactorBatch):
       weights: topology.dof_count floats per factor or None
       relative: no
       use: Regularizer / null-space posture / stay near a requested configuration.
-      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer.
+      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
 
@@ -2288,7 +2288,7 @@ class MimicJointFactorBatch(FactorBatch):
       coefficients: 2 floats per factor (a, b)
       relative: no
       use: Coupled joints (URDF <mimic>); wrap in ConstraintFactorBatch(..., ConstraintKind.Equality).
-      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer.
+      notes: Build ArticulationTopology from the robot's joint arrays or a URDF, then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer.
       capacity: how many factors (or states) the arrays hold. Batches start with 0 active items: call set_num_active_factors(n) / set_num_active_states(n) before solving. Arrays are GPU arrays (e.g. wp.array), C-contiguous: float32 values, int32 indices, as each argument states.
     """
 
@@ -2601,6 +2601,214 @@ class AugmentedLagrangianMinimizer:
     def subproblem_termination_reasons(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
         """
         The TerminationReason value of every subproblem's last inner solve in the last minimize() call (Problem.set_problem_partition), as a numpy int array.
+        """
+
+class SequentialQuadraticMinimizerOptions:
+    """
+    Options of SequentialQuadraticMinimizer. base_options (MinimizerOptions) sets the linear solver and the budget: max_num_iterations is the SQP iterations of a call (default 30 here), max_line_search_steps the step halvings on the l1 merit function (default 5 here), state_tolerance the stationarity test of a feasible subproblem, max_consecutive_rejected_steps (plus the damping's escalation room) the iterations without progress before a subproblem stops, real_time a fixed budget without host synchronization (capturable after initialize() with reuse_structure), jacobian_mode also for the constraint batches. linear_system must be Assembled and column_scaling None.
+    """
+
+    def __init__(self) -> None: ...
+
+    @property
+    def base_options(self) -> MinimizerOptions:
+        """
+        MinimizerOptions: linear solver, Jacobian mode and budget (see the class).
+        """
+
+    @base_options.setter
+    def base_options(self, arg: MinimizerOptions, /) -> None: ...
+
+    @property
+    def constraint_tolerance(self) -> float:
+        """
+        Feasibility of the scaled rows: |c| <= tol (equalities), c <= tol (inequalities). Default: 1e-4.
+        """
+
+    @constraint_tolerance.setter
+    def constraint_tolerance(self, arg: float, /) -> None: ...
+
+    @property
+    def qp_iterations(self) -> int:
+        """
+        Interior-point iterations of one QP at most (exactly this many in real time); each assembles the constraint rows' part of the normal equations and solves them twice. Default: 25.
+        """
+
+    @qp_iterations.setter
+    def qp_iterations(self, arg: int, /) -> None: ...
+
+    @property
+    def qp_tolerance(self) -> float:
+        """
+        A subproblem's QP stops when its average complementarity falls below this. Default: 1e-7.
+        """
+
+    @qp_tolerance.setter
+    def qp_tolerance(self, arg: float, /) -> None: ...
+
+    @property
+    def elastic_penalty(self) -> float:
+        """
+        Initial price of a unit violation of a linearized constraint row (elastic QP rows), per subproblem; it grows x10 (up to max_elastic_penalty) while the QP's multipliers reach it and the violation stops falling. Default: 10.
+        """
+
+    @elastic_penalty.setter
+    def elastic_penalty(self, arg: float, /) -> None: ...
+
+    @property
+    def max_elastic_penalty(self) -> float:
+        """
+        Largest elastic penalty; a subproblem still infeasible without progress at it stops as Infeasible. Default: 1e6.
+        """
+
+    @max_elastic_penalty.setter
+    def max_elastic_penalty(self, arg: float, /) -> None: ...
+
+    @property
+    def regularization(self) -> float:
+        """Added to the diagonal of the normal equations. Default: 1e-6."""
+
+    @regularization.setter
+    def regularization(self, arg: float, /) -> None: ...
+
+    @property
+    def relative_decrease_tolerance(self) -> float:
+        """
+        A feasible subproblem whose QP predicts an objective change (in magnitude) below this fraction of its objective has converged. Default: 1e-6.
+        """
+
+    @relative_decrease_tolerance.setter
+    def relative_decrease_tolerance(self, arg: float, /) -> None: ...
+
+    @property
+    def qp_warm_start(self) -> bool:
+        """
+        Start each QP's interior point from the previous QP's multipliers (also across calls on the same structure) instead of the cold start. Default: False.
+        """
+
+    @qp_warm_start.setter
+    def qp_warm_start(self, arg: bool, /) -> None: ...
+
+    @property
+    def initial_damping(self) -> float:
+        """
+        Initial damping of every subproblem's QP: after an accepted step it becomes the curvature the model missed along the step (at least 0.3x its value), after a rejected one x10. Default: 1e-6.
+        """
+
+    @initial_damping.setter
+    def initial_damping(self, arg: float, /) -> None: ...
+
+class SequentialQuadraticMinimizerStatus(enum.Enum):
+    """
+    Outcome of SequentialQuadraticMinimizer, per subproblem (subproblem_status()) and for a call (the summary's status, the most severe one).
+    """
+
+    Converged = 0
+    """Feasible and stationary."""
+
+    MaxIterations = 1
+    """Still iterating when the budget ended."""
+
+    Infeasible = 2
+    """No progress while the constraints do not hold (locally infeasible)."""
+
+    Failed = 3
+    """A non-finite objective, constraint value or step."""
+
+    NotDetermined = 4
+    """
+    A real-time call reads nothing back; subproblem_status() has the outcomes.
+    """
+
+class SequentialQuadraticMinimizerSummary:
+    """Summary of a SequentialQuadraticMinimizer call."""
+
+    @property
+    def status(self) -> SequentialQuadraticMinimizerStatus:
+        """
+        SequentialQuadraticMinimizerStatus: the most severe subproblem outcome.
+        """
+
+    @property
+    def num_iterations(self) -> int:
+        """SQP iterations performed."""
+
+    @property
+    def num_qp_iterations(self) -> int:
+        """Interior-point iterations performed, summed over the SQP iterations."""
+
+    @property
+    def max_violation(self) -> float:
+        """Largest scaled constraint violation over all rows and subproblems."""
+
+    @property
+    def initial_cost(self) -> float:
+        """
+        Objective (cost of the non-constraint factors) before the call (NaN in real time).
+        """
+
+    @property
+    def final_cost(self) -> float:
+        """Objective after the call (NaN in real time)."""
+
+    @property
+    def num_problems(self) -> int:
+        """Number of subproblems."""
+
+    @property
+    def num_converged(self) -> int:
+        """Subproblems that converged."""
+
+    @property
+    def num_infeasible(self) -> int:
+        """Subproblems stopped as locally infeasible."""
+
+    @property
+    def num_failed(self) -> int:
+        """Subproblems stopped on a non-finite value."""
+
+    @property
+    def message(self) -> str:
+        """The outcome and, when not converged, what to try."""
+
+    @property
+    def solve_time_ms(self) -> float:
+        """Wall time of the minimize() call in milliseconds."""
+
+    def converged(self) -> bool:
+        """status == SequentialQuadraticMinimizerStatus.Converged."""
+
+    def __repr__(self) -> str: ...
+
+class SequentialQuadraticMinimizer:
+    """
+    Sequential quadratic programming for problems with constraint factor batches (ConstraintFactorBatch, BoundFactorBatchN) or box-bounded states (VectorStateBatch.set_bounds, articulation joint limits): per iteration a QP (Gauss-Newton objective, linearized constraints, bounds) solved by a batched interior point on the problem's own linear solver, then an l1 merit line search; every decision per subproblem. A minimizer of its own beside GaussNewtonMinimizer, LevenbergMarquardtMinimizer and AugmentedLagrangianMinimizer: no penalty grows, the constraints hold to constraint_tolerance at convergence (in float32). Constraint batches are read through their scaled values and Jacobians (numeric Jacobians and Warp factors included; no robust loss on a constraint). Construct with options (a SequentialQuadraticMinimizerOptions; defaults when omitted).
+    """
+
+    def __init__(self, options: SequentialQuadraticMinimizerOptions = ...) -> None: ...
+
+    def minimize(self, stream: CudaStream, problem: Problem) -> SequentialQuadraticMinimizerSummary:
+        """
+        Minimize the objective subject to the constraint batches and bounds, starting from the problem's states (bounded components clamped into their box first). On return the states hold the result and every constraint batch's multipliers the solution's multipliers. Returns a SequentialQuadraticMinimizerSummary.
+        """
+
+    def initialize(self, stream: CudaStream, problem: Problem) -> None:
+        """
+        Set the problem's structure up without solving (the part of a first minimize() call that synchronizes). Optional: minimize() does it itself when the structure is not set up. Call it before capturing minimize() in a CUDA graph (base_options.real_time and reuse_structure set). Leaves the states unchanged. Raises ValueError on a stream being captured.
+        """
+
+    @property
+    def options(self) -> SequentialQuadraticMinimizerOptions:
+        """Options of the minimizer (a copy)."""
+
+    def subproblem_status(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,))]:
+        """
+        The outcome of every subproblem in the last minimize() call, as a numpy int array of SequentialQuadraticMinimizerStatus values (MaxIterations: still iterating as the budget ended, also in real time).
+        """
+
+    def subproblem_violations(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None,))]:
+        """
+        Every subproblem's largest scaled constraint violation at the last minimize() call's final states, as a numpy float array.
         """
 
 class Problem:
