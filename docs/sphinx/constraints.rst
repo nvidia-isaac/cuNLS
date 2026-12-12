@@ -239,8 +239,9 @@ Line search
 
 Outcome
    Per subproblem (``subproblem_termination_reasons()``, counted in
-   ``summary.num_problems_by_reason``): the convergence reason of its final
-   inner solve when it is feasible after a converged full solve,
+   ``summary.num_problems_by_reason``): the reason of its final inner solve
+   when it is feasible after a full solve that was not cut off (a convergence
+   reason, or ``MaxRejectedSteps``),
    ``MaxIterations`` (the outer iterations ran out), ``Infeasible`` (its
    violation stopped decreasing at the penalty cap: typically an infeasible
    problem), or the inner solve's ``NonFiniteCost`` / ``NonFiniteStep``;

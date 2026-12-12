@@ -394,10 +394,20 @@ TEST(SequentialQuadraticMinimizerTest, WarmStartedQpReachesTheSameSolutions) {
     BoxProblem<3> b(box.target, box.lower, box.upper, /*partitioned=*/true,
                     /*state_bounds=*/false);
     CudaStream stream;
-    SequentialQuadraticMinimizer solver(options);
-    for (int call = 0; call < 2; ++call) {  // the second call starts warm from the first
+    // The second call reuses the structure, so its first QP starts from the rows of the last
+    // QP of the first call (at the solution): it needs no more interior-point iterations.
+    SequentialQuadraticMinimizerOptions reused = options;
+    reused.base_options.reuse_structure = true;
+    SequentialQuadraticMinimizer solver(reused);
+    size_t first_qp_iterations = 0;
+    for (int call = 0; call < 2; ++call) {
       const auto summary = solver.Minimize(stream.GetStream(), b.problem);
       EXPECT_TRUE(summary.Converged()) << summary.message;
+      if (call == 0) {
+        first_qp_iterations = summary.num_inner_iterations;
+      } else {
+        EXPECT_LE(summary.num_inner_iterations, first_qp_iterations);
+      }
       const auto result = test_utils::ToHost(b.x);
       for (size_t i = 0; i < result.size(); ++i) {
         EXPECT_NEAR(result[i], b.Projection(i), 1e-4f) << "call " << call << ", component " << i;
@@ -586,7 +596,8 @@ INSTANTIATE_TEST_SUITE_P(Solvers, SqpSolverTest,
 
 /** min ½‖x - t‖² s.t. A x = c in R^4 (two rows): its states, factors and closed form. */
 struct AffineEquality {
-  AffineEquality()
+  /** @param scale The constraint batch's row scale s (the rows s (A x - c) = 0). */
+  explicit AffineEquality(float scale = 1.f)
       : x(std::vector<float>(4, 0.f)),
         t(std::vector<float>(target.begin(), target.end())),
         normals(std::vector<float>(A.begin(), A.end())),
@@ -594,7 +605,7 @@ struct AffineEquality {
         states(x.data(), 1),
         prior(reinterpret_cast<const Vector<4> *>(t.data()), 1),
         rows(normals.data(), offsets.data(), 2),
-        constraint(&rows, ConstraintKind::kEquality) {
+        constraint(&rows, ConstraintKind::kEquality, scale) {
     states.SetNumActiveStates(1);
     prior.SetNumActiveFactors(1);
     rows.SetNumActiveFactors(2);
@@ -674,6 +685,54 @@ TEST(SequentialQuadraticMinimizerTest, NumericConstraintJacobiansAndRobustObject
   for (int k = 0; k < 4; ++k) {
     EXPECT_NEAR(result[k], expected[k], 2e-3) << "component " << k;
   }
+}
+
+// Numeric Jacobians of scaled constraint rows: the scale s is differentiated
+// with the rows (the same solution), and the multipliers are those of the
+// scaled rows, y / s.
+TEST(SequentialQuadraticMinimizerTest, NumericJacobiansOfScaledConstraintRows) {
+  constexpr float kScale = 4.f;
+  AffineEquality p(kScale);
+  p.problem.AddFactorBatch(&p.prior, {p.states.StateDevicePtr(0)});
+  p.problem.AddFactorBatch(&p.constraint, {p.states.StateDevicePtr(0), p.states.StateDevicePtr(0)},
+                           JacobianMode::kNumeric);
+  CudaStream stream;
+  const auto summary =
+      SequentialQuadraticMinimizer(Options()).Minimize(stream.GetStream(), p.problem);
+  ASSERT_TRUE(summary.Converged()) << summary.message;
+  std::array<double, 2> y{};
+  std::array<double, 4> expected{};
+  p.Solution(y, expected);
+  const auto result = test_utils::ToHost(p.x);
+  for (int k = 0; k < 4; ++k) {
+    EXPECT_NEAR(result[k], expected[k], 2e-3) << "component " << k;
+  }
+  const auto lambda = ToHostFloats(p.constraint.Multipliers(), 2);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_NEAR(lambda[i], y[i] / kScale, 2e-3) << "row " << i;
+  }
+}
+
+// A captured real-time call with a numerically differentiated constraint batch
+// is rejected before any work (numeric differentiation synchronizes).
+TEST(SequentialQuadraticMinimizerTest, CaptureRejectsNumericConstraintJacobians) {
+  AffineEquality p;
+  p.problem.AddFactorBatch(&p.prior, {p.states.StateDevicePtr(0)});
+  p.problem.AddFactorBatch(&p.constraint, {p.states.StateDevicePtr(0), p.states.StateDevicePtr(0)},
+                           JacobianMode::kNumeric);
+  SequentialQuadraticMinimizerOptions options = Options();
+  options.base_options.real_time = true;
+  options.base_options.reuse_structure = true;
+  SequentialQuadraticMinimizer solver(options);
+  CudaStream stream;
+  solver.Initialize(stream.GetStream(), p.problem);
+  ASSERT_EQ(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  EXPECT_THROW(solver.Minimize(stream.GetStream(), p.problem), std::invalid_argument);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream.GetStream(), &graph), cudaSuccess)
+      << "the rejected call must not have invalidated the capture";
+  cudaGraphDestroy(graph);
 }
 
 // A constraint batch with a robust loss is rejected (constraints are hard).
@@ -1006,6 +1065,72 @@ TEST(SequentialQuadraticMinimizerTest, ConstantStateInAConstraint) {
   const auto result = test_utils::ToHost(x);
   EXPECT_EQ(result[0], 2.f);
   EXPECT_NEAR(result[1], 2.5f, 1e-4f);
+}
+
+// reuse_structure across calls that add and remove state bounds: the bound
+// rows follow (a removed bound is not read, an added one holds).
+TEST(SequentialQuadraticMinimizerTest, ReusedStructureFollowsBoundChanges) {
+  dvector<float> x(std::vector<float>{0.f}), target(std::vector<float>{5.f});
+  dvector<float> lower(std::vector<float>{-1.f}), upper(std::vector<float>{1.f});
+  VectorStateBatch<1> states(x.data(), 1);
+  states.SetNumActiveStates(1);
+  states.SetBounds(lower.data(), upper.data());
+  PriorVectorFactorBatch<1> prior(reinterpret_cast<const Vector<1> *>(target.data()), 1);
+  prior.SetNumActiveFactors(1);
+  Problem problem;
+  problem.AddStateBatch(&states);
+  problem.AddFactorBatch(&prior, {states.StateDevicePtr(0)});
+  SequentialQuadraticMinimizerOptions options = Options();
+  options.base_options.reuse_structure = true;
+  SequentialQuadraticMinimizer solver(options);
+  CudaStream stream;
+  for (bool bounded : {true, false, true}) {
+    states.SetBounds(bounded ? lower.data() : nullptr, bounded ? upper.data() : nullptr);
+    const MinimizerSummary summary = solver.Minimize(stream.GetStream(), problem);
+    EXPECT_TRUE(summary.Converged()) << summary.message;
+    EXPECT_NEAR(test_utils::ToHost(x)[0], bounded ? 1.f : 5.f, 1e-4f) << "bounded " << bounded;
+  }
+}
+
+// Every state constant: nothing to optimize, but the constraints are still
+// checked (x - 1 = 0 holds at x = 1, not at x = 0); also in real time, which
+// reads nothing back.
+TEST(SequentialQuadraticMinimizerTest, ConstantProblemIsCheckedForFeasibility) {
+  for (float value : {1.f, 0.f}) {
+    dvector<float> x(std::vector<float>{value}), target(std::vector<float>{1.f});
+    dvector<int> constant(std::vector<int>{0});
+    VectorStateBatch<1> states(x.data(), 1, constant.data(), 1);
+    states.SetNumActiveStates(1, 1);
+    PriorVectorFactorBatch<1> prior(reinterpret_cast<const Vector<1> *>(target.data()), 1);
+    prior.SetNumActiveFactors(1);
+    ConstraintFactorBatch equal(&prior, ConstraintKind::kEquality);
+    Problem problem;
+    problem.AddStateBatch(&states);
+    problem.AddFactorBatch(&equal, {states.StateDevicePtr(0)});
+    CudaStream stream;
+    SequentialQuadraticMinimizer solver(Options());
+    const MinimizerSummary summary = solver.Minimize(stream.GetStream(), problem);
+    if (value == 1.f) {
+      EXPECT_EQ(summary.termination_reason, TerminationReason::NoFreeStates) << summary.message;
+      EXPECT_TRUE(summary.Converged());
+    } else {
+      EXPECT_EQ(summary.termination_reason, TerminationReason::Infeasible) << summary.message;
+      EXPECT_FALSE(summary.Converged());
+      EXPECT_NEAR(summary.max_violation, 1.f, 1e-5f);
+    }
+    SequentialQuadraticMinimizerOptions real_time = Options();
+    real_time.base_options.real_time = true;
+    real_time.base_options.reuse_structure = true;
+    SequentialQuadraticMinimizer fixed(real_time);
+    fixed.Initialize(stream.GetStream(), problem);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    fixed.Minimize(stream.GetStream(), problem);
+    ASSERT_EQ(cudaStreamEndCapture(stream.GetStream(), &graph), cudaSuccess)
+        << "the real-time call synchronized";
+    cudaGraphDestroy(graph);
+  }
 }
 
 // One large problem: a single chain of 50,000 2-D states (100,000 unknowns)

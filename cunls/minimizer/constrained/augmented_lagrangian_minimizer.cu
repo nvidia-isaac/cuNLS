@@ -166,11 +166,9 @@ __global__ void control_kernel(size_t num_problems, int num_constraints, float t
     if (vp <= tolerance && solved_fully && at_cap[p] == 0) {
       status[p] = kDone;
       if (inner_reason != nullptr) {
-        const int r = inner_reason[p];
-        const bool converged = r == static_cast<int>(TerminationReason::NoFreeStates) ||
-                               (r >= static_cast<int>(TerminationReason::CostTolerance) &&
-                                r <= static_cast<int>(TerminationReason::NoCostDecrease));
-        reason[p] = converged ? r : static_cast<int>(TerminationReason::StateTolerance);
+        // The final inner solve's own reason: a convergence reason, or why it stopped otherwise
+        // (MaxRejectedSteps: feasible, but the solve was not shown to converge).
+        reason[p] = inner_reason[p];
       }
     } else if (stalled) {
       status[p] = kStalled;

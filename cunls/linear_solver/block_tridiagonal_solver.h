@@ -97,6 +97,8 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
    * @brief The first call after Factorize() factors and solves in one kernel
    * (with safety checks, then reads the count of non-positive pivots back);
    * later calls run the two block substitutions with the stored factors.
+   * A failed factorization (safety checks) fails every later call too,
+   * until the next Factorize().
    */
   bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) override;
 
@@ -123,6 +125,9 @@ class BlockTridiagonalSolver : public SparseLinearSolver {
   dvector<int> num_singular_;  ///< Non-positive pivots of the last factorization.
   bool safety_checks_ = true;  ///< See SparseLinearSolverConfig::safety_checks.
   bool factored_ = false;      ///< blocks_ hold the factors of the stored matrix.
+  /// The factoring Solve() found a failed pivot (safety checks): later solves fail too,
+  /// until the next Factorize().
+  bool factor_failed_ = false;
 };
 
 }  // namespace cunls

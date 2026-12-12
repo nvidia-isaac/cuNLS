@@ -146,6 +146,12 @@ void NormalEquations::Initialize(cudaStream_t stream, const Problem &problem, in
   }
   layout_.num_values = assembler_.JacobianValuesSize();
   layout_.evaluation_order.assign(problem.GetResidualBatches().size(), nullptr);
+  constraint_assembled_ = false;  // a C of the previous pattern is not reused
+  // Nothing to solve without free columns (the minimizers stop with NoFreeStates); some
+  // solvers reject an empty pattern.
+  if (num_cols == 0) {
+    return;
+  }
   if (!solver_->Analyze(stream, problem, pattern)) {
     const std::string msg =
         "NormalEquations::Initialize: the linear solver rejected the system (see the log for "
@@ -177,6 +183,7 @@ void NormalEquations::AssembleConstraintTerm(cudaStream_t stream, const float *j
       stream, jacobians, batches,
       block ? bsr_hessian_.row_offsets.data() : csr_hessian_.row_offsets.data(),
       constraint_values_.data(), num_values, block);
+  constraint_assembled_ = true;
 }
 
 void NormalEquations::HessianDiagonal(cudaStream_t stream, dvector<float> &diagonal) const {
@@ -201,7 +208,8 @@ void NormalEquations::WriteWorkingMatrix(cudaStream_t stream,
         "MatrixStorage().values, expected the storage of an analyzed solver). Fix: call "
         "Initialize() before Factorize().");
   }
-  if (modifications.constraint_term && constraint_values_.size() != num_values) {
+  if (modifications.constraint_term &&
+      (!constraint_assembled_ || constraint_values_.size() != num_values)) {
     throw std::logic_error(
         "NormalEquations::Factorize: constraint_term is set, but no constraint term was "
         "assembled for this pattern (got none, expected AssembleConstraintTerm()). Fix: call "

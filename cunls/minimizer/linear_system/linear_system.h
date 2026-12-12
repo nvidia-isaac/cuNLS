@@ -52,7 +52,9 @@ enum class LinearSystemType {
  * @brief The modifications of H that make the working matrix N of a
  * LinearSystem (see LinearSystem): passed to each LinearSystem::Factorize, so
  * a factorization depends on its arguments only. The vectors stay owned by
- * the caller and must outlive the following Solve() calls.
+ * the caller; they must outlive the following Solve() calls and keep their
+ * contents until the next Factorize() (SchurSystem forms its reduced matrix
+ * from them in every Solve(); BlockSparseCholesky reads row_active there).
  */
 struct SystemModifications {
   /// S: one scale per column, or null for none (ColumnScaling::HessianDiagonal).

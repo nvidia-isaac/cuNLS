@@ -160,9 +160,10 @@ struct AugmentedLagrangianMinimizerOptions : LevenbergMarquardtMinimizerOptions 
  * call takes one outer iteration when that solve converges. The budget of a
  * call is in AugmentedLagrangianMinimizerOptions.
  *
- * Outcome per subproblem (SubproblemTerminationReasons()): the convergence
- * reason of its final inner solve (CostTolerance to NoCostDecrease) when it
- * is feasible after a converged full solve; Infeasible when its violation
+ * Outcome per subproblem (SubproblemTerminationReasons()): the reason of its
+ * final inner solve when it is feasible after a full solve that was not cut
+ * off (a convergence reason, CostTolerance to NoCostDecrease, or
+ * MaxRejectedSteps); Infeasible when its violation
  * stops decreasing at max_penalty; the inner solve's NonFiniteCost /
  * NonFiniteStep when that failed; MaxIterations when the outer iterations ran
  * out; NotDetermined after a real-time call. MinimizerSummary::num_iterations

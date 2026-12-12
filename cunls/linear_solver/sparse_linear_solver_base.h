@@ -118,7 +118,8 @@ class SparseLinearSolver {
    *        row_active[r] != 0; the minimizers' running subproblems, which never
    *        couple to the others). A backend may skip the work of the other rows
    *        and leave their solution entries unspecified (BlockSparseCholesky
-   *        does); kept by pointer until the next Factorize().
+   *        does); kept by pointer: its contents must stay unchanged until the
+   *        next Factorize() (a row idle here has no factor to solve with later).
    * @return false on a detected failure (a non-positive pivot with safety
    *         checks on; the log says which).
    */
@@ -126,7 +127,9 @@ class SparseLinearSolver {
 
   /**
    * @brief Solves A x = b with the factorization of the last Factorize(); may
-   * be called any number of times.
+   * be called any number of times. After a detected failure (the call that
+   * found it, for backends that factor in their first Solve()), every Solve()
+   * fails until the next Factorize().
    *
    * @param stream CUDA stream.
    * @param rhs b, one entry per row.

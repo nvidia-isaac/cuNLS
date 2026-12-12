@@ -46,8 +46,8 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as
   `InnerSolve::restrict_system`) holds active bounds plus up to `max_bound_refinements`
   active-set refinements. GN / LM / RANSAC reject bounded problems. Its own per-subproblem
-  reasons (`control_kernel` records them: the inner solve's convergence reason when feasible
-  after a converged full solve, Infeasible at the penalty cap, the inner NonFinite*;
+  reasons (`control_kernel` records them: the final inner solve's reason when feasible after
+  a full solve not cut off, Infeasible at the penalty cap, the inner NonFinite*;
   `finish_reasons_kernel` MaxIterations) and `SubproblemViolations()`.
 - `constrained/sequential_quadratic_minimizer.h`: `SequentialQuadraticMinimizer` (a `Minimizer`; its status
   array holds `TerminationReason` values, NotDetermined while running). Per SQP iteration: `BuildSystem` of the objective batches only (H,

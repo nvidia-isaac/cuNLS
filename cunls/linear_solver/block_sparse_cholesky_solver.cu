@@ -1182,6 +1182,7 @@ bool BlockSparseCholeskySolver::Analyze(cudaStream_t stream, const Problem & /*p
   const CSRSparseMatrix &spd_matrix = *pattern.csr;
   const size_t n = spd_matrix.NumRows();
   factored_ = false;
+  factor_failed_ = false;
   const SupervariableGraph graph = FindSupervariableGraph(stream, spd_matrix);
   plan_ = internal::AnalyzeCholesky(static_cast<int>(n), graph.start, graph.adjacency_offsets,
                                     graph.adjacency);
@@ -1281,6 +1282,7 @@ bool BlockSparseCholeskySolver::Factorize(cudaStream_t, const int *row_active) {
   // Factored by the next Solve(), fused with its forward substitution (the plan's program).
   row_active_ = row_active;
   factored_ = false;
+  factor_failed_ = false;
   return true;
 }
 
@@ -1298,7 +1300,11 @@ bool BlockSparseCholeskySolver::Solve(cudaStream_t stream, const dvector<float> 
   }
   if (!factored_) {
     factored_ = true;
-    return FactorAndSolve(stream, rhs, x);
+    factor_failed_ = !FactorAndSolve(stream, rhs, x);
+    return !factor_failed_;
+  }
+  if (factor_failed_) {
+    return false;  // the factors of a failed factorization are not reused
   }
   return SubstituteOnly(stream, rhs, x);
 }

@@ -303,8 +303,10 @@ __global__ void weighted_slots_kernel(size_t num_rows, const ConstraintSegment *
   float *J = system_jacobians + g.system_jacobian_offset + slot * g.cols;
   const float s = sqrtf(weight[g.row_begin + local]);
   const float *row = a + g.jacobian_offset + local * g.cols;
+  // An inactive row (weight 0) is not read: its Jacobian may be non-finite (the infinite
+  // side of a one-sided bound, numerically differentiated), and 0 * NaN would poison H.
   for (int j = 0; j < g.cols; ++j) {
-    J[j] = s * row[j];
+    J[j] = s > 0.f ? s * row[j] : 0.f;
   }
 }
 
@@ -326,7 +328,10 @@ __global__ void scatter_kernel(size_t num_entries, const ConstraintSegment *segm
   float sum = 0.f;
   for (int r = 0; r < g.rows; ++r) {
     const size_t row = t * g.rows + r;
-    sum += a[g.jacobian_offset + row * g.cols + j] * u[g.row_begin + row];
+    const float ur = u[g.row_begin + row];
+    if (ur != 0.f) {  // inactive rows (u = 0) are not read, as in the weighted slots
+      sum += a[g.jacobian_offset + row * g.cols + j] * ur;
+    }
   }
   if (sum != 0.f) {
     atomicAdd(rhs + col, sum);
@@ -479,7 +484,9 @@ __global__ void qp_warm_start_kernel(size_t num_pairs, const int *flags, const i
   const float b = minus ? b_minus[pair] : b_plus[pair];
   const float zi = isfinite(z[i]) ? z[i] : 0.f;
   if (f & kElastic) {
-    z[i] = fminf(fmaxf(zi, floor), M - floor);
+    // 0 < z < M with a margin relative to M (a small elastic penalty may be below the floor).
+    const float margin = fminf(floor, 0.1f * M);
+    z[i] = fminf(fmaxf(zi, margin), M - margin);
     w[i] = M - z[i];
     t[i] = fmaxf(-b, 0.f) + floor;
     s[i] = fmaxf(b + t[i], floor);
@@ -635,7 +642,11 @@ __global__ void qp_check_direction_kernel(size_t n, const int *row_problem, floa
   if (i >= n || isfinite(direction[i])) {
     return;
   }
-  done[ProblemOf(row_problem, i)] = 2;
+  // A QP still running failed; a finished one keeps its step (its later directions are not used).
+  int &d = done[ProblemOf(row_problem, i)];
+  if (d == 0) {
+    d = 2;
+  }
   direction[i] = 0.f;
 }
 
@@ -706,7 +717,10 @@ __device__ float QpRowStepsPair(size_t pair, const int *flags, const int *pair_p
     }
   }
   if (bad) {
-    done[pair_problem[pair]] = 2;
+    int &d = done[pair_problem[pair]];
+    if (d == 0) {  // a finished QP keeps its step
+      d = 2;
+    }
     return 1.f;
   }
   return a;
@@ -800,6 +814,14 @@ __global__ void qp_predictor_kernel(size_t num_pairs, const int *flags, const fl
   }
   rsz[i] = -s[i] * z[i];
   rtw[i] = (flags[i / 2] & kElastic) ? -t[i] * w[i] : 0.f;
+}
+
+/** A failure in the first interior-point iteration: the QP has no step (done 3). */
+__global__ void qp_first_failure_kernel(size_t num_problems, int *done) {
+  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (p < num_problems && done[p] == 2) {
+    done[p] = 3;
+  }
 }
 
 /** The step length of each subproblem: 0.99 of the boundary step, 0 when done or failed. */
@@ -1345,6 +1367,12 @@ size_t InteriorPointQp::Solve(cudaStream_t stream, const Problem &problem, Linea
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       Fill(stream, alpha_.data(), num_problems_, 1.f);
       Direction(stream, system, rows, row_problem);
+    }
+    if (k == 0) {
+      // A QP that fails before its first step has no step at all (3); a later failure stops it
+      // with the step it reached (2).
+      qp_first_failure_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, done_.data());
+      THROW_ON_CUDA_ERROR(cudaGetLastError());
     }
     qp_final_alpha_kernel<<<pb, kThreads, 0, stream>>>(num_problems_, done_.data(), alpha_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());

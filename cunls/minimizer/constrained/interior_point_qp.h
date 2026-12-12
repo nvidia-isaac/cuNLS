@@ -262,6 +262,15 @@ class InteriorPointQp {
   /** @brief The QP step δ per column of the last Solve(). */
   const dvector<float> &Step() const { return step_; }
 
+  /**
+   * @brief Per subproblem, the outcome of the last Solve(): 3 where its QP
+   * failed before its first step (a failed factorization or a non-finite
+   * direction: Step() is 0 there, no solution); 2 where it failed later (it
+   * stopped with the step it had reached, as it does near convergence when
+   * the row weights overflow); otherwise 0 or 1.
+   */
+  const int *Outcome() const { return done_.data(); }
+
   /** @brief ν[p] = 1.1 max |z| + 1e-3 over the constraint rows of p (merit weights). */
   void MeritWeights(cudaStream_t stream, const ConstraintRows &rows, float *nu) const;
 

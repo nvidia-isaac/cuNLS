@@ -222,8 +222,8 @@ class Scene {
           }
           const bool equality = t.constraint->Kind() == ConstraintKind::kEquality;
           const double viol = equality ? std::fabs(v) : std::max(v, 0.0);
-          // NaN fails: !(viol <= current) keeps the NaN.
-          if (!(viol <= violation[p])) {
+          // NaN sticks: a NaN row is not overwritten by a later finite one.
+          if (!std::isnan(violation[p]) && !(viol <= violation[p])) {
             violation[p] = viol;
           }
           if (!(viol <= batch_worst)) {
@@ -746,7 +746,9 @@ void Compare(const std::string &name, const std::string &a_name, const Outcome &
   double worst = -INFINITY;
   size_t worst_p = 0;
   for (size_t p = 0; p < a.objective.size(); ++p) {
-    if (a.violation[p] <= kFeasibleTolerance && b.violation[p] <= kFeasibleTolerance) {
+    // Feasible in both, with finite objectives (std::sort needs an ordering).
+    if (a.violation[p] <= kFeasibleTolerance && b.violation[p] <= kFeasibleTolerance &&
+        std::isfinite(a.objective[p]) && std::isfinite(b.objective[p])) {
       rel.push_back((a.objective[p] - b.objective[p]) / std::max(std::fabs(b.objective[p]), 1e-6));
       if (rel.back() > worst) {
         worst = rel.back();
@@ -912,6 +914,9 @@ TEST(SqpBenchmark, DISABLED_CarTrajectories) {
 TEST(SqpBenchmark, DISABLED_LongTrajectory) {
   for (int N : {1000, 10000, 100000}) {
     for (S solver : {S::BlockSparseCholesky, S::cuDSS}) {
+      if (solver == S::cuDSS && !test_utils::kCuDSSEnabled) {
+        continue;  // a build without cuDSS
+      }
       Bench(
           "long_" + std::to_string(N), solver, false,
           [&](Scene &s) { AddCars(s, 1, N, 25, 4, 31, 15.f, true); }, Reps(N >= 100000 ? 2 : 3));

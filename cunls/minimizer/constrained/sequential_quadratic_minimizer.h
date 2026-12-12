@@ -51,8 +51,10 @@ namespace cunls {
  *   qp_iterations interior-point iterations and max_line_search_steps
  *   line-search evaluations, no host synchronization, the outcome of each
  *   subproblem on the device (SubproblemTerminationReasons(), NotDetermined
- *   for those still iterating) and NaN costs in the summary. With reuse_structure, a call on a
- * structure Initialize() set up allocates nothing and can be captured in a CUDA graph.
+ *   for those still iterating) and NaN costs in the summary. With
+ *   reuse_structure, a call on a structure Initialize() set up allocates
+ *   nothing and can be captured in a CUDA graph, unless a constraint batch is
+ *   numerically differentiated (that is rejected during a capture).
  * - base_options.reuse_structure: see MinimizerOptions::reuse_structure.
  * - base_options.jacobian_mode / numeric_diff_options: apply to constraint
  *   batches too (their scaled rows are differentiated).
@@ -176,11 +178,14 @@ struct SequentialQuadraticMinimizerOptions {
  * StateTolerance (feasible, negligible QP step), RelativeReductionTolerance
  * (feasible, negligible predicted decrease), NoCostDecrease (feasible, no
  * more progress), Infeasible (no progress while infeasible), NonFiniteCost
- * (a non-finite cost or constraint value), MaxIterations (still iterating at
- * the end of a converging call), NoFreeStates. MinimizerSummary::num_iterations
- * counts the SQP iterations, num_inner_iterations the interior-point ones. Unlike the augmented
- * Lagrangian, nothing grows a penalty: the constraints hold to constraint_tolerance once the
- * iteration converges, in float32.
+ * (a non-finite cost or constraint value), NonFiniteStep (its QP kept
+ * failing: a failed factorization or a non-finite direction, even at the
+ * largest damping), MaxIterations (still iterating at the end of a converging
+ * call), NoFreeStates (also checked for feasibility: an infeasible problem
+ * without free states is Infeasible). MinimizerSummary::num_iterations counts
+ * the SQP iterations, num_inner_iterations the interior-point ones. Unlike the
+ * augmented Lagrangian, nothing grows a penalty: the constraints hold to
+ * constraint_tolerance once the iteration converges, in float32.
  *
  * Constraint batches are read only through EvaluateConstraint (their values
  * and Jacobians, numerically differentiated for kNumeric batches); their
@@ -279,7 +284,8 @@ class SequentialQuadraticMinimizer : public Minimizer {
   dvector<float> objective_, violation_sum_, violation_max_;  ///< At the iterate.
   dvector<float> previous_objective_;                         ///< Before the last step.
   dvector<float> previous_violation_;                         ///< Σ violation before it.
-  dvector<float> penalty_;                                    ///< Elastic penalty M.
+  dvector<float> previous_violation_max_;  ///< Largest violation before the step.
+  dvector<float> penalty_;                 ///< Elastic penalty M.
   dvector<float> trial_objective_, trial_violation_sum_, trial_violation_max_;
   dvector<float> alpha_, accepted_alpha_;       ///< Line search.
   dvector<float> step_squared_;                 ///< ‖δ‖² of the QP step.

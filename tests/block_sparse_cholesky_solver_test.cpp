@@ -519,6 +519,8 @@ TEST_P(BlockSparseCholeskyBatchTest, ReportsNonPositiveDefinite) {
     for (float v : x) finite = finite && std::isfinite(v);
     if (checks) {
       EXPECT_FALSE(ok);
+      // The failed factors are not reused: a further solve fails as well.
+      EXPECT_FALSE(solver.Solve(stream.GetStream(), d.rhs, d.result));
     } else {
       EXPECT_TRUE(ok);
       EXPECT_FALSE(finite);

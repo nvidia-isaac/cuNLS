@@ -431,6 +431,7 @@ bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem
   const CSRSparseMatrix &spd_matrix = *pattern.csr;
   num_rows_ = spd_matrix.NumRows();
   factored_ = false;
+  factor_failed_ = false;
   const auto &batches = problem.GetStateBatches();
   const auto &stage_ids = problem.StateStages();
   const auto &problem_ids = problem.StateProblemIds();
@@ -545,6 +546,7 @@ SolverMatrixStorage BlockTridiagonalSolver::MatrixStorage(cudaStream_t stream) {
 bool BlockTridiagonalSolver::Factorize(cudaStream_t, const int *) {
   // Factored by the next Solve(), fused with its substitutions (one kernel).
   factored_ = false;
+  factor_failed_ = false;
   return true;
 }
 
@@ -558,7 +560,11 @@ bool BlockTridiagonalSolver::Solve(cudaStream_t stream, const dvector<float> &rh
   }
   if (!factored_) {
     factored_ = true;
-    return FactorAndSolve(stream, rhs, x);
+    factor_failed_ = !FactorAndSolve(stream, rhs, x);
+    return !factor_failed_;
+  }
+  if (factor_failed_) {
+    return false;  // the factors of a failed factorization are not reused
   }
   return SubstituteOnly(stream, rhs, x);
 }

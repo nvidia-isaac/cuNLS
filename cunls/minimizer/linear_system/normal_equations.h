@@ -118,6 +118,9 @@ class NormalEquations : public LinearSystem {
   /// Values of the constraint term C (AssembleConstraintTerm()), laid out like H; sized on
   /// first use.
   dvector<float> constraint_values_;
+  /// constraint_values_ hold a C of the current pattern (AssembleConstraintTerm() since the
+  /// last Initialize()).
+  bool constraint_assembled_ = false;
   JacobianLayout layout_;  ///< Layout(): the assembler's buffer, natural order.
 
   // Scratch of MultiplyHessian().

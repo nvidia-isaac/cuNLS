@@ -111,6 +111,8 @@ class BlockSparseCholeskySolver : public SparseLinearSolver {
    * replay the program without its updates: the factor launches substitute
    * forward with the stored panels (a root, which keeps no factor, factors
    * again from its storage), then the backward launches.
+   * A failed factorization (safety checks) fails every later call too,
+   * until the next Factorize().
    */
   bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) override;
 
@@ -128,6 +130,9 @@ class BlockSparseCholeskySolver : public SparseLinearSolver {
   bool safety_checks_ = true;        ///< Read back the failure flag after each factorization.
   const int *row_active_ = nullptr;  ///< Factorize(): needed rows, or nullptr for all.
   bool factored_ = false;            ///< The panels hold the factors of the stored matrix.
+  /// The factoring Solve() found a failed pivot (safety checks): later solves fail too,
+  /// until the next Factorize().
+  bool factor_failed_ = false;
 
   // Device copies of the plan.
   dvector<int> perm_;                              ///< Permuted column -> original column.

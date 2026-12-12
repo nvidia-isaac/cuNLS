@@ -594,6 +594,8 @@ class Controller:
             o.base_options.reuse_structure = True
             o.qp_iterations = int(qp_iterations)
             self.solver = pycunls.SequentialQuadraticMinimizer(o)
+            # Its structure setup now, so the real-time calls allocate nothing (and can be captured).
+            self.solver.initialize(stream, self.problem)
         else:
             outer, inner = self._real_time
             o.base_options.real_time = True
@@ -610,6 +612,7 @@ class Controller:
             o.warm_start = True
             # A new minimizer: warm_start takes the multipliers and penalties from the batches.
             self.solver = pycunls.AugmentedLagrangianMinimizer(o)
+            self.solver.initialize(stream, self.problem)
         return self.summary
 
     def shift(self):
