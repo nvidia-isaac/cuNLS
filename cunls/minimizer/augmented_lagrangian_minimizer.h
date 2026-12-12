@@ -181,18 +181,6 @@ struct AugmentedLagrangianMinimizerSummary {
   bool Converged() const { return status == AugmentedLagrangianMinimizerStatus::kConverged; }
 };
 
-namespace internal {
-
-/** @brief A constraint batch of the problem, as found by AugmentedLagrangianMinimizer. */
-struct ConstraintBatchState {
-  size_t residual_batch;             ///< Index into Problem::GetResidualBatches().
-  ConstraintFactorBatchBase *batch;  ///< The constraint batch.
-  size_t num_factors;                ///< Active factors at the start of the solve.
-  dvector<int> factor_problem;       ///< Per factor: subproblem (empty: all 0).
-};
-
-}  // namespace internal
-
 /**
  * @brief Solves problems with constraint factor batches
  * (ConstraintFactorBatchBase: ConstraintFactorBatch, BoundFactorBatch) or

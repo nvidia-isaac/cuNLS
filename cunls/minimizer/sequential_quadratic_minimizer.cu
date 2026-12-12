@@ -407,15 +407,7 @@ void SequentialQuadraticMinimizer::Initialize(cudaStream_t stream, const Problem
 void SequentialQuadraticMinimizer::SetUp(cudaStream_t stream, const Problem &problem) {
   structure_ = {};
   const MinimizerOptions &base = options_.base_options;
-  const int lossy = internal::ConstraintRows::FindConstraintWithLoss(problem);
-  if (lossy >= 0) {
-    const std::string msg = "SequentialQuadraticMinimizer: constraint batch (residual batch " +
-                            std::to_string(lossy) +
-                            ") has a robust loss (got a loss, expected none: constraints are "
-                            "hard). Fix: add it without a loss.";
-    LogError(msg);
-    throw std::invalid_argument(msg);
-  }
+  internal::RejectConstraintLosses(problem, "SequentialQuadraticMinimizer");
   internal::SetUpStructure(stream, problem, base, state_ops_, system_);
   for (StateBatch *batch : problem.GetStateBatches()) {
     RefreshDerivedStateData(batch, stream);

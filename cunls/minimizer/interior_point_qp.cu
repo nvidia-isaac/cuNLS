@@ -898,22 +898,21 @@ void ConstraintRows::SetUp(cudaStream_t stream, const Problem &problem, const Li
   HessianStructureBuilder columns;
   columns.ResolveColumns(stream, problem, num_cols);
 
-  // Constraint batches: their rows in natural factor order.
+  // Constraint batches (with the subproblem of every factor): their rows in natural factor order.
+  std::vector<ConstraintBatchState> found = FindConstraintBatches(stream, problem, true);
   size_t system_jacobian = 0, a_offset = 0;
+  size_t next = 0;
   for (size_t i = 0; i < residual_batches.size(); ++i) {
     FactorBatch *fb = residual_batches[i].GetFactorBatch();
     const size_t n = fb->NumActiveFactors(), m = fb->ResidualsSize();
     const std::vector<size_t> sizes = fb->StateSizes();
     const size_t cols = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
-    auto *c = dynamic_cast<ConstraintFactorBatchBase *>(fb);
-    if (c != nullptr) {
+    if (next < found.size() && found[next].residual_batch == i) {
       is_constraint_[i] = true;
       is_objective_[i] = false;
       batches_.emplace_back();
       Batch &b = batches_.back();
-      b.residual_batch = i;
-      b.batch = c;
-      b.num_factors = n;
+      b.found = std::move(found[next++]);
       if (n > 0) {
         std::vector<int> slot_of_col, offset_of_col;
         for (size_t k = 0; k < sizes.size(); ++k) {
@@ -930,8 +929,6 @@ void ConstraintRows::SetUp(cudaStream_t stream, const Problem &problem, const Li
             columns.FactorCols().data() + layout.col_offset, d_slot.data(), d_offset.data(),
             b.factor_columns.data());
         THROW_ON_CUDA_ERROR(cudaGetLastError());
-        b.factor_problem.resize(n);
-        ComputeFactorProblemIds(stream, problem, i, b.factor_problem.data());
         // The temporaries are freed at scope end: finish their use first.
         THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
       }
@@ -941,11 +938,11 @@ void ConstraintRows::SetUp(cudaStream_t stream, const Problem &problem, const Li
       g.jacobian_offset = a_offset;
       g.system_jacobian_offset = system_jacobian;
       g.factor_columns = b.factor_columns.data();
-      g.factor_problem = b.factor_problem.data();
+      g.factor_problem = b.found.factor_problem.data();
       g.order = system.EvaluationOrder(i);
       g.rows = static_cast<int>(m);
       g.cols = static_cast<int>(cols);
-      g.equality = c->Kind() == ConstraintKind::kEquality ? 1 : 0;
+      g.equality = b.found.batch->Kind() == ConstraintKind::kEquality ? 1 : 0;
       num_pairs_ += n * m;
       num_entries_ += n * cols;
       a_offset += n * m * cols;
@@ -1020,12 +1017,12 @@ void ConstraintRows::SetUp(cudaStream_t stream, const Problem &problem, const Li
   std::vector<ConstraintSegment> table;
   for (const Batch &b : batches_) {
     table.push_back(b.segment);
-    const size_t n = b.num_factors * b.segment.rows;
+    const size_t n = b.found.num_factors * b.segment.rows;
     if (n == 0) {
       continue;
     }
     constraint_pairs_kernel<<<Blocks(n), kThreads, 0, stream>>>(
-        b.num_factors, b.segment.rows, b.factor_problem.data(), b.segment.equality != 0,
+        b.found.num_factors, b.segment.rows, b.found.factor_problem.data(), b.segment.equality != 0,
         pair_problem_.data() + b.segment.row_begin, pair_flags_.data() + b.segment.row_begin);
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
@@ -1045,23 +1042,24 @@ void ConstraintRows::Linearize(cudaStream_t stream, const Problem &problem,
                                NumericDiffJacobianBuilder &numeric_diff) {
   const auto &state_pointers = state.GetStatePointers();
   for (const Batch &b : batches_) {
-    if (b.num_factors == 0) {
+    if (b.found.num_factors == 0) {
       continue;
     }
     float *values = values_.data() + b.segment.row_begin;
     float *jacobians = a_.data() + b.segment.jacobian_offset;
-    float const *const *ptrs = state_pointers[b.residual_batch].data();
-    const bool numeric =
-        problem.JacobianModeFor(b.residual_batch, options.jacobian_mode) == JacobianMode::kNumeric;
-    const ConstraintFactorBatchBase *batch = b.batch;
+    float const *const *ptrs = state_pointers[b.found.residual_batch].data();
+    const bool numeric = problem.JacobianModeFor(b.found.residual_batch, options.jacobian_mode) ==
+                         JacobianMode::kNumeric;
+    const ConstraintFactorBatchBase *batch = b.found.batch;
     if (!batch->EvaluateConstraint(values, numeric ? nullptr : jacobians, ptrs, stream)) {
       throw std::runtime_error(
-          "SequentialQuadraticMinimizer: constraint batch " + std::to_string(b.residual_batch) +
+          "SequentialQuadraticMinimizer: constraint batch " +
+          std::to_string(b.found.residual_batch) +
           " failed to evaluate (its EvaluateConstraint() returned false). Fix: check the "
           "factor's inputs and its Evaluate().");
     }
     if (numeric) {
-      numeric_diff.Compute(stream, problem, b.residual_batch, state, values, jacobians,
+      numeric_diff.Compute(stream, problem, b.found.residual_batch, state, values, jacobians,
                            options.numeric_diff_options,
                            [batch](float *out, float const *const *p, cudaStream_t s) {
                              return batch->EvaluateConstraint(out, nullptr, p, s);
@@ -1159,13 +1157,14 @@ void ConstraintRows::Evaluate(cudaStream_t stream, const MinimizerState &state,
                               float *values) const {
   const auto &state_pointers = state.GetStatePointers();
   for (const Batch &b : batches_) {
-    if (b.num_factors == 0) {
+    if (b.found.num_factors == 0) {
       continue;
     }
-    if (!b.batch->EvaluateConstraint(values + b.segment.row_begin, nullptr,
-                                     state_pointers[b.residual_batch].data(), stream)) {
+    if (!b.found.batch->EvaluateConstraint(values + b.segment.row_begin, nullptr,
+                                           state_pointers[b.found.residual_batch].data(), stream)) {
       throw std::runtime_error(
-          "SequentialQuadraticMinimizer: constraint batch " + std::to_string(b.residual_batch) +
+          "SequentialQuadraticMinimizer: constraint batch " +
+          std::to_string(b.found.residual_batch) +
           " failed to evaluate (its EvaluateConstraint() returned false). Fix: check the "
           "factor's inputs and its Evaluate().");
     }
@@ -1174,27 +1173,15 @@ void ConstraintRows::Evaluate(cudaStream_t stream, const MinimizerState &state,
 
 void ConstraintRows::WriteMultipliers(cudaStream_t stream, const float *z) const {
   for (const Batch &b : batches_) {
-    const size_t n = b.num_factors * b.segment.rows;
-    if (n == 0 || b.batch->Multipliers() == nullptr) {
+    const size_t n = b.found.num_factors * b.segment.rows;
+    if (n == 0 || b.found.batch->Multipliers() == nullptr) {
       continue;
     }
     multipliers_kernel<<<Blocks(n), kThreads, 0, stream>>>(
         n, pair_flags_.data() + b.segment.row_begin, z + 2 * b.segment.row_begin,
-        b.batch->Multipliers());
+        b.found.batch->Multipliers());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
-}
-
-int ConstraintRows::FindConstraintWithLoss(const Problem &problem) {
-  const auto &residual_batches = problem.GetResidualBatches();
-  for (size_t i = 0; i < residual_batches.size(); ++i) {
-    if (dynamic_cast<const ConstraintFactorBatchBase *>(residual_batches[i].GetFactorBatch()) !=
-            nullptr &&
-        residual_batches[i].GetLossFunction() != nullptr) {
-      return static_cast<int>(i);
-    }
-  }
-  return -1;
 }
 
 // ---------------------------------------------------------------------------

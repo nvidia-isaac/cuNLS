@@ -20,7 +20,9 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
 - `gauss_newton_minimizer.h`, `levenberg_marquardt_minimizer.h` (per-subproblem λ, fused
   λ-update + damping kernel; all LM state lives there).
 - `problem_partition.h`: `ProblemPartition` (subproblem maps and sums, the device step decision
-  `StepControl`, deterministic reductions, one-subproblem fast paths).
+  `StepControl`, deterministic reductions, one-subproblem fast paths); `ComputeFactorProblemIds`;
+  `internal::FindConstraintBatches` / `RejectConstraintLosses`, the constraint-batch discovery the
+  AL and the SQP share.
 - `augmented_lagrangian_minimizer.h`: AL outer loop around a GN / LM `Minimizer &`; finds
   constraint batches by type; per-subproblem penalties and stopping on the device. The only solver
   of box-bounded states: clamps initial free states into the box, and `HoldActiveBounds` (as

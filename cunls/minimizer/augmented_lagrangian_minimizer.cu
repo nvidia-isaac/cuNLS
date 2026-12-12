@@ -395,35 +395,17 @@ void FillStatus(const float *out, AugmentedLagrangianMinimizerSummary &summary) 
  * count and number of state pointers (the inner minimizer checks the same).
  */
 /**
- * @brief The problem's constraint batches (with their active counts), and the
- * signature of warm starts: each batch with its count, then the subproblem count.
+ * @brief The signature of warm starts: each constraint batch with its count,
+ * then the subproblem count.
  */
-std::vector<ConstraintBatchState> CollectConstraints(
-    const Problem &problem, std::vector<std::pair<const void *, size_t>> *signature) {
-  const auto &residual_batches = problem.GetResidualBatches();
-  std::vector<ConstraintBatchState> constraints;
-  signature->clear();
-  for (size_t i = 0; i < residual_batches.size(); ++i) {
-    auto *batch = dynamic_cast<ConstraintFactorBatchBase *>(residual_batches[i].GetFactorBatch());
-    if (batch == nullptr) continue;
-    constraints.push_back({i, batch, batch->NumActiveFactors(), {}});
-    signature->emplace_back(batch, batch->NumActiveFactors());
+std::vector<std::pair<const void *, size_t>> ConstraintSignature(
+    const std::vector<ConstraintBatchState> &constraints, const Problem &problem) {
+  std::vector<std::pair<const void *, size_t>> signature;
+  for (const ConstraintBatchState &con : constraints) {
+    signature.emplace_back(con.batch, con.num_factors);
   }
-  signature->emplace_back(nullptr, problem.NumProblems());
-  return constraints;
-}
-
-/** @brief A robust loss on a constraint batch is rejected (constraints are hard). */
-void RejectConstraintLosses(const Problem &problem) {
-  for (const auto &rb : problem.GetResidualBatches()) {
-    const LossFunctionBatch *loss = rb.GetLossFunction();
-    if (loss != nullptr && dynamic_cast<const TrivialLossFunctionBatch *>(loss) == nullptr &&
-        dynamic_cast<const ConstraintFactorBatchBase *>(rb.GetFactorBatch()) != nullptr) {
-      throw std::invalid_argument(
-          "AugmentedLagrangianMinimizer: a constraint factor batch has a robust loss; "
-          "constraints are hard and take no loss (robust losses belong on objective factors)");
-    }
-  }
+  signature.emplace_back(nullptr, problem.NumProblems());
+  return signature;
 }
 
 std::vector<size_t> SizeSignature(const Problem &problem) {
@@ -555,20 +537,18 @@ void AugmentedLagrangianMinimizer::UpdateBoundedStates(cudaStream_t stream, cons
 
 void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &problem) {
   problem.CheckSizes();
-  std::vector<std::pair<const void *, size_t>> signature;
-  constraints_ = CollectConstraints(problem, &signature);
+  // The pointer tables of the constraint evaluations (the inner solver prepares its own), then
+  // the constraint batches with the subproblem of every factor (one subproblem: none needed).
+  if (!internal::FindConstraintBatches(stream, problem, /*subproblems=*/false).empty()) {
+    problem.PrepareStatePointers(stream);
+  }
+  num_problems_ = problem.NumProblems();
+  constraints_ = internal::FindConstraintBatches(stream, problem, num_problems_ > 1);
+  std::vector<std::pair<const void *, size_t>> signature =
+      ConstraintSignature(constraints_, problem);
   const bool same_constraints = signature == signature_ && problem_ == &problem;
   problem_ = nullptr;  // not set up until the setup below completes
   UpdateBoundedStates(stream, problem, true);
-  // The pointer tables of the constraint evaluations (the inner solver prepares its own).
-  if (!constraints_.empty()) problem.PrepareStatePointers(stream);
-  num_problems_ = problem.NumProblems();
-  for (ConstraintBatchState &con : constraints_) {
-    if (num_problems_ > 1 && con.num_factors > 0) {
-      con.factor_problem.resize(con.num_factors);
-      ComputeFactorProblemIds(stream, problem, con.residual_batch, con.factor_problem.data());
-    }
-  }
   // The buffers of the outer loop (none is allocated in a call, so a call can be
   // captured). Penalties, multipliers and violation history of a new constraint
   // layout start as in a first call.
@@ -603,7 +583,7 @@ void AugmentedLagrangianMinimizer::Initialize(cudaStream_t stream, const Problem
         "graph, but the setup synchronizes. Fix: call Initialize() before the capture.");
   }
   problem.CheckDevice("AugmentedLagrangianMinimizer::Initialize", stream, &device_);
-  RejectConstraintLosses(problem);
+  internal::RejectConstraintLosses(problem, "AugmentedLagrangianMinimizer");
   SetUp(stream, problem);
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 }
@@ -614,7 +594,7 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   // A robust loss on the objective is fine (the inner solver applies it); on a
   // constraint it would down-weight large violations of a hard constraint and
   // corrupt the multiplier update, so it is rejected.
-  RejectConstraintLosses(problem);
+  internal::RejectConstraintLosses(problem, "AugmentedLagrangianMinimizer");
   const auto start = std::chrono::steady_clock::now();
   AugmentedLagrangianMinimizerSummary summary;
   summary.num_problems = problem.NumProblems();
@@ -624,8 +604,10 @@ AugmentedLagrangianMinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaS
   };
 
   // Constraint batches, and whether they are the ones of the last setup.
-  std::vector<std::pair<const void *, size_t>> signature;
-  const std::vector<ConstraintBatchState> constraints = CollectConstraints(problem, &signature);
+  const std::vector<ConstraintBatchState> constraints =
+      internal::FindConstraintBatches(stream, problem, false);
+  const std::vector<std::pair<const void *, size_t>> signature =
+      ConstraintSignature(constraints, problem);
   const bool same_constraints = signature == signature_ && problem_ == &problem;
   const bool warm = options_.warm_start && same_constraints;
   // Structure reuse across calls: the caller vouches for an unchanged

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "cunls/common/types.h"
+#include "cunls/minimizer/problem_partition.h"
 
 namespace cunls {
 
@@ -32,7 +33,6 @@ class NumericDiffJacobianBuilder;
 struct MinimizerOptions;
 class MinimizerState;
 class Problem;
-class ProblemPartition;
 
 namespace internal {
 
@@ -156,12 +156,6 @@ class ConstraintRows {
    */
   void WriteMultipliers(cudaStream_t stream, const float *z) const;
 
-  /**
-   * @brief Whether a constraint batch uses a robust loss (constraints are hard),
-   * as the index of the first such residual batch, or -1.
-   */
-  static int FindConstraintWithLoss(const Problem &problem);
-
   /** @brief Subproblem of each pair. */
   const int *PairProblem() const { return pair_problem_.data(); }
   /** @brief Flags of each pair (see the kPair* constants of the implementation). */
@@ -176,12 +170,9 @@ class ConstraintRows {
  private:
   /** @brief A constraint batch as the rows see it. */
   struct Batch {
-    size_t residual_batch = 0;                   ///< Index into Problem::GetResidualBatches().
-    ConstraintFactorBatchBase *batch = nullptr;  ///< The batch.
-    size_t num_factors = 0;                      ///< Active factors at the setup.
-    ConstraintSegment segment;                   ///< Its table entry.
-    dvector<int> factor_columns;                 ///< ConstraintSegment::factor_columns.
-    dvector<int> factor_problem;                 ///< ConstraintSegment::factor_problem.
+    ConstraintBatchState found;   ///< FindConstraintBatches' record (with factor_problem).
+    ConstraintSegment segment;    ///< Its table entry.
+    dvector<int> factor_columns;  ///< ConstraintSegment::factor_columns.
   };
 
   /** @brief The bounded free components of one state batch. */
