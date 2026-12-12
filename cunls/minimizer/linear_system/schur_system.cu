@@ -2016,10 +2016,10 @@ bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<
     }
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
-  if (!solver_->Factorize(stream, nullptr) ||
-      !solver_->Solve(stream, reduced_rhs_, reduced_step_)) {
-    return false;
-  }
+  // A failure still gives a step: its entries that depend on a failed pivot are non-finite
+  // (SparseLinearSolver::Solve), so only those subproblems' steps are rejected.
+  const bool factored = solver_->Factorize(stream, nullptr);
+  bool ok = solver_->Solve(stream, reduced_rhs_, reduced_step_) && factored;
   step.resize(num_cols_);
   if (num_retained_cols_ > 0) {
     ScatterRetainedKernel<<<Blocks(num_retained_cols_), kThreads, 0, stream>>>(
@@ -2039,9 +2039,9 @@ bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<
   }
   if (check_failures_ && ReadBack(stream, failure_.data()) != 0) {
     LogError("Schur complement: a landmark block could not be factored (non-finite values)");
-    return false;
+    ok = false;
   }
-  return true;
+  return ok;
 }
 
 void SchurSystem::MultiplyHessian(cudaStream_t stream, const dvector<float> &x,

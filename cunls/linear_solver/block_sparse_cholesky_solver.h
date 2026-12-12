@@ -111,8 +111,9 @@ class BlockSparseCholeskySolver : public SparseLinearSolver {
    * replay the program without its updates: the factor launches substitute
    * forward with the stored panels (a root, which keeps no factor, factors
    * again from its storage), then the backward launches.
-   * A failed factorization (safety checks) fails every later call too,
-   * until the next Factorize().
+   * A failed factorization (safety checks) returns false from every later
+   * call too, until the next Factorize(); the failed subproblems' entries of
+   * `x` are non-finite, the others valid.
    */
   bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) override;
 

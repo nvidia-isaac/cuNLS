@@ -153,15 +153,24 @@ __global__ void bound_pairs_kernel(size_t n, const int *column, const int *row_p
   pair_flags[k] = kHasMinus;
 }
 
-/** The constraint batch of row i (or of (item, column) entry i with `entries`). */
+/**
+ * The constraint batch of row i (or of (item, column) entry i with `entries`): the last
+ * segment whose start is <= i (binary search; empty batches share their successor's start,
+ * and the last of them wins).
+ */
 __device__ __forceinline__ int SegmentOf(const ConstraintSegment *segments, int num_segments,
                                          size_t i, bool entries) {
-  int s = 0;
-  while (s + 1 < num_segments &&
-         (entries ? segments[s + 1].entry_begin : segments[s + 1].row_begin) <= i) {
-    ++s;
+  int lo = 0, hi = num_segments - 1;  // the answer lies in [lo, hi]
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) / 2;
+    const size_t start = entries ? segments[mid].entry_begin : segments[mid].row_begin;
+    if (start <= i) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return s;
+  return lo;
 }
 
 /** Right-hand sides of constraint pairs: a·δ <= -c (and -a·δ <= c for equalities). */
@@ -303,10 +312,11 @@ __global__ void violation_kernel(size_t num_rows, const ConstraintSegment *segme
     const float c = values[i];
     const bool equality = g.equality != 0;
     p = g.factor_problem[(i - g.row_begin) / g.rows];
-    // NaN, +inf, or an infinite equality value: the sum becomes non-finite (a
-    // failure); an inequality at -inf always holds.
+    // NaN, +inf, or an infinite equality value: the sum and the maximum become
+    // non-finite (a failure); an inequality at -inf always holds.
     if (isnan(c) || (isinf(c) && (equality || c > 0.f))) {
       v = fabsf(c);
+      m = INFINITY;
     } else {
       v = equality ? fabsf(c) : fmaxf(c, 0.f);
       m = v;

@@ -161,23 +161,13 @@ __global__ void row_count_kernel(size_t num_pairs, const int *flags, const int *
 }
 
 /**
- * Interior-point start of the running subproblems: centred rows, elastic rows
- * dual feasible (z + w = M); the others keep their rows (multipliers, active set).
+ * Cold start of row i (pair i / 2): centred rows, elastic rows dual feasible
+ * (z + w = M).
  */
-__global__ void qp_start_kernel(size_t num_pairs, const int *flags, const int *pair_problem,
-                                const int *active, const float *b_plus, const float *b_minus,
-                                const float *penalty, float *s, float *z, float *t, float *w) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= 2 * num_pairs) {
-    return;
-  }
+__device__ void ColdStartRow(size_t i, int f, float M, const float *b_plus, const float *b_minus,
+                             float *s, float *z, float *t, float *w) {
   const size_t pair = i / 2;
-  if (active[pair_problem[pair]] == 0) {
-    return;
-  }
-  const float M = penalty[pair_problem[pair]];
   const bool minus = i & 1;
-  const int f = flags[pair];
   const float mu0 = 1e-2f;
   if (f & kEquality) {
     // λ = 0, w± = M, and t⁺ - t⁻ = -b at δ = 0 (row 2p: t⁺, row 2p + 1: t⁻).
@@ -210,35 +200,31 @@ __global__ void qp_start_kernel(size_t num_pairs, const int *flags, const int *p
 }
 
 /**
- * Warm start of the running subproblems from the previous QP's rows: the
+ * Warm start of row i (pair i / 2) from the previous QP's rows: the
  * multipliers kept (shifted into the interior), the slacks recomputed for the
  * new right-hand sides at δ = 0.
  */
-__global__ void qp_warm_start_kernel(size_t num_pairs, const int *flags, const int *pair_problem,
-                                     const int *active, const float *b_plus, const float *b_minus,
-                                     const float *penalty, float *s, float *z, float *t, float *w) {
-  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (i >= 2 * num_pairs) {
-    return;
-  }
+__device__ void WarmStartRow(size_t i, int f, float M, const float *b_plus, const float *b_minus,
+                             float *s, float *z, float *t, float *w) {
   const size_t pair = i / 2;
-  if (active[pair_problem[pair]] == 0) {
-    return;
-  }
-  const float M = penalty[pair_problem[pair]];
   const bool minus = i & 1;
-  const int f = flags[pair];
   const float floor = 1e-4f;
   if (f & kEquality) {
+    // Both rows share the multiplier z[2 pair]: the plus row's thread reads it and
+    // initializes both rows (no other thread touches it).
+    if (minus) {
+      return;
+    }
     const bool present = f & kPlusPresent;
     const float b = b_plus[pair];
-    const float lambda = fminf(fmaxf(z[2 * pair], -0.9f * M), 0.9f * M);
-    if (!minus) {
-      z[i] = present ? lambda : 0.f;
-    }
-    s[i] = 0.f;
-    w[i] = minus ? M + lambda : M - lambda;
-    t[i] = present ? (minus ? fmaxf(b, 0.f) : fmaxf(-b, 0.f)) + floor : 0.f;
+    const float old = isfinite(z[i]) ? z[i] : 0.f;
+    const float lambda = fminf(fmaxf(old, -0.9f * M), 0.9f * M);
+    z[i] = present ? lambda : 0.f;
+    s[i] = s[i + 1] = 0.f;
+    w[i] = M - lambda;
+    w[i + 1] = M + lambda;
+    t[i] = present ? fmaxf(-b, 0.f) + floor : 0.f;
+    t[i + 1] = present ? fmaxf(b, 0.f) + floor : 0.f;
     return;
   }
   const bool present = minus ? (f & kMinusPresent) : (f & kPlusPresent);
@@ -260,6 +246,40 @@ __global__ void qp_warm_start_kernel(size_t num_pairs, const int *flags, const i
     s[i] = fmaxf(b, floor);
     t[i] = 0.f;
     w[i] = 1.f;
+  }
+}
+
+/**
+ * Start of the running subproblems: a warm start (with `warm_start`) of those
+ * whose rows hold a QP (started[p]), a cold start of the others; the
+ * subproblems that are not running keep their rows (multipliers, active set).
+ * Decided on the device, so a replayed CUDA graph warm-starts too.
+ */
+__global__ void qp_start_kernel(size_t num_pairs, const int *flags, const int *pair_problem,
+                                const int *active, const int *started, bool warm_start,
+                                const float *b_plus, const float *b_minus, const float *penalty,
+                                float *s, float *z, float *t, float *w) {
+  const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (i >= 2 * num_pairs) {
+    return;
+  }
+  const int p = pair_problem[i / 2];
+  if (active[p] == 0) {
+    return;
+  }
+  const int f = flags[i / 2];
+  if (warm_start && started[p] != 0) {
+    WarmStartRow(i, f, penalty[p], b_plus, b_minus, s, z, t, w);
+  } else {
+    ColdStartRow(i, f, penalty[p], b_plus, b_minus, s, z, t, w);
+  }
+}
+
+/** started[p] = 1 for the running subproblems (after qp_start_kernel: their rows hold a QP). */
+__global__ void mark_started_kernel(size_t num_problems, const int *active, int *started) {
+  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (p < num_problems && active[p] != 0) {
+    started[p] = 1;
   }
 }
 
@@ -453,10 +473,9 @@ __global__ void qp_check_direction_kernel(size_t n, const int *row_problem, floa
     return;
   }
   // A QP still running failed; a finished one keeps its step (its later directions are not used).
-  int &o = outcome[ProblemOf(row_problem, i)];
-  if (o == kRunning) {
-    o = kStopped;
-  }
+  // Running -> Stopped only (a finished QP keeps its outcome); atomic, as other threads of the
+  // subproblem may do the same.
+  atomicCAS(outcome + ProblemOf(row_problem, i), kRunning, kStopped);
   direction[i] = 0.f;
 }
 
@@ -515,10 +534,8 @@ __device__ float QpRowStepsPair(size_t pair, const int *flags, const int *pair_p
     }
   }
   if (bad) {
-    int &o = outcome[pair_problem[pair]];
-    if (o == kRunning) {  // a finished QP keeps its step
-      o = kStopped;
-    }
+    // Running -> Stopped only (a finished QP keeps its step), atomically.
+    atomicCAS(outcome + pair_problem[pair], kRunning, kStopped);
     return 1.f;
   }
   return a;
@@ -701,6 +718,9 @@ void InteriorPointQp::SetUp(const ConstraintRows &rows, size_t num_cols, size_t 
     v->resize(num_problems);
   }
   outcome_.resize(num_problems);
+  // No subproblem's rows hold a QP yet: the first Start() of each is cold.
+  started_.resize(num_problems);
+  THROW_ON_CUDA_ERROR(cudaMemset(started_.data(), 0, num_problems * sizeof(int)));
   d_running_.resize(1);
   h_running_.resize(1);
 }
@@ -715,15 +735,13 @@ void InteriorPointQp::Start(cudaStream_t stream, const ConstraintRows &rows, con
     return;
   }
   RowVariables &v = row_vars_;
-  if (options.warm_start && has_rows_) {
-    qp_warm_start_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
-        pairs.count, pairs.flags, pairs.problem, inputs.active, pairs.b_plus, pairs.b_minus,
-        inputs.elastic_penalty, v.s.data(), v.z.data(), v.t.data(), v.w.data());
-  } else {
-    qp_start_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
-        pairs.count, pairs.flags, pairs.problem, inputs.active, pairs.b_plus, pairs.b_minus,
-        inputs.elastic_penalty, v.s.data(), v.z.data(), v.t.data(), v.w.data());
-  }
+  qp_start_kernel<<<Blocks(2 * pairs.count), kThreads, 0, stream>>>(
+      pairs.count, pairs.flags, pairs.problem, inputs.active, started_.data(), options.warm_start,
+      pairs.b_plus, pairs.b_minus, inputs.elastic_penalty, v.s.data(), v.z.data(), v.t.data(),
+      v.w.data());
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+  mark_started_kernel<<<Blocks(num_problems_), kThreads, 0, stream>>>(num_problems_, inputs.active,
+                                                                      started_.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
   has_rows_ = true;
   row_count_kernel<<<Blocks(pairs.count), kThreads, 0, stream>>>(pairs.count, pairs.flags,
@@ -744,8 +762,9 @@ void InteriorPointQp::Factorize(cudaStream_t stream, LinearSystem &system,
   modifications.row_active = inputs.row_active;
   modifications.constraint_term =
       rows.AssembleWeighted(stream, weight_.data(), system, damping_.data());
-  // One factorization for both directions (predictor and corrector).
-  factored_ = system.Factorize(stream, modifications);
+  // One factorization for both directions (predictor and corrector); a failure shows in the
+  // directions, per subproblem.
+  system.Factorize(stream, modifications);
   // The directions' base right-hand side -g - G d (G = H + (ε + λ)I).
   system.MultiplyHessian(stream, step_, product_);
   qp_base_rhs_kernel<<<Blocks(n), kThreads, 0, stream>>>(
@@ -772,11 +791,9 @@ void InteriorPointQp::Direction(cudaStream_t stream, LinearSystem &system,
   if (pairs.count > 0) {
     rows.MultiplyTransposed(stream, u_.data(), rhs_.data());
   }
-  if (!factored_ || !system.Solve(stream, rhs_, direction_)) {
-    // A failed factorization: a NaN direction stops every running subproblem's QP below.
-    THROW_ON_CUDA_ERROR(
-        cudaMemsetAsync(direction_.data(), 0xff, direction_.size() * sizeof(float), stream));
-  }
+  // A failed factorization still gives a direction, non-finite for the failed subproblems
+  // only (LinearSystem::Solve): the check below stops their QPs, the others continue.
+  system.Solve(stream, rhs_, direction_);
   qp_check_direction_kernel<<<Blocks(n), kThreads, 0, stream>>>(n, rows.ColumnProblem(),
                                                                 direction_.data(), outcome_.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());

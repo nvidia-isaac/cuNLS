@@ -114,8 +114,9 @@ struct AugmentedLagrangianMinimizerOptions : LevenbergMarquardtMinimizerOptions 
    * in real time, from the penalties and violation history as they are (the
    * penalty schedule continues across calls). Effective in this minimizer's
    * first call, which takes the batches' values whichever minimizer wrote
-   * them (with a fresh violation history), and in later calls while the
-   * constraint batches and their sizes are unchanged. Default: false
+   * them (multipliers, penalties and the violation history of
+   * ConstraintFactorBatchBase::PreviousViolations()), and in later calls while
+   * the constraint batches and their sizes are unchanged. Default: false
    */
   bool warm_start = false;
 
@@ -170,7 +171,8 @@ struct AugmentedLagrangianMinimizerOptions : LevenbergMarquardtMinimizerOptions 
  * counts the outer iterations, num_inner_iterations the inner ones, and the
  * costs are the objective (the cost of the non-constraint factors).
  *
- * The multipliers and penalties live in the constraint batches, so the batches
+ * The multipliers, penalties and violation history live in the constraint
+ * batches (written back at the end of every call), so the batches
  * may be solved again with warm_start, also by another minimizer: options are
  * fixed at construction, and switching a converged solve to a real-time budget
  * means a second minimizer with the real-time options and warm_start.

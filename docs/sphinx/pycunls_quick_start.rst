@@ -123,8 +123,10 @@ capture a real-time call in a CUDA graph (``wp.ScopedCapture``), set
 the capture: the structure setup synchronizes (``minimize`` runs it itself when
 the structure is not set up, so ``initialize`` is optional otherwise). A
 captured call that would synchronize (one on a structure that is not set up, a
-converging one, or a real-time augmented Lagrangian call with constraint
-batches) raises ``ValueError`` with this fix, before it enqueues any work.
+converging one, one with solver safety checks on (``disable_safety_checks =
+False``), a real-time augmented Lagrangian call with constraint batches, or an
+SQP call with a numerically differentiated batch) raises ``ValueError`` with
+this fix, before it enqueues any work.
 
 .. code-block:: python
 

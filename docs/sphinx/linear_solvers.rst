@@ -273,9 +273,12 @@ sign) is treated as a rank deficiency rather than a failure: its unknown is
 fixed at zero. This solves consistent semidefinite systems, such as
 Gauss-Newton on a pose graph without an anchored pose (a free gauge), the
 way conjugate gradient does. A clearly negative or non-finite pivot is a
-failure: with safety checks on (``disable_safety_checks = false``) the solve
-returns an error, otherwise the step becomes non-finite and is rejected.
-Levenberg-Marquardt's damping keeps the system positive definite.
+failure: the solve reports it (``Solve`` returns false; with safety checks on,
+``disable_safety_checks = false``, also for failures it would not see
+otherwise) and still writes the solution, non-finite only in the entries of
+the subproblem whose pivot failed. Gauss-Newton stops with an error;
+Levenberg-Marquardt rejects that subproblem's step (its damping grows) and the
+others continue; the SQP stops that subproblem's QP.
 
 -------------------------------------------------------------------------------
 Limits

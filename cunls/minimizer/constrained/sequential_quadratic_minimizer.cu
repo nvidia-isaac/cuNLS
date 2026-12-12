@@ -269,11 +269,20 @@ __global__ void report_kernel(size_t num_problems, const int *status, const floa
   }
 }
 
-/** Without free states: NoFreeStates where the constraints hold, Infeasible where not. */
-__global__ void no_free_status_kernel(size_t num_problems, const float *violation_max,
+/**
+ * Without free states: NonFiniteCost where the objective or a constraint value is not finite,
+ * else NoFreeStates where the constraints hold and Infeasible where not.
+ */
+__global__ void no_free_status_kernel(size_t num_problems, const float *objective,
+                                      const float *violation_sum, const float *violation_max,
                                       float tolerance, int *status) {
   const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (p < num_problems) {
+  if (p >= num_problems) {
+    return;
+  }
+  if (!isfinite(objective[p]) || !isfinite(violation_sum[p])) {
+    status[p] = Reason(TerminationReason::NonFiniteCost);
+  } else {
     status[p] = violation_max[p] <= tolerance ? Reason(TerminationReason::NoFreeStates)
                                               : Reason(TerminationReason::Infeasible);
   }
@@ -565,41 +574,26 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
   const bool fixed = base.real_time;
   const bool set_up = base.reuse_structure && structure_.problem == &problem &&
                       SizeSignature(problem) == structure_.signature;
-  if (internal::StreamIsCapturing(stream)) {
-    std::string msg;
-    if (!fixed) {
-      msg =
-          "SequentialQuadraticMinimizer::Minimize: the stream is being captured into a CUDA "
-          "graph, but a converging solve reads its progress back every iteration (got "
-          "real_time=false, expected true). Fix: set base_options.real_time, or solve outside "
-          "the capture.";
-    } else if (!set_up) {
-      msg =
-          "SequentialQuadraticMinimizer::Minimize: the stream is being captured into a CUDA "
-          "graph, but this call sets up the problem's structure, which synchronizes (got no "
-          "set-up structure, expected one). Fix: set base_options.reuse_structure and call "
-          "Initialize(stream, problem) before the capture.";
-    } else {
-      // Numeric differentiation of a constraint batch builds and synchronizes its cache, and
-      // the alternating iterate buffers change its inputs: not capturable.
-      const std::vector<bool> &constraint = rows_.IsConstraint();
-      for (size_t i = 0; i < constraint.size(); ++i) {
-        if (constraint[i] && problem.JacobianModeFor(i, options_.base_options.jacobian_mode) ==
-                                 JacobianMode::kNumeric) {
-          msg =
-              "SequentialQuadraticMinimizer::Minimize: the stream is being captured into a CUDA "
-              "graph, but constraint residual batch " +
-              std::to_string(i) +
-              " is numerically differentiated, which synchronizes (got JacobianMode::kNumeric, "
-              "expected kAnalytic for a captured call). Fix: give the constraint an analytic "
-              "Jacobian, or solve outside the capture.";
-          break;
-        }
+  // A call captured into a CUDA graph must not synchronize or allocate. Checked before any
+  // work, so the capture stays valid.
+  if (internal::CheckCapture(stream, "SequentialQuadraticMinimizer::Minimize", fixed,
+                             !base.disable_safety_checks, set_up)) {
+    // Numeric differentiation builds and synchronizes its cache, and the alternating iterate
+    // buffers change its inputs between calls: not capturable, for objective and constraint
+    // batches alike.
+    const size_t num_batches = problem.GetResidualBatches().size();
+    for (size_t i = 0; i < num_batches; ++i) {
+      if (problem.JacobianModeFor(i, base.jacobian_mode) == JacobianMode::kNumeric) {
+        const std::string msg =
+            "SequentialQuadraticMinimizer::Minimize: the stream is being captured into a CUDA "
+            "graph, but residual batch " +
+            std::to_string(i) +
+            " is numerically differentiated, which synchronizes (got JacobianMode::kNumeric, "
+            "expected kAnalytic for a captured call). Fix: give the batch an analytic Jacobian, "
+            "or solve outside the capture.";
+        LogError(msg);
+        throw std::invalid_argument(msg);
       }
-    }
-    if (!msg.empty()) {
-      LogError(msg);
-      throw std::invalid_argument(msg);
     }
   }
   problem.CheckDevice("SequentialQuadraticMinimizer::Minimize", stream, &device_);
@@ -649,7 +643,8 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
     EvaluateMerit(stream, problem, current_, objective_.data(), violation_sum_.data(),
                   violation_max_.data());
     no_free_status_kernel<<<pb, kThreads, 0, stream>>>(
-        num_problems_, violation_max_.data(), options_.constraint_tolerance, status_.data());
+        num_problems_, objective_.data(), violation_sum_.data(), violation_max_.data(),
+        options_.constraint_tolerance, status_.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     if (fixed) {
       summary.initial_cost = summary.final_cost = std::numeric_limits<float>::quiet_NaN();

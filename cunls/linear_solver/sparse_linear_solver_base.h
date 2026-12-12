@@ -129,7 +129,12 @@ class SparseLinearSolver {
    * @brief Solves A x = b with the factorization of the last Factorize(); may
    * be called any number of times. After a detected failure (the call that
    * found it, for backends that factor in their first Solve()), every Solve()
-   * fails until the next Factorize().
+   * returns false until the next Factorize(), but still writes `x`: the
+   * entries that depend on a failed pivot are non-finite and the others valid.
+   * Backends whose factors keep the subproblems apart (BlockSparseCholesky,
+   * BlockTridiagonal) so localize a failure to its subproblems; the dense
+   * backends write NaN everywhere. A minimizer then rejects the steps of the
+   * failed subproblems only.
    *
    * @param stream CUDA stream.
    * @param rhs b, one entry per row.

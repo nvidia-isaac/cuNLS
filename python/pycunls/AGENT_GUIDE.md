@@ -106,8 +106,8 @@ Options go by name: `pb.solve(max_num_iterations=100, cost_tolerance=1e-10)`.
   Lagrangian's `real_time`): read their results on the same stream, or synchronize it first.
   To capture a real-time solve in a CUDA graph (`wp.ScopedCapture`), set `reuse_structure` and
   call `minimizer.initialize(stream, problem)` before the capture (the structure setup
-  synchronizes; `minimize` runs it itself otherwise); a captured call that would synchronize
-  raises `ValueError` with this fix.
+  synchronizes; `minimize` runs it itself otherwise) and keep `disable_safety_checks` (the
+  default); a captured call that would synchronize raises `ValueError` with the fix.
 - **Devices.** A problem runs on the device of its state arrays: `minimize`, `evaluate_batch` and
   the state helpers make that device current themselves (`problem.device`), so no
   `wp.ScopedDevice` is needed around them. `ArticulationTopology` lives on the device of the GPU

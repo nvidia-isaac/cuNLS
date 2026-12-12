@@ -521,6 +521,18 @@ MinimizerSummary InnerMinimize(UnconstrainedMinimizer &minimizer, cudaStream_t s
 bool StreamIsCapturing(cudaStream_t stream);
 
 /**
+ * @brief Checks a Minimize() call before any work: when `stream` is being
+ * captured into a CUDA graph, throws std::invalid_argument (named after
+ * `caller`) if the call would synchronize: a converging solve (`real_time`
+ * false), solver safety checks on (`safety_checks`; they read failures back
+ * after every solve) or a structure that is not set up yet (`set_up` false).
+ * Shared by every minimizer, so all reject the same captures with the same fix.
+ * @return Whether the stream is being captured (the call passed the checks).
+ */
+bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
+                  bool safety_checks, bool set_up);
+
+/**
  * @brief The problem Minimizer::Initialize() set up last (null while none is, or
  * while a setup is under way); calls with reuse_structure skip the setup.
  */

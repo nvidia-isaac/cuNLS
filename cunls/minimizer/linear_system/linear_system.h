@@ -190,6 +190,10 @@ class LinearSystem {
    * @param stream CUDA stream.
    * @param rhs The right-hand side, already scaled and masked by the caller.
    * @param[out] step z, in scaled coordinates (the caller maps it back: δ = S z).
+   *        Also written after a failure (here or in Factorize()): its entries
+   *        that depend on a failed pivot are non-finite, the others valid
+   *        (SparseLinearSolver::Solve), so a minimizer rejects only the steps
+   *        of the failed subproblems.
    * @return false on a detected failure.
    */
   virtual bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &step) = 0;

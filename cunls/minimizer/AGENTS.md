@@ -128,12 +128,22 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   solve and cannot); `MinimizerOptions::real_time` (`InnerSolve::fixed_iterations`, also the
   AL's `base_options.real_time`) fixes the line-search and refinement counts and reads nothing back
   until the end (summary costs NaN; AL without constraint batches reads nothing back at all).
+  `internal::CheckCapture` is the one capture rule of every minimizer: a captured call throws
+  before any work when it converges, has solver safety checks on, or is not set up; SQP also
+  rejects numerically differentiated batches (its alternating iterate buffers). Decisions that
+  must hold across graph replays live on the device (the QP warm start per subproblem).
+- Failed linear solves stay in their subproblem: a solver whose factorization or solve fails
+  returns false but still writes `x`, non-finite only in the entries that depend on the failed
+  pivot (BlockSparseCholesky, BlockTridiagonal per subproblem; dense solvers everywhere). GN
+  throws on a failed solve; LM rejects the non-finite steps (that subproblem's damping grows);
+  the SQP stops the affected QPs (`QpOutcome::kStopped` / `kFailed`).
 - `AugmentedLagrangianMinimizer` owns a private `LevenbergMarquardtMinimizer` built from its
   options (`AugmentedLagrangianMinimizerOptions` extends `LevenbergMarquardtMinimizerOptions`);
   `base_options.max_num_iterations` / `max_line_search_steps` / `real_time` / `reuse_structure` are
   the budget of the whole call (one rule with or without constraint batches; a problem without them
   starts every subproblem as feasible, so its first inner solve is the full solve). Options are
   fixed at construction. The warm-start state lives in the constraint batches (multipliers,
-  per-factor penalties): `warm_start` adopts it in a minimizer's first call (penalties gathered
-  per batch and subproblem, fresh violation history), so a converged solve hands over to a
-  second, real-time minimizer.
+  per-factor penalties and previous violations, written back at the end of every call):
+  `warm_start` adopts it in a minimizer's first call (penalties and violation history gathered
+  per batch and subproblem), so a converged solve hands over to a second, real-time minimizer
+  that continues its penalty schedule exactly.

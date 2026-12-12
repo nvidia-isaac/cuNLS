@@ -713,26 +713,97 @@ TEST(SequentialQuadraticMinimizerTest, NumericJacobiansOfScaledConstraintRows) {
   }
 }
 
-// A captured real-time call with a numerically differentiated constraint batch
-// is rejected before any work (numeric differentiation synchronizes).
-TEST(SequentialQuadraticMinimizerTest, CaptureRejectsNumericConstraintJacobians) {
-  AffineEquality p;
-  p.problem.AddFactorBatch(&p.prior, {p.states.StateDevicePtr(0)});
-  p.problem.AddFactorBatch(&p.constraint, {p.states.StateDevicePtr(0), p.states.StateDevicePtr(0)},
-                           JacobianMode::kNumeric);
+// A captured call that would synchronize throws before any work, leaving the
+// capture valid: a numerically differentiated objective or constraint batch,
+// and solver safety checks (they read failures back after every solve).
+TEST(SequentialQuadraticMinimizerTest, CaptureRejectsCallsThatSynchronize) {
+  enum Case { kNumericObjective, kNumericConstraint, kSafetyChecks };
+  for (Case c : {kNumericObjective, kNumericConstraint, kSafetyChecks}) {
+    AffineEquality p;
+    p.problem.AddFactorBatch(
+        &p.prior, {p.states.StateDevicePtr(0)},
+        c == kNumericObjective ? JacobianMode::kNumeric : JacobianMode::kAnalytic);
+    p.problem.AddFactorBatch(
+        &p.constraint, {p.states.StateDevicePtr(0), p.states.StateDevicePtr(0)},
+        c == kNumericConstraint ? JacobianMode::kNumeric : JacobianMode::kAnalytic);
+    SequentialQuadraticMinimizerOptions options = Options();
+    options.base_options.real_time = true;
+    options.base_options.reuse_structure = true;
+    options.base_options.disable_safety_checks = c != kSafetyChecks;
+    SequentialQuadraticMinimizer solver(options);
+    CudaStream stream;
+    solver.Initialize(stream.GetStream(), p.problem);
+    ASSERT_EQ(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    EXPECT_THROW(solver.Minimize(stream.GetStream(), p.problem), std::invalid_argument)
+        << "case " << c;
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream.GetStream(), &graph), cudaSuccess)
+        << "the rejected call must not have invalidated the capture (case " << c << ")";
+    cudaGraphDestroy(graph);
+  }
+}
+
+// The QP warm start is decided on the device: replays of a captured call
+// warm-start from the previous replay's rows, exactly as direct calls do.
+TEST(SequentialQuadraticMinimizerTest, ReplayedGraphWarmStartsLikeDirectCalls) {
+  MixedBox box;
+  BoxProblem<3> b(box.target, box.lower, box.upper, /*partitioned=*/true,
+                  /*state_bounds=*/false);
+  const std::vector<float> initial = test_utils::ToHost(b.x);
   SequentialQuadraticMinimizerOptions options = Options();
   options.base_options.real_time = true;
   options.base_options.reuse_structure = true;
-  SequentialQuadraticMinimizer solver(options);
+  options.base_options.max_num_iterations = 1;
+  options.qp_iterations = 2;  // a short budget: the start matters
+  options.qp_warm_start = true;
   CudaStream stream;
-  solver.Initialize(stream.GetStream(), p.problem);
-  ASSERT_EQ(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal),
-            cudaSuccess);
-  EXPECT_THROW(solver.Minimize(stream.GetStream(), p.problem), std::invalid_argument);
+  auto restore = [&]() {
+    THROW_ON_CUDA_ERROR(cudaMemcpy(b.x.data(), initial.data(), initial.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice));
+  };
+  // Direct calls, warm and cold started.
+  auto direct_calls = [&](bool warm) {
+    restore();
+    SequentialQuadraticMinimizerOptions direct_options = options;
+    direct_options.qp_warm_start = warm;
+    SequentialQuadraticMinimizer solver(direct_options);
+    solver.Initialize(stream.GetStream(), b.problem);
+    std::vector<std::vector<float>> results;
+    for (int call = 0; call < 3; ++call) {
+      solver.Minimize(stream.GetStream(), b.problem);
+      results.push_back(test_utils::ToHost(b.x));
+    }
+    return results;
+  };
+  const std::vector<std::vector<float>> direct = direct_calls(true);
+  const std::vector<std::vector<float>> cold = direct_calls(false);
+  // The test needs the start to matter: warm and cold calls differ after the first.
+  float start_effect = 0.f;
+  for (size_t i = 0; i < direct[2].size(); ++i) {
+    start_effect = std::max(start_effect, std::abs(direct[2][i] - cold[2][i]));
+  }
+  ASSERT_GT(start_effect, 1e-4f) << "the warm start does not change this problem's steps";
+  // Replays of one captured call.
+  restore();
+  SequentialQuadraticMinimizer solver(options);
+  solver.Initialize(stream.GetStream(), b.problem);
   cudaGraph_t graph = nullptr;
-  ASSERT_EQ(cudaStreamEndCapture(stream.GetStream(), &graph), cudaSuccess)
-      << "the rejected call must not have invalidated the capture";
-  cudaGraphDestroy(graph);
+  THROW_ON_CUDA_ERROR(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal));
+  solver.Minimize(stream.GetStream(), b.problem);
+  THROW_ON_CUDA_ERROR(cudaStreamEndCapture(stream.GetStream(), &graph));
+  cudaGraphExec_t exec = nullptr;
+  THROW_ON_CUDA_ERROR(cudaGraphInstantiate(&exec, graph, 0));
+  for (int call = 0; call < 3; ++call) {
+    THROW_ON_CUDA_ERROR(cudaGraphLaunch(exec, stream.GetStream()));
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    const std::vector<float> replayed = test_utils::ToHost(b.x);
+    for (size_t i = 0; i < replayed.size(); ++i) {
+      EXPECT_NEAR(replayed[i], direct[call][i], 1e-6f) << "call " << call << ", component " << i;
+    }
+  }
+  THROW_ON_CUDA_ERROR(cudaGraphExecDestroy(exec));
+  THROW_ON_CUDA_ERROR(cudaGraphDestroy(graph));
 }
 
 // A constraint batch with a robust loss is rejected (constraints are hard).
@@ -1129,7 +1200,20 @@ TEST(SequentialQuadraticMinimizerTest, ConstantProblemIsCheckedForFeasibility) {
     fixed.Minimize(stream.GetStream(), problem);
     ASSERT_EQ(cudaStreamEndCapture(stream.GetStream(), &graph), cudaSuccess)
         << "the real-time call synchronized";
-    cudaGraphDestroy(graph);
+    // The replay writes the status on the device (cleared first, so it is the replay's).
+    int *status = const_cast<int *>(fixed.SubproblemTerminationReasons());
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(status, 0xff, sizeof(int), stream.GetStream()));
+    cudaGraphExec_t exec = nullptr;
+    THROW_ON_CUDA_ERROR(cudaGraphInstantiate(&exec, graph, 0));
+    THROW_ON_CUDA_ERROR(cudaGraphLaunch(exec, stream.GetStream()));
+    int host_status = -1;
+    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(&host_status, status, sizeof(int), cudaMemcpyDeviceToHost,
+                                        stream.GetStream()));
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    EXPECT_EQ(host_status, static_cast<int>(value == 1.f ? TerminationReason::NoFreeStates
+                                                         : TerminationReason::Infeasible));
+    THROW_ON_CUDA_ERROR(cudaGraphExecDestroy(exec));
+    THROW_ON_CUDA_ERROR(cudaGraphDestroy(graph));
   }
 }
 

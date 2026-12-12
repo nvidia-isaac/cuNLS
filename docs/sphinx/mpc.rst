@@ -107,16 +107,20 @@ horizon, 0.6 ms for a quadrotor (40 steps) and 2.3 ms for 1024 quadrupeds
 (20 steps); the closed-loop tests track as well as with converged steps.
 
 The underlying options are ``base_options.real_time`` and
-``base_options.reuse_structure`` of ``pycunls.AugmentedLagrangianMinimizerOptions``,
-and the solver's ``options`` property (assigning keeps the warm-start state).
+``base_options.reuse_structure`` of ``pycunls.AugmentedLagrangianMinimizerOptions``.
+``build`` creates the real-time minimizer at once (an invalid budget fails
+there); after the first solve it is initialized and takes over, adopting the
+multipliers, penalties and violation history the constraint batches hold
+(``warm_start``). A first solve that does not converge raises a warning. The
+controller keeps its own copy of the options.
 
 ===============================================================================
 Controller
 ===============================================================================
 
 ``Controller.step(stream, pose=..., **vectors)`` shifts the previous solution
-one step (states, controls and the constraint multipliers; the last step
-repeats), writes the measured state into the first state of every trajectory,
+one step (states, controls and the constraint multipliers, penalties and
+violation history; the last step repeats), writes the measured state into the first state of every trajectory,
 solves, and returns the first controls ``[B, nu]`` (a ``wp.array``;
 ``.numpy()`` reads it). The first call fills the
 whole horizon with the measured state ("stay where you are"). ``solve``,

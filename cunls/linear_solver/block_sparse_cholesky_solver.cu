@@ -1299,14 +1299,14 @@ bool BlockSparseCholeskySolver::Solve(cudaStream_t stream, const dvector<float> 
     return true;
   }
   if (!factored_) {
-    factored_ = true;
-    factor_failed_ = !FactorAndSolve(stream, rhs, x);
-    return !factor_failed_;
+    const bool ok = FactorAndSolve(stream, rhs, x);
+    factored_ = true;  // only once the factoring solve has completed
+    factor_failed_ = !ok;
+    return ok;
   }
-  if (factor_failed_) {
-    return false;  // the factors of a failed factorization are not reused
-  }
-  return SubstituteOnly(stream, rhs, x);
+  // After a failed factorization the failed components' entries are non-finite (their factors
+  // are), the others valid: components are factored apart.
+  return SubstituteOnly(stream, rhs, x) && !factor_failed_;
 }
 
 bool BlockSparseCholeskySolver::SubstituteOnly(cudaStream_t stream, const dvector<float> &rhs,

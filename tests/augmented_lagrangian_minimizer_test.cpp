@@ -564,6 +564,60 @@ TEST(AugmentedLagrangianMinimizerTest, WarmStartReusesMultipliers) {
   EXPECT_GT(third.Minimize(stream.GetStream(), b.problem).num_iterations, adopted.num_iterations);
 }
 
+// The constraint batches hold the violation history: every call writes the
+// violation of its last outer iteration back (+inf after a reset), and a
+// warm-started minimizer judges its first violation decrease against the
+// history it adopts: an earlier, much larger violation keeps the penalty, a
+// history of 0 grows it.
+TEST(AugmentedLagrangianMinimizerTest, BatchesHoldTheViolationHistory) {
+  BoxProblem<3> b({2.f, -3.f, 0.5f}, std::vector<float>(3, -1.f), std::vector<float>(3, 1.f));
+  CudaStream stream;
+  auto history = [&]() {
+    float h = 0.f;
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(&h, b.bounds.PreviousViolations(), sizeof(float), cudaMemcpyDeviceToHost));
+    return h;
+  };
+  auto penalty = [&]() {
+    float p = 0.f;
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(&p, b.bounds.Penalties(), sizeof(float), cudaMemcpyDeviceToHost));
+    return p;
+  };
+  EXPECT_TRUE(std::isinf(history()));
+  AugmentedLagrangianMinimizerOptions options = Options();
+  options.max_outer_iterations = 1;
+  const auto summary =
+      AugmentedLagrangianMinimizer(options).Minimize(stream.GetStream(), b.problem);
+  EXPECT_FLOAT_EQ(history(), summary.max_violation);
+  b.bounds.ResetMultipliers(stream.GetStream());
+  EXPECT_TRUE(std::isinf(history()));
+
+  // A real-time adopter from x = 0 with one short inner solve ends infeasible.
+  AugmentedLagrangianMinimizerOptions real_time = Options();
+  real_time.warm_start = true;
+  real_time.max_outer_iterations = 1;
+  real_time.base_options.real_time = true;
+  real_time.base_options.max_num_iterations = 1;
+  const float start_penalty = real_time.initial_penalty;  // the floor of the schedule
+  for (const float written : {1e30f, 0.f}) {
+    const std::vector<float> zero(3, 0.f);
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(b.x.data(), zero.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+    b.bounds.ResetMultipliers(stream.GetStream());
+    b.bounds.SetPenalty(start_penalty, stream.GetStream());
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(b.bounds.PreviousViolations(), &written, sizeof(float), cudaMemcpyHostToDevice));
+    const auto adopted =
+        AugmentedLagrangianMinimizer(real_time).Minimize(stream.GetStream(), b.problem);
+    ASSERT_GT(adopted.max_violation, real_time.constraint_tolerance) << "written " << written;
+    EXPECT_FLOAT_EQ(history(), adopted.max_violation) << "written " << written;
+    EXPECT_FLOAT_EQ(penalty(),
+                    written > 0.f ? start_penalty : start_penalty * real_time.penalty_increase)
+        << "written " << written;
+  }
+}
+
 // Real time: a fixed budget without per-iteration read-backs reaches the box
 // projection; a warm follow-up call keeps it.
 TEST(AugmentedLagrangianMinimizerTest, RealTimeBudget) {

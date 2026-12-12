@@ -471,8 +471,22 @@ TEST_P(BlockSparseCholeskyBatchTest, SkipsIdleComponents) {
   for (int i = chain; i < 2 * chain; ++i) active[i] = 0;  // the second chain
   dvector<int> row_active(active);
   d.SetValues(broken);
-  SolveError(solver, stream.GetStream(), broken, d, 7, &ok);
+  SolveError(solver, stream.GetStream(), broken, d, 7, &ok, nullptr, 2);
   EXPECT_FALSE(ok) << "the indefinite chain fails a full solve";
+  {
+    // The failure is local (also in the substitution-only second solve): the healthy chains
+    // keep their solution, the broken chain's entries are non-finite.
+    std::vector<float> x(n);
+    d.result.CopyToHost(x.data(), n);
+    for (int i = 0; i < n; ++i) {
+      const bool in_broken_chain = i >= chain && i < 2 * chain;
+      if (in_broken_chain) {
+        EXPECT_FALSE(std::isfinite(x[i])) << "row " << i;
+      } else {
+        EXPECT_NEAR(x[i], full[i], 1e-5f * (1.f + std::fabs(full[i]))) << "row " << i;
+      }
+    }
+  }
   // Two solves: the factoring one and a substitution-only one.
   SolveError(solver, stream.GetStream(), broken, d, 7, &ok, row_active.data(), 2);
   EXPECT_TRUE(ok) << "the idle chain is not factored";

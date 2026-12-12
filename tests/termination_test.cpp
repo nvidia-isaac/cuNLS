@@ -268,9 +268,9 @@ void ExpectThrowInCapture(CudaStream &stream, const std::function<void()> &call,
 
 // A captured call that would synchronize throws before it enqueues anything,
 // so the capture ends normally and the stream keeps working: a first real-time
-// call, a real-time call without reuse_structure, a converging call and
-// Initialize() itself. The fix the message names (Initialize() before the
-// capture) makes the first call capturable.
+// call, a real-time call without reuse_structure, a converging call, a call
+// with solver safety checks and Initialize() itself. The fix the message names (Initialize() before
+// the capture) makes the first call capturable.
 TEST(TerminationTest, CapturedCallsThatWouldSynchronizeThrow) {
   CudaStream stream;
   const std::vector<float> start = {5.f, -3.f};
@@ -300,6 +300,13 @@ TEST(TerminationTest, CapturedCallsThatWouldSynchronizeThrow) {
   ExpectThrowInCapture(
       stream, [&] { converging.Minimize(stream.GetStream(), p.problem); },
       "set MinimizerOptions::real_time");
+  options.real_time = true;
+  options.disable_safety_checks = false;
+  GaussNewtonMinimizer checked(options);
+  checked.Initialize(stream.GetStream(), p.problem);
+  ExpectThrowInCapture(
+      stream, [&] { checked.Minimize(stream.GetStream(), p.problem); },
+      "set MinimizerOptions::disable_safety_checks");
 
   // The fix: Initialize(), then the first call runs captured; it leaves the states as they were.
   p.states.CopyFromHost(start.data(), start.size());
@@ -365,6 +372,13 @@ TEST(TerminationTest, CapturedAugmentedLagrangianCallsThatWouldSynchronizeThrow)
   al.Minimize(stream.GetStream(), constrained);
   ExpectThrowInCapture(
       stream, [&] { al.Minimize(stream.GetStream(), constrained); }, "1 constraint batches");
+
+  options.base_options.disable_safety_checks = false;
+  AugmentedLagrangianMinimizer checked(options);
+  checked.Initialize(stream.GetStream(), p.problem);
+  ExpectThrowInCapture(
+      stream, [&] { checked.Minimize(stream.GetStream(), p.problem); },
+      "set MinimizerOptions::disable_safety_checks");
 }
 
 // Initialize() leaves nothing for the first call to set up or allocate: that

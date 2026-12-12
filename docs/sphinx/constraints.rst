@@ -355,8 +355,10 @@ Real time
    ``base_options.real_time``: exactly ``max_num_iterations`` SQP
    iterations, ``qp_iterations`` interior-point iterations and
    ``max_line_search_steps`` trials, no host synchronization. After
-   ``initialize`` (with ``reuse_structure``) a call can be captured in a CUDA
-   graph (``wp.ScopedCapture``) and replayed for new data.
+   ``initialize`` (with ``reuse_structure``, analytic Jacobians and
+   ``disable_safety_checks``) a call can be captured in a CUDA graph
+   (``wp.ScopedCapture``) and replayed for new data; with ``qp_warm_start``
+   each replay warm-starts from the previous one's QP.
 
 Cost and convergence
    An interior-point iteration costs one assembly of the constraint rows'

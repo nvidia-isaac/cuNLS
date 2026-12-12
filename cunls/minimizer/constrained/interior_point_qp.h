@@ -121,7 +121,7 @@ class InteriorPointQp {
   /** @brief ν[p] = 1.1 max |z| + 1e-3 over the constraint rows of p (merit weights). */
   void MeritWeights(cudaStream_t stream, const ConstraintRows &rows, float *nu) const;
 
-  /** @brief Whether the row variables hold a finished QP (warm starts and multipliers). */
+  /** @brief Whether a QP has started since SetUp(): the multipliers are set (host side). */
   bool HasRows() const { return has_rows_; }
 
  private:
@@ -145,7 +145,11 @@ class InteriorPointQp {
     void Resize(size_t n);
   };
 
-  /** @brief Step 1: row variables of the active subproblems (cold or warm start). */
+  /**
+   * @brief Step 1: row variables of the active subproblems: a warm start
+   * (QpOptions::warm_start) of those that have run a QP since SetUp(), a cold
+   * start of the others (decided per subproblem on the device).
+   */
   void Start(cudaStream_t stream, const ConstraintRows &rows, const QpInputs &inputs,
              const QpOptions &options);
 
@@ -155,8 +159,8 @@ class InteriorPointQp {
 
   /**
    * @brief One direction (step 3): rhs = base + Aᵀu, solved with the
-   * iteration's factorization (a failed one gives a NaN direction), row steps,
-   * each subproblem's step to the boundary.
+   * iteration's factorization (non-finite where it failed: those subproblems'
+   * QPs stop), row steps, each subproblem's step to the boundary.
    */
   void Direction(cudaStream_t stream, LinearSystem &system, const ConstraintRows &rows);
 
@@ -165,7 +169,6 @@ class InteriorPointQp {
 
   size_t num_problems_ = 0;
   bool has_rows_ = false;
-  bool factored_ = false;   ///< The iteration's LinearSystem::Factorize() succeeded.
   RowVariables row_vars_;   ///< The rows' variables.
   RowVariables row_steps_;  ///< Their step along the current direction.
   RowTerms row_terms_;      ///< Residuals and Newton terms.
@@ -176,7 +179,10 @@ class InteriorPointQp {
   dvector<float> step_, rhs_, base_rhs_, product_, direction_, damping_;
   // Per subproblem: μ, μ after the affine step, rows counted in μ, the step length.
   dvector<float> mu_, mu_aff_, row_count_, alpha_;
-  dvector<int> outcome_;           ///< [subproblem]: QpOutcome.
+  dvector<int> outcome_;  ///< [subproblem]: QpOutcome.
+  /// [subproblem]: nonzero once its rows hold a QP (a warm start may follow);
+  /// on the device, so replays of a captured call warm-start too.
+  dvector<int> started_;
   dvector<float> d_running_;       ///< Subproblems still iterating (early-exit read-back).
   PinnedVector<float> h_running_;  ///< Host mirror of d_running_.
 };

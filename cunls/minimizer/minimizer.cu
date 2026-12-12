@@ -176,11 +176,12 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
                const internal::InnerSolve &inner, bool reject_failed_solve,
                MinimizerSystem &system) {
   // A failed solve either throws or, when the minimizer can recover (by more
-  // damping), becomes a NaN step: its trial cost is non-finite, so step
-  // control rejects it like any other bad step.
+  // damping), still gives a step whose entries for the failed subproblems are
+  // non-finite (LinearSystem::Solve): their trial costs are non-finite, so step
+  // control rejects those steps only; the other subproblems keep theirs.
   auto solve = [&]() {
-    if (system.linear_system->Factorize(stream, system.modifications) &&
-        system.linear_system->Solve(stream, system.rhs, system.step)) {
+    const bool factored = system.linear_system->Factorize(stream, system.modifications);
+    if (system.linear_system->Solve(stream, system.rhs, system.step) && factored) {
       return true;
     }
     if (!reject_failed_solve) {
@@ -194,16 +195,18 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
       throw std::runtime_error(str);
     }
     LogWarning(
-        "Failed to solve the linear system (singular or indefinite); the step is rejected and "
-        "the damping grows");
-    THROW_ON_CUDA_ERROR(
-        cudaMemsetAsync(system.step.data(), 0xff, system.step.size() * sizeof(float), stream));
+        "Failed to solve the linear system (singular or indefinite) for some subproblems; their "
+        "steps are rejected and their damping grows");
     return false;
   };
-  if (!solve()) return;
-  while (inner.restrict_system &&
-         inner.restrict_system(stream, state, system.modifications, system.rhs, &system.step)) {
-    if (!solve()) return;
+  // A failed solve ends the caller's refinements (its step is used as it is).
+  if (solve()) {
+    while (inner.restrict_system &&
+           inner.restrict_system(stream, state, system.modifications, system.rhs, &system.step)) {
+      if (!solve()) {
+        break;
+      }
+    }
   }
   if (options.column_scaling != ColumnScaling::None && !system.step.empty()) {
     ElementwiseMultiplyInPlace(stream, system.step.data(), system.column_scale.data(),
@@ -252,6 +255,34 @@ bool StreamIsCapturing(cudaStream_t stream) {
     return false;
   }
   return status != cudaStreamCaptureStatusNone;
+}
+
+bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
+                  bool safety_checks, bool set_up) {
+  if (!StreamIsCapturing(stream)) return false;
+  const std::string capturing = caller + ": the stream is being captured into a CUDA graph, but ";
+  std::string msg;
+  if (!real_time) {
+    msg = capturing +
+          "a converging solve reads its progress back every iteration (got real_time=false, "
+          "expected true). Fix: set MinimizerOptions::real_time, or solve outside the capture.";
+  } else if (safety_checks) {
+    msg = capturing +
+          "the solver safety checks read failures back after every solve (got "
+          "disable_safety_checks=false, expected true). Fix: set "
+          "MinimizerOptions::disable_safety_checks, or solve outside the capture.";
+  } else if (!set_up) {
+    msg = capturing +
+          "this call sets up the problem's structure, which synchronizes (got a problem that is "
+          "not set up, a call without reuse_structure or changed sizes; expected a structure set "
+          "up before). Fix: set MinimizerOptions::reuse_structure and call Initialize(stream, "
+          "problem) before the capture.";
+  }
+  if (!msg.empty()) {
+    LogError(msg);
+    throw std::invalid_argument(msg);
+  }
+  return true;
 }
 
 void SetUpStructure(cudaStream_t stream, const Problem &problem, const MinimizerOptions &options,
@@ -615,25 +646,10 @@ MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cu
   const internal::MinimizerStructure &structure = m.structure_;
   const bool set_up = inner.reuse_structure && structure.problem == &problem &&
                       StructureSignature(problem) == structure.signature;
-  // A call captured into a CUDA graph must not synchronize or allocate: it is
-  // real time, on a structure Initialize() (or an earlier call) set up. Checked
+  // A call captured into a CUDA graph must not synchronize or allocate. Checked
   // before any work, so the capture stays valid.
-  if (internal::StreamIsCapturing(stream)) {
-    if (!inner.fixed_iterations) {
-      throw std::invalid_argument(
-          "Minimizer::Minimize: the stream is being captured into a CUDA graph, but a "
-          "converging solve reads its progress back every iteration (got real_time=false, "
-          "expected true). Fix: set MinimizerOptions::real_time, or solve outside the capture.");
-    }
-    if (!set_up) {
-      throw std::invalid_argument(
-          "Minimizer::Minimize: the stream is being captured into a CUDA graph, but this call "
-          "sets up the problem's structure, which synchronizes (got a problem that is not set "
-          "up, a call without reuse_structure or changed sizes; expected a structure set up "
-          "before). Fix: set MinimizerOptions::reuse_structure and call Initialize(stream, "
-          "problem) before the capture.");
-    }
-  }
+  internal::CheckCapture(stream, "Minimizer::Minimize", inner.fixed_iterations,
+                         !m.options_.disable_safety_checks, set_up);
   problem.CheckDevice("Minimizer::Minimize", stream, &m.device_);
   auto range = m.profiler_domain_.CreateDomainRange("Minimize");
   const MinimizerOptions &options = m.options_;

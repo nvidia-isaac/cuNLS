@@ -47,10 +47,19 @@ __global__ void gather_rhs_kernel(const float *rhs, const int *row_slot, size_t 
   if (r < rows) vectors[row_slot[r]] = rhs[r];
 }
 
+/**
+ * result[r] = vectors[row_slot[r]]; with `failed` (num_singular[1 + p] per subproblem, safety
+ * checks), NaN for the rows of a subproblem with a non-positive pivot: its solution is not
+ * reliable, and the other subproblems' are (they are factored apart).
+ */
 __global__ void scatter_solution_kernel(const float *vectors, const int *row_slot, size_t rows,
-                                        float *result) {
+                                        const int *failed, int slots_per_problem, float *result) {
   const size_t r = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (r < rows) result[r] = vectors[row_slot[r]];
+  if (r >= rows) {
+    return;
+  }
+  const int slot = row_slot[r];
+  result[r] = failed != nullptr && failed[1 + slot / slots_per_problem] != 0 ? NAN : vectors[slot];
 }
 
 /** Asynchronous copy of an M x M block from global memory into shared rows of stride LD. */
@@ -189,7 +198,11 @@ __global__ void __launch_bounds__(kWarp *kWarps)
       const float raw_pivot = __shfl_sync(kFull, s[j], j);
       // A non-positive (or NaN) pivot: the system is singular. Counted, then
       // replaced by a tiny positive one so the recursion completes.
-      if (lane == j && !(raw_pivot > kPivotFloor)) atomicAdd(num_singular, 1);
+      // num_singular[0] counts them, num_singular[1 + p] flags the subproblem.
+      if (lane == j && !(raw_pivot > kPivotFloor)) {
+        atomicAdd(num_singular, 1);
+        num_singular[1 + p] = 1;
+      }
       const float pivot = fmaxf(raw_pivot, kPivotFloor);
       const float inv = rsqrtf(pivot);
       const float d = pivot * inv;
@@ -529,7 +542,9 @@ bool BlockTridiagonalSolver::Analyze(cudaStream_t stream, const Problem &problem
   stage_sizes_ = dvector<int>(stage_sizes);
   blocks_.resize(2 * c_offset);
   vectors_.resize(static_cast<size_t>(P) * K * m);
-  num_singular_.resize(1);  // here, not in Solve: Solve may run under CUDA-graph capture
+  // The count and a flag per subproblem; here, not in Solve: Solve may run under CUDA-graph
+  // capture.
+  num_singular_.resize(1 + num_problems_);
   LogMessage("BlockTridiagonalSolver: {} subproblems, {} stages, stage blocks of {}", P, K, m);
   return true;
 }
@@ -559,14 +574,13 @@ bool BlockTridiagonalSolver::Solve(cudaStream_t stream, const dvector<float> &rh
     return true;
   }
   if (!factored_) {
-    factored_ = true;
-    factor_failed_ = !FactorAndSolve(stream, rhs, x);
-    return !factor_failed_;
+    const bool ok = FactorAndSolve(stream, rhs, x);
+    factored_ = true;  // only once the factoring solve has completed
+    factor_failed_ = !ok;
+    return ok;
   }
-  if (factor_failed_) {
-    return false;  // the factors of a failed factorization are not reused
-  }
-  return SubstituteOnly(stream, rhs, x);
+  // After a failed factorization the failed subproblems' entries are NaN, the others valid.
+  return SubstituteOnly(stream, rhs, x) && !factor_failed_;
 }
 
 bool BlockTridiagonalSolver::SubstituteOnly(cudaStream_t stream, const dvector<float> &rhs,
@@ -580,7 +594,8 @@ bool BlockTridiagonalSolver::SubstituteOnly(cudaStream_t stream, const dvector<f
   kSolveKernels[stage_size_ - 1]<<<grid, kWarp * kSolveWarps, 0, stream>>>(
       static_cast<int>(num_problems_), num_stages_, blocks_.data(), c_offset, vectors_.data());
   scatter_solution_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(
-      vectors_.data(), row_slot_.data(), num_rows_, result.data());
+      vectors_.data(), row_slot_.data(), num_rows_, safety_checks_ ? num_singular_.data() : nullptr,
+      num_stages_ * stage_size_, result.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
   return true;
 }
@@ -589,7 +604,8 @@ bool BlockTridiagonalSolver::FactorAndSolve(cudaStream_t stream, const dvector<f
                                             dvector<float> &result) {
   const size_t c_offset = blocks_.size() / 2;
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(vectors_.data(), 0, vectors_.size() * sizeof(float), stream));
-  THROW_ON_CUDA_ERROR(cudaMemsetAsync(num_singular_.data(), 0, sizeof(int), stream));
+  THROW_ON_CUDA_ERROR(
+      cudaMemsetAsync(num_singular_.data(), 0, num_singular_.size() * sizeof(int), stream));
   gather_rhs_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(rhs.data(), row_slot_.data(),
                                                                 num_rows_, vectors_.data());
   // Pack several subproblems per block only when the one-warp blocks would
@@ -602,7 +618,8 @@ bool BlockTridiagonalSolver::FactorAndSolve(cudaStream_t stream, const dvector<f
                                              stage_sizes_.data(), blocks_.data(), c_offset,
                                              vectors_.data(), num_singular_.data());
   scatter_solution_kernel<<<Blocks(num_rows_), kThreads, 0, stream>>>(
-      vectors_.data(), row_slot_.data(), num_rows_, result.data());
+      vectors_.data(), row_slot_.data(), num_rows_, safety_checks_ ? num_singular_.data() : nullptr,
+      num_stages_ * stage_size_, result.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
   if (safety_checks_) {
     int num_singular = 0;

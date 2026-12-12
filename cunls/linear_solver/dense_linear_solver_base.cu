@@ -127,10 +127,12 @@ SolverMatrixStorage DenseLinearSolverBase::MatrixStorage(cudaStream_t stream) {
 }
 
 bool DenseLinearSolverBase::Factorize(cudaStream_t stream, const int * /*row_active*/) {
+  factor_failed_ = false;
   if (num_rows_ == 0) {
     return true;
   }
-  return Factor(stream, static_cast<int>(num_rows_));
+  factor_failed_ = !Factor(stream, static_cast<int>(num_rows_));
+  return !factor_failed_;
 }
 
 bool DenseLinearSolverBase::Solve(cudaStream_t stream, const dvector<float> &rhs,
@@ -145,7 +147,16 @@ bool DenseLinearSolverBase::Solve(cudaStream_t stream, const dvector<float> &rhs
   if (num_rows_ == 0) {
     return true;
   }
-  return SolveWithFactors(stream, static_cast<int>(num_rows_), rhs, x);
+  if (factor_failed_) {
+    // One factorization for every subproblem: a failure leaves no reliable entry.
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(x.data(), 0xff, num_rows_ * sizeof(float), stream));
+    return false;
+  }
+  const bool ok = SolveWithFactors(stream, static_cast<int>(num_rows_), rhs, x);
+  if (!ok) {
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(x.data(), 0xff, num_rows_ * sizeof(float), stream));
+  }
+  return ok;
 }
 
 }  // namespace cunls

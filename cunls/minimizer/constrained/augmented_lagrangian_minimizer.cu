@@ -210,23 +210,25 @@ __global__ void cap_kernel(size_t num_problems, const int *status, int running_c
   if (p < num_problems) cap[p] = status[p] == kPolishing ? polishing_cap : running_cap;
 }
 
-__global__ void scatter_penalty_kernel(const float *penalty, const int *factor_problem,
-                                       size_t num_factors, float *factor_penalties) {
+/** factor_values[f] = slots[subproblem(f)] for the factors of one constraint batch. */
+__global__ void scatter_slots_kernel(const float *slots, const int *factor_problem,
+                                     size_t num_factors, float *factor_values) {
   const size_t f = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (f >= num_factors) return;
-  factor_penalties[f] = penalty[factor_problem != nullptr ? factor_problem[f] : 0];
+  factor_values[f] = slots[factor_problem != nullptr ? factor_problem[f] : 0];
 }
 
 /**
- * penalty[subproblem(f)] = max(penalty, factor_penalties[f]) over the factors of one constraint
- * batch (penalties are positive, so their bits order like the floats; `penalty` starts at 0).
+ * slots[subproblem(f)] = max(slots, factor_values[f]) over the factors of one constraint batch
+ * (penalties and violations are non-negative, +inf included, so their bits order like the
+ * floats; `slots` starts at 0).
  */
-__global__ void gather_penalty_kernel(const float *factor_penalties, const int *factor_problem,
-                                      size_t num_factors, float *penalty) {
+__global__ void gather_slots_kernel(const float *factor_values, const int *factor_problem,
+                                    size_t num_factors, float *slots) {
   const size_t f = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
   if (f >= num_factors) return;
-  const float v = fmaxf(factor_penalties[f], 0.f);
-  atomicMax(reinterpret_cast<int *>(penalty + (factor_problem != nullptr ? factor_problem[f] : 0)),
+  const float v = fmaxf(factor_values[f], 0.f);
+  atomicMax(reinterpret_cast<int *>(slots + (factor_problem != nullptr ? factor_problem[f] : 0)),
             __float_as_int(v));
 }
 
@@ -340,33 +342,39 @@ float ComputeObjective(cudaStream_t stream, const Problem &problem, dvector<floa
   return result;
 }
 
-/** penalties[f] = penalty[constraint, subproblem(f)] for every constraint batch. */
-void ScatterPenalties(cudaStream_t stream, const std::vector<ConstraintBatchState> &constraints,
-                      const dvector<float> &penalty, size_t num_problems) {
+/** The per-factor array of a constraint batch that a slot array mirrors. */
+using FactorArray = float *(*)(ConstraintFactorBatchBase *);
+
+float *FactorPenalties(ConstraintFactorBatchBase *batch) { return batch->Penalties(); }
+float *FactorViolations(ConstraintFactorBatchBase *batch) { return batch->PreviousViolations(); }
+
+/** array(batch)[f] = slots[constraint, subproblem(f)] for every constraint batch. */
+void ScatterSlots(cudaStream_t stream, const std::vector<ConstraintBatchState> &constraints,
+                  const dvector<float> &slots, size_t num_problems, FactorArray array) {
   for (size_t c = 0; c < constraints.size(); ++c) {
     const ConstraintBatchState &con = constraints[c];
     if (con.num_factors == 0) continue;
-    scatter_penalty_kernel<<<Blocks(con.num_factors), kThreads, 0, stream>>>(
-        penalty.data() + c * num_problems,
+    scatter_slots_kernel<<<Blocks(con.num_factors), kThreads, 0, stream>>>(
+        slots.data() + c * num_problems,
         con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr, con.num_factors,
-        con.batch->Penalties());
+        array(con.batch));
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
 }
 
 /**
- * penalty[constraint, subproblem] = the penalty its factors hold in the constraint batch (the
- * largest of them), for a warm start from the batches.
+ * slots[constraint, subproblem] = the value its factors hold in array(batch) (the largest of
+ * them), for a warm start from the batches.
  */
-void GatherPenalties(cudaStream_t stream, const std::vector<ConstraintBatchState> &constraints,
-                     dvector<float> &penalty, size_t num_problems) {
-  Fill(stream, penalty, 0.f);
+void GatherSlots(cudaStream_t stream, const std::vector<ConstraintBatchState> &constraints,
+                 dvector<float> &slots, size_t num_problems, FactorArray array) {
+  Fill(stream, slots, 0.f);
   for (size_t c = 0; c < constraints.size(); ++c) {
     const ConstraintBatchState &con = constraints[c];
     if (con.num_factors == 0) continue;
-    gather_penalty_kernel<<<Blocks(con.num_factors), kThreads, 0, stream>>>(
-        con.batch->Penalties(), con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
-        con.num_factors, penalty.data() + c * num_problems);
+    gather_slots_kernel<<<Blocks(con.num_factors), kThreads, 0, stream>>>(
+        array(con.batch), con.factor_problem.size() > 0 ? con.factor_problem.data() : nullptr,
+        con.num_factors, slots.data() + c * num_problems);
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
 }
@@ -419,6 +427,14 @@ std::string Describe(const MinimizerSummary &summary,
            "base_options.max_num_iterations when the inner solves stop at their iteration "
            "cap; with constraints also initial_penalty, and check that they can be met "
            "together.";
+  } else if (reason == TerminationReason::MaxRejectedSteps) {
+    out << "Feasible (max violation " << summary.max_violation << "), but the final inner solve of "
+        << Count(summary, TerminationReason::MaxRejectedSteps) << " of " << num_problems
+        << " subproblems stopped after max_consecutive_rejected_steps rejected steps, so their "
+           "stationarity is not established (objective "
+        << summary.initial_cost << " -> " << summary.final_cost
+        << "). At a minimum this is float32 round-off; with a high objective, check the "
+           "Jacobians (pycunls.check_jacobians) and the initial guess.";
   } else {
     out << "Convergence not determined after " << summary.num_iterations
         << " outer iterations (nothing was read back).";
@@ -599,17 +615,17 @@ void AugmentedLagrangianMinimizer::SetUp(cudaStream_t stream, const Problem &pro
   const size_t num_slots = constraints_.size() * num_problems_;
   if (!same_constraints || penalty_.size() != num_slots) {
     penalty_.resize(num_slots);
+    prev_violation_.resize(num_slots);
     if (adopt) {
-      GatherPenalties(stream, constraints_, penalty_, num_problems_);
+      // The adopted state continues the solve that wrote the batches: its penalties and the
+      // violations it measured last.
+      GatherSlots(stream, constraints_, penalty_, num_problems_, FactorPenalties);
+      GatherSlots(stream, constraints_, prev_violation_, num_problems_, FactorViolations);
     } else {
       Fill(stream, penalty_, options_.initial_penalty);
+      Fill(stream, prev_violation_, INFINITY);
       for (ConstraintBatchState &con : constraints_) con.batch->ResetMultipliers(stream);
     }
-    prev_violation_.resize(num_slots);
-    // Adopted state continues a solve whose violations were met (the handover
-    // from a converged solve): a violation now is an insufficient decrease, as
-    // it would be for the minimizer that wrote the batches.
-    Fill(stream, prev_violation_, adopt ? 0.f : INFINITY);
   }
   violation_.resize(num_slots);
   problem_status_.resize(num_problems_);
@@ -667,34 +683,21 @@ MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Pro
                      SizeSignature(problem) == structure_signature_;
   // A call captured into a CUDA graph must not synchronize or allocate: it is
   // real time, has no status to read back (no constraint batches) and reuses
-  // the structure of an earlier call (the inner solve checks its own part).
-  // Checked before any work, so the capture stays valid.
-  if (internal::StreamIsCapturing(stream)) {
-    const std::string capturing =
+  // the structure of an earlier call. Checked before any work, so the capture
+  // stays valid.
+  const MinimizerOptions &base = options_.base_options;
+  if (internal::CheckCapture(stream, "AugmentedLagrangianMinimizer::Minimize", base.real_time,
+                             !base.disable_safety_checks, reuse) &&
+      !constraints.empty()) {
+    const std::string msg =
         "AugmentedLagrangianMinimizer::Minimize: the stream is being captured into a CUDA "
-        "graph, but ";
-    if (!options_.base_options.real_time) {
-      throw std::invalid_argument(
-          capturing +
-          "a converging solve reads its progress back every outer iteration (got "
-          "real_time=false, expected true). Fix: set base_options.real_time, or solve outside "
-          "the capture.");
-    }
-    if (!constraints.empty()) {
-      throw std::invalid_argument(
-          capturing + "a real-time solve with constraint batches reads its status back at the " +
-          "end (got " + std::to_string(constraints.size()) +
-          " constraint batches, expected none). Fix: solve outside the capture; real-time solves "
-          "without constraint batches (box bounds only) can be captured.");
-    }
-    if (!reuse) {
-      throw std::invalid_argument(
-          capturing +
-          "this call sets up the problem's structure, which synchronizes (got a first call, a "
-          "call without reuse_structure or changed sizes; expected a structure set up before). "
-          "Fix: set base_options.reuse_structure and call Initialize(stream, problem) before the "
-          "capture.");
-    }
+        "graph, but a real-time solve with constraint batches reads its status back at the end "
+        "(got " +
+        std::to_string(constraints.size()) +
+        " constraint batches, expected none). Fix: solve outside the capture; real-time solves "
+        "without constraint batches (box bounds only) can be captured.";
+    LogError(msg);
+    throw std::invalid_argument(msg);
   }
 
   // The setup (also of the inner solver), unless the structure is reused.
@@ -766,7 +769,7 @@ MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Pro
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(problem_status_.data(), feasible ? 0xff : 0,
                                         num_problems_ * sizeof(int), stream));
   }
-  ScatterPenalties(stream, constraints_, penalty_, num_problems_);
+  ScatterSlots(stream, constraints_, penalty_, num_problems_, FactorPenalties);
 
   const bool real_time = options_.base_options.real_time;
   // Without constraint batches the objective is the inner solves' cost: their
@@ -872,7 +875,7 @@ MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Pro
     }
     if (real_time) {
       // No read-back: the budget is fixed; penalties go back to the batches on the device.
-      if (!last) ScatterPenalties(stream, constraints_, penalty_, num_problems_);
+      if (!last) ScatterSlots(stream, constraints_, penalty_, num_problems_, FactorPenalties);
       continue;
     }
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(out.data(), d_out_.data(), kNumOut * sizeof(float),
@@ -884,7 +887,13 @@ MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Pro
     // A feasible subproblem's next inner solve runs to convergence
     // (kPolishing): feasibility after it means stationarity too.
     any_polishing = out[kNumPolishing] > 0.f;
-    ScatterPenalties(stream, constraints_, penalty_, num_problems_);
+    ScatterSlots(stream, constraints_, penalty_, num_problems_, FactorPenalties);
+  }
+  if (track) {
+    // The batches hold the outer loop's state at the end: a minimizer that adopts it
+    // (warm_start) continues from the penalties and the violations measured last.
+    ScatterSlots(stream, constraints_, penalty_, num_problems_, FactorPenalties);
+    ScatterSlots(stream, constraints_, prev_violation_, num_problems_, FactorViolations);
   }
   if (!track) {
     // Nothing to report without constraint batches: no read-back, so the call

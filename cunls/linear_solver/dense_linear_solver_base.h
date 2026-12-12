@@ -104,6 +104,8 @@ class DenseLinearSolverBase : public SparseLinearSolver {
   bool safety_checks_ = true;
   /** @brief Rows of the system (Analyze()). */
   size_t num_rows_ = 0;
+  /// The last Factorize() detected a failure (safety checks): Solve() writes NaN and fails.
+  bool factor_failed_ = false;
   /** @brief Per pattern value: its element of dense_matrix_ (Analyze()). */
   dvector<int> entry_slot_;
   /** @brief The same as 64-bit indices, when n * n exceeds 2^31 (wide_slots_). */

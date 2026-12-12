@@ -1197,8 +1197,14 @@ class ConstraintFactorBatchBase(FactorBatch):
     def penalties_ptr(self) -> int:
         """Device pointer to capacity float penalties, one per factor."""
 
+    @property
+    def previous_violations_ptr(self) -> int:
+        """
+        Device pointer to capacity float violations, one per factor: the violation of the batch in the factor's subproblem at the last outer iteration of an AugmentedLagrangianMinimizer (+inf before any). A warm-started augmented Lagrangian judges its first violation decrease against it.
+        """
+
     def reset_multipliers(self, stream: CudaStream) -> None:
-        """Sets every multiplier to 0."""
+        """Sets every multiplier to 0 and every previous violation to +inf."""
 
     def set_penalty(self, penalty: float, stream: CudaStream) -> None:
         """Sets the penalty of every factor."""
