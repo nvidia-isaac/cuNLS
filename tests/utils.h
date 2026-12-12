@@ -33,9 +33,10 @@
 #include "cunls/common/types.h"
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/minimizer.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/vector_state_batch.h"
 
 namespace cunls {
@@ -565,6 +566,36 @@ inline float PCGTolFromEnv(float fallback) {
   }
   float v = static_cast<float>(std::atof(s));
   return (v > 0.f) ? v : fallback;
+}
+
+/** @brief Subproblems of `summary` that stopped for `reason` (0 when not determined). */
+inline size_t NumStopped(const MinimizerSummary &summary, TerminationReason reason) {
+  const auto r = static_cast<size_t>(reason);
+  return r < summary.num_problems_by_reason.size() ? summary.num_problems_by_reason[r] : 0;
+}
+
+/** @brief Subproblems of `summary` that converged (IsConvergence) or had nothing to optimize. */
+inline size_t NumConverged(const MinimizerSummary &summary) {
+  size_t n = NumStopped(summary, TerminationReason::NoFreeStates);
+  for (int r = 0; r < kNumTerminationReasons; ++r) {
+    if (IsConvergence(static_cast<TerminationReason>(r))) {
+      n += NumStopped(summary, static_cast<TerminationReason>(r));
+    }
+  }
+  return n;
+}
+
+/** @brief Subproblems of `summary` that stopped on a non-finite cost or step. */
+inline size_t NumNonFinite(const MinimizerSummary &summary) {
+  return NumStopped(summary, TerminationReason::NonFiniteCost) +
+         NumStopped(summary, TerminationReason::NonFiniteStep);
+}
+
+/** @brief Subproblems counted in `summary` (0 after a real-time call). */
+inline size_t NumCounted(const MinimizerSummary &summary) {
+  size_t n = 0;
+  for (size_t c : summary.num_problems_by_reason) n += c;
+  return n;
 }
 
 }  // namespace test_utils

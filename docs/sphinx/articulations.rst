@@ -253,8 +253,10 @@ Python example: bounded inverse kinematics from a URDF
    states.get_joint_q(q, n, stream)   # asynchronous, on the same stream as q.numpy()
 
 Joint limits are box bounds of the state: the iterates never leave them (projected Gauss-Newton,
-see :doc:`constraints`), so solve with ``AugmentedLagrangianMinimizer``; the plain minimizers
-reject a bounded problem. ``ArticulationStateBatch(topo, n, apply_joint_limits=False)`` leaves
+see :doc:`constraints`), so solve with ``AugmentedLagrangianMinimizer`` or
+``SequentialQuadraticMinimizer`` (bounds as hard rows of its QPs, also with equality
+constraints such as loop closures and exact targets); the plain minimizers reject a bounded
+problem. ``ArticulationStateBatch(topo, n, apply_joint_limits=False)`` leaves
 the coordinates unbounded.
 
 ===============================================================================

@@ -44,12 +44,14 @@
 #include "cunls/factor/prior/se2_prior_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
 #include "cunls/linear_solver/block_sparse_cholesky_solver.h"
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
+#include "tests/solver_matrix.h"
+#include "tests/utils.h"
 
 namespace cunls {
 namespace {
@@ -395,10 +397,17 @@ void CheckRandomSystem(int P, int K) {
   dvector<float> rhs(system.rhs), result(std::vector<float>(system.n, 0.f));
   CudaStream stream;
   BlockTridiagonalSolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), system.problem, system.csr, rhs, result));
-  ASSERT_TRUE(solver.Solve(stream.GetStream(), system.csr, rhs, result));
-  std::vector<float> x(system.n);
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, system.problem, system.csr));
+  ASSERT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, result));
+  // A second solve substitutes with the factor of the first (another kernel).
+  dvector<float> again(std::vector<float>(system.n, 0.f));
+  ASSERT_TRUE(solver.Solve(stream.GetStream(), rhs, again));
+  std::vector<float> x(system.n), x_again(system.n);
   result.CopyToHost(x.data(), x.size());
+  again.CopyToHost(x_again.data(), x_again.size());
+  for (size_t i = 0; i < system.n; ++i) {
+    EXPECT_NEAR(x_again[i], x[i], 1e-5f * (1.f + std::fabs(x[i]))) << "M " << M << " entry " << i;
+  }
   for (int pp = 0; pp < P; ++pp) {
     const auto expected = system.Reference(pp);
     for (size_t i = 0; i < expected.size(); ++i) {
@@ -417,20 +426,53 @@ TEST(BlockTridiagonalSolver, RandomSystemsMatchFloat64) {
   CheckRandomSystem<32>(1, 4);
 }
 
+// A non-positive pivot in one subproblem fails the solve (safety checks) but
+// only that subproblem: its solution entries are NaN, the others' are those of
+// the healthy system, also in a second (substitution-only) solve.
+TEST(BlockTridiagonalSolver, FailureStaysInItsSubproblem) {
+  constexpr int M = 5, P = 4, K = 6, kBroken = 1;
+  RandomSystem<M> system(P, K, 7);
+  dvector<float> rhs(system.rhs), x(std::vector<float>(system.n, 0.f));
+  CudaStream stream;
+  BlockTridiagonalSolver solver;
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, system.problem, system.csr));
+  ASSERT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, x));
+  const std::vector<float> healthy = test_utils::ToHost(x);
+  // The first diagonal entry of subproblem kBroken (its first row starts with D, k = 0).
+  std::vector<float> values = test_utils::ToHost(system.csr.values);
+  std::vector<int> offsets = test_utils::ToHost(system.csr.row_offsets);
+  values[offsets[kBroken * K * M]] = -100.f;
+  system.csr.values.CopyFromHost(values.data(), values.size());
+  for (int call = 0; call < 2; ++call) {
+    const bool ok = call == 0
+                        ? test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, x)
+                        : solver.Solve(stream.GetStream(), rhs, x);
+    EXPECT_FALSE(ok) << "call " << call;
+    const std::vector<float> result = test_utils::ToHost(x);
+    for (size_t i = 0; i < system.n; ++i) {
+      if (static_cast<int>(i / (K * M)) == kBroken) {
+        EXPECT_TRUE(std::isnan(result[i])) << "call " << call << ", row " << i;
+      } else {
+        EXPECT_NEAR(result[i], healthy[i], 1e-4f * (1.f + std::fabs(healthy[i])))
+            << "call " << call << ", row " << i;
+      }
+    }
+  }
+}
+
 /** Median time of one Solve (matrix scatter + factorization + substitutions) by `Solver`. */
 template <typename Solver, int M>
 double SolveMicroseconds(int P, int K) {
   RandomSystem<M> system(P, K, 3);
   dvector<float> rhs(system.rhs), result(std::vector<float>(system.n, 0.f));
   CudaStream stream;
-  Solver solver;
-  solver.DisableSafetyChecks();
-  EXPECT_TRUE(solver.Initialize(stream.GetStream(), system.problem, system.csr, rhs, result));
+  Solver solver(/*safety_checks=*/false);
+  EXPECT_TRUE(test_utils::Analyze(stream.GetStream(), solver, system.problem, system.csr));
   std::vector<double> us;
   for (int i = 0; i < 23; ++i) {
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     const auto t0 = std::chrono::steady_clock::now();
-    solver.Solve(stream.GetStream(), system.csr, rhs, result);
+    test_utils::SolveMatrix(stream.GetStream(), solver, system.csr, rhs, result);
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     if (i >= 3) {
       us.push_back(

@@ -10,14 +10,33 @@ obstacle clearance, goal conditions. cuNLS supports
 - inequality constraints :math:`c(x) \le 0`,
 - bounds :math:`l \le x \le u` on the components of vector states.
 
-All three are solved by ``AugmentedLagrangianMinimizer``, which runs its own
-Levenberg-Marquardt inner solves; the minimizers alone reject a problem with
-constraints. Bounds are a property of the state batch (``set_bounds``) and are
-enforced by **projection** in the inner solves: the iterates never leave the box, and no multipliers or
-penalties are involved. Equality and inequality constraints are solved by the
-**augmented Lagrangian** (AL) outer loop. A constraint is a factor batch whose
-"residual" is the constraint value, so every factor (built-in, custom, Warp,
-numeric-diff) can be used as a constraint.
+Two minimizers solve all three; the Gauss-Newton, Levenberg-Marquardt and
+RANSAC minimizers reject a problem with constraints:
+
+- ``SequentialQuadraticMinimizer`` (SQP, :ref:`sqp`): per iteration a
+  quadratic program (the Gauss-Newton model of the objective, the linearized
+  constraints, the bounds) solved by a batched interior point on the
+  problem's own linear solver, then a line search. No penalty grows: at
+  convergence the constraints hold to ``constraint_tolerance`` in float32,
+  also with many active rows.
+- ``AugmentedLagrangianMinimizer`` (AL): Levenberg-Marquardt inner solves of
+  the augmented Lagrangian, an outer loop that updates multipliers and
+  penalties. Bounds are enforced by **projection** in the inner solves.
+
+A constraint is a factor batch whose "residual" is the constraint value, so
+every factor (built-in, custom, Warp, numeric-diff) can be used as a
+constraint. Bounds are a property of the state batch (``set_bounds``, the
+joint limits of an articulation).
+
+Which one
+   Neither is chosen automatically. Prefer SQP for tight tolerances, many
+   active constraints (trajectories against obstacles and limits, IK at joint
+   limits), linear or nearly linear constraint rows, and batches where every
+   instance must be feasible: on the benchmark problems it is feasible on
+   every instance where the AL leaves some at its penalty cap. Prefer the AL
+   for loose tolerances and few active rows, where its cheap iterations win,
+   and when constraints may be softened (warm-started MPC with a penalty cap).
+   Both share the constraint batches, so switching is one line.
 
 ===============================================================================
 Python example
@@ -59,14 +78,19 @@ Python example
    solver = pycunls.AugmentedLagrangianMinimizer()
    wp.synchronize_stream(wp.get_stream())   # the uploads (Warp's stream) before the solve
    summary = solver.minimize(pycunls.CudaStream(), problem)
-   print(summary.status, summary.max_violation, summary.outer_iterations)
+   print(summary.termination_reason, summary.max_violation, summary.num_iterations)
    print(summary.message)   # the outcome and, when not converged, what to try
 
-``summary.status`` is an ``AugmentedLagrangianMinimizerStatus``: ``Converged``,
-``MaxOuterIterations`` (raise ``max_outer_iterations`` or ``initial_penalty``),
-``MaxPenalty`` (the constraints are likely infeasible) or ``InnerSolveFailed`` (an
-inner solve hit a non-finite cost or step: check the factors and initial states);
-``summary.converged()`` is ``status == Converged``.
+Every minimizer returns a ``MinimizerSummary``. Here ``summary.termination_reason``
+is a convergence reason (``CostTolerance``, ``StateTolerance``,
+``RelativeReductionTolerance``, ``NoCostDecrease``: feasible and stationary),
+``MaxIterations`` (raise ``max_outer_iterations`` or ``initial_penalty``),
+``Infeasible`` (the violation stopped decreasing at the penalty cap: the
+constraints are likely infeasible) or ``NonFiniteCost`` / ``NonFiniteStep`` (an
+inner solve hit a non-finite cost or step: check the factors and initial
+states); ``summary.converged()`` is True when every subproblem converged.
+``num_iterations`` counts the outer iterations, ``num_inner_iterations`` the
+inner ones.
 
 ``AugmentedLagrangianMinimizer`` works on any problem: without constraint batches every
 subproblem is feasible from the start, so the call is one full inner solve
@@ -92,7 +116,10 @@ Bounds on vector states
    None`` removes them). The arrays are read at every solve and may be
    rewritten between solves.
 
-``AugmentedLagrangianMinimizer`` holds the bounds in its inner solves: the initial values are clamped into the box; at each iteration the
+Both minimizers clamp the initial (free) values into the box, and the bounds
+hold at every iteration. ``SequentialQuadraticMinimizer`` makes each bounded
+component two hard rows of its QPs (:ref:`sqp`).
+``AugmentedLagrangianMinimizer`` holds the bounds in its inner solves: at each iteration the
 components that sit at a bound with the gradient pointing outward are held
 (they leave the linear solve, their step is zero); a free component the
 solved step would still push through its bound is held as well and the
@@ -138,7 +165,11 @@ Constraint batches
 
 Subclasses of ``ConstraintFactorBatchBase`` (C++) hold one multiplier per row
 and one penalty per factor (``multipliers_ptr`` / ``penalties_ptr`` in
-Python). Only ``AugmentedLagrangianMinimizer`` updates them: the Gauss-Newton,
+Python). ``AugmentedLagrangianMinimizer`` updates both and evaluates the
+batch's augmented-Lagrangian rows; ``SequentialQuadraticMinimizer`` reads the
+scaled rows themselves (``EvaluateConstraint``) and writes the solution's
+multipliers (:math:`L = f + \lambda^\top c`: :math:`\mu \ge 0` for
+inequalities). The Gauss-Newton,
 Levenberg-Marquardt and RANSAC minimizers reject a problem with constraint
 batches (``ValueError``, C++ ``std::invalid_argument``), and so do
 ``WeightedFactorBatch`` / ``InformationFactorBatch`` when asked to wrap one
@@ -147,11 +178,11 @@ batches (``ValueError``, C++ ``std::invalid_argument``), and so do
 **Robust losses.** A robust loss on an *objective* factor works as with the
 plain minimizers (the inner solver applies it). A constraint takes no loss: it
 must hold exactly, and a loss would down-weight large violations and corrupt
-the multiplier update, so ``AugmentedLagrangianMinimizer`` rejects a constraint
-batch registered with a robust loss.
+the multiplier update, so both minimizers reject a constraint batch registered
+with a robust loss.
 
 ===============================================================================
-The method
+The augmented Lagrangian method
 ===============================================================================
 
 With multipliers :math:`\lambda` (equalities), :math:`\mu \ge 0`
@@ -206,12 +237,15 @@ Line search
    ``base_options.max_num_iterations`` or ``max_outer_iterations`` when a solve
    stops at its iteration cap.
 
-Status
-   ``Converged`` (every subproblem feasible and stationary),
-   ``MaxOuterIterations``, ``MaxPenalty`` (a subproblem's violation stopped
-   decreasing at the penalty cap: typically an infeasible problem), or
-   ``InnerSolveFailed`` (an inner solve stopped on a non-finite cost or step,
-   counted in ``num_inner_failed``).
+Outcome
+   Per subproblem (``subproblem_termination_reasons()``, counted in
+   ``summary.num_problems_by_reason``): the reason of its final inner solve
+   when it is feasible after a full solve that was not cut off (a convergence
+   reason, or ``MaxRejectedSteps``),
+   ``MaxIterations`` (the outer iterations ran out), ``Infeasible`` (its
+   violation stopped decreasing at the penalty cap: typically an infeasible
+   problem), or the inner solve's ``NonFiniteCost`` / ``NonFiniteStep``;
+   ``subproblem_violations()`` gives every subproblem's largest violation.
    ``summary.final_cost`` is the objective: the cost of the non-constraint
    factors.
 
@@ -225,10 +259,11 @@ Real time
    ``base_options.reuse_structure``).
    With
    ``warm_start`` and ``base_options.reuse_structure`` the penalties and violation
-   history continue from call to call. ``solver.options = o`` switches the outer loop
-   and the budget between calls and keeps the warm-start state (a converged first
-   solve, then a real-time budget); the inner solver keeps the damping, linear solver
-   and tolerances it was built with.
+   history continue from call to call. Options are fixed at construction: for a
+   converged first solve, then a real-time budget, solve with one minimizer, then
+   build a second one with the real-time options and ``warm_start``. Its first call
+   starts from the multipliers and penalties the first minimizer left in the
+   constraint batches.
 
 Structure reuse
    ``options.base_options.reuse_structure = True``: the problem's structure (batches,
@@ -243,6 +278,112 @@ Warm start
    receding-horizon control. The penalties are lowered by one
    ``penalty_increase`` step (not below ``initial_penalty``) so that a long
    closed loop does not ratchet them up to ``max_penalty``.
+
+.. _sqp:
+
+===============================================================================
+Sequential quadratic programming
+===============================================================================
+
+``SequentialQuadraticMinimizer`` minimizes the objective (the non-constraint
+factors, robust losses included) subject to the constraint batches and the
+bounds. Each iteration, for every subproblem:
+
+1. linearizes the objective, :math:`H = J^\top J`, :math:`g = J^\top r`
+   (assembled once per iteration, without the constraint batches), and the
+   constraints, :math:`c` and :math:`A = \partial c/\partial x` (the scaled
+   rows; numeric Jacobians for ``JacobianMode.numeric`` batches);
+2. solves the QP
+
+   .. math::
+
+      \min_\delta \tfrac12 \delta^\top (H + \lambda I)\,\delta + g^\top\delta
+      \quad\text{s.t.}\quad A\delta \le -c\ (A\delta = -c),\quad
+      l \le x + \delta \le u
+
+   by a Mehrotra predictor-corrector interior point. Its normal equations
+   :math:`H + \lambda I + A^\top Q^{-1} A` go through the problem's own linear
+   solver (``base_options.sparse_linear_solver_type``): the constraint rows
+   are the constraint term :math:`C` of the
+   :ref:`working matrix <linear-system-working-matrix>`, assembled in every
+   interior-point iteration beside the objective's :math:`H`, the bound rows
+   land on the diagonal, and the predictor and the corrector solve with one
+   factorization. Constraint rows are **elastic**: violating
+   a linearized row costs ``elastic_penalty`` per unit, so the QP has a
+   solution even where the linearization has no feasible step; bounds are
+   hard;
+3. takes the step, halved while it does not lower the :math:`\ell_1` merit
+   function :math:`f + \nu \sum \text{violation}` (:math:`\nu` above the
+   QP's multipliers);
+4. stops when feasible and stationary (a negligible QP step or predicted
+   decrease), or when it makes no progress.
+
+The damping :math:`\lambda` is the curvature the Gauss-Newton model missed
+along the last accepted step (measured by the line search), so steps along
+curved constraints shorten where the model overshoots. The elastic penalty
+starts at ``elastic_penalty`` (10) and grows tenfold per subproblem (up to
+``max_elastic_penalty``) while the QP's multipliers reach it and the violation
+stops falling. Every decision is per subproblem, on the device.
+
+Options (``SequentialQuadraticMinimizerOptions``)
+   ``base_options`` (linear solver, Jacobian mode; ``max_num_iterations`` =
+   SQP iterations, default 30; ``max_line_search_steps``, default 5;
+   ``state_tolerance``; ``real_time``; ``reuse_structure``),
+   ``constraint_tolerance`` (1e-4), ``qp_iterations`` (25, interior-point
+   iterations per QP at most), ``qp_tolerance``, ``elastic_penalty`` /
+   ``max_elastic_penalty``, ``relative_decrease_tolerance``,
+   ``initial_damping``, ``regularization``, ``qp_warm_start``.
+   ``base_options.linear_system`` must be ``Assembled`` and
+   ``column_scaling`` ``None``. Every exact solver works; ``BlockSparsePCG``
+   is accepted with a warning (its inexact solves can stall the interior
+   point).
+
+Outcome
+   Per subproblem (``subproblem_termination_reasons()``): ``StateTolerance``
+   (feasible, negligible QP step), ``RelativeReductionTolerance`` (feasible,
+   negligible predicted decrease), ``NoCostDecrease`` (feasible, no more
+   progress), ``MaxIterations``, ``Infeasible`` (no progress while infeasible
+   at ``max_elastic_penalty``: the constraints cannot hold together near the
+   reached point; check the subproblems it names), ``NonFiniteCost`` (a
+   non-finite value), ``NotDetermined`` (still iterating after a real-time
+   call). ``subproblem_violations()`` gives every subproblem's largest
+   violation; the ``MinimizerSummary`` has ``num_iterations`` (SQP
+   iterations), ``num_inner_iterations`` (interior-point iterations),
+   ``max_violation``, the objective before and after, and a ``message``.
+
+Real time
+   ``base_options.real_time``: exactly ``max_num_iterations`` SQP
+   iterations, ``qp_iterations`` interior-point iterations and
+   ``max_line_search_steps`` trials, no host synchronization. After
+   ``initialize`` (with ``reuse_structure``, analytic Jacobians and
+   ``disable_safety_checks``) a call can be captured in a CUDA graph
+   (``wp.ScopedCapture``) and replayed for new data; with ``qp_warm_start``
+   each replay warm-starts from the previous one's QP.
+
+Cost and convergence
+   An interior-point iteration costs one assembly of the constraint rows'
+   part of the normal equations and one or two factorizations; a QP takes
+   5-25 of them (a subproblem stops when its complementarity is small). The
+   QP uses no constraint curvature: near curved active constraints (obstacle
+   spheres) the final convergence is linear, and a few instances of a batch
+   may run to ``max_num_iterations`` while feasible, typically within 1e-4 of
+   their optimum. SQP is a local method: from a poor start it may settle on
+   another side of an obstacle than the AL's slowly growing penalty would.
+   Two starts per instance in one batch (the better feasible one wins) cover
+   most such cases.
+
+.. code-block:: python
+
+   solver = pycunls.SequentialQuadraticMinimizer()       # or with options
+   summary = solver.minimize(stream, problem)
+   print(summary.termination_reason, summary.max_violation, summary.message)
+   reasons = solver.subproblem_termination_reasons()     # one per subproblem
+
+With ``ProblemBuilder``, ``solve(method="sqp", qp_iterations=..., ...)``;
+``pycunls.mpc`` takes ``Horizon.build(method="sqp")``. Example:
+``python/examples/constrained_ik.py`` (batched IK with an exact end-effector
+position, an obstacle, a Warp workspace constraint and joint limits; two
+starts; a real-time solve in a CUDA graph).
 
 ===============================================================================
 C++
@@ -262,4 +403,9 @@ C++
 
    cunls::AugmentedLagrangianMinimizerOptions options;  // constraint_tolerance, base_options, ...
    cunls::AugmentedLagrangianMinimizer solver(options);
-   cunls::AugmentedLagrangianMinimizerSummary summary = solver.Minimize(stream, problem);
+   cunls::MinimizerSummary summary = solver.Minimize(stream, problem);
+
+   // Or by sequential quadratic programming (the same problem):
+   cunls::SequentialQuadraticMinimizerOptions sqp_options;  // constraint_tolerance, qp_iterations
+   cunls::SequentialQuadraticMinimizer sqp(sqp_options);
+   cunls::MinimizerSummary sqp_summary = sqp.Minimize(stream, problem);

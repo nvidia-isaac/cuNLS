@@ -32,9 +32,9 @@
 #include "cunls/factor/bound_factor_batch.h"
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/factor/sized_factor_batch.h"
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/vector_state_batch.h"
 #include "tests/utils.h"
 
@@ -106,7 +106,7 @@ TEST(HockSchittkowski, Hs6NonlinearEquality) {
   problem.AddFactorBatch(&constraint, {states.StateDevicePtr(0)});
   const auto summary =
       AugmentedLagrangianMinimizer(Options()).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_TRUE(summary.Converged());
   EXPECT_LE(summary.max_violation, 1e-4f);
   std::vector<float> result(2);
   x.CopyToHost(result.data(), 2);
@@ -134,7 +134,7 @@ TEST(HockSchittkowski, Hs2ActiveBound) {
   problem.AddFactorBatch(&bounds, {states.StateDevicePtr(0)});
   const auto summary =
       AugmentedLagrangianMinimizer(Options()).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_TRUE(summary.Converged());
   std::vector<float> result(2);
   x.CopyToHost(result.data(), 2);
   EXPECT_NEAR(result[0], 1.2243707f, 2e-4f);

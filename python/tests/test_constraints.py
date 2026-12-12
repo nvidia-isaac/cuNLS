@@ -20,6 +20,7 @@ float64 by enumerating active sets (KKT system per set), and the
 Hock-Schittkowski problems have known solutions.
 """
 
+import copy
 import itertools
 
 import numpy as np
@@ -72,7 +73,7 @@ def test_box_projection(stream):
 
     solver = make_solver()
     summary = solver.minimize(stream, problem)
-    assert summary.status == pycunls.AugmentedLagrangianMinimizerStatus.Converged
+    assert summary.converged()
     assert summary.max_violation <= 1e-4
     np.testing.assert_allclose(x.numpy(), np.clip(target, lower, upper), atol=2e-4)
 
@@ -97,7 +98,7 @@ def test_projected_state_bounds(stream):
     with pytest.raises(ValueError):
         pycunls.LevenbergMarquardtMinimizer().minimize(stream, problem)
     summary = make_solver().minimize(stream, problem)
-    assert summary.outer_iterations == 1
+    assert summary.num_iterations == 1
     # LM stops when its float32 cost decrease vanishes, a little before the exact minimum.
     np.testing.assert_allclose(x.numpy(), np.clip(target, lower, upper), atol=1e-3)
     states.set_bounds(None, None)
@@ -183,8 +184,11 @@ def test_random_convex_qps_match_reference(stream):
 
     solver = make_solver()
     summary = solver.minimize(stream, problem)
-    assert summary.status == pycunls.AugmentedLagrangianMinimizerStatus.Converged, summary
-    assert summary.num_converged == batch
+    assert summary.converged(), summary
+    converged = [r for r in pycunls.TerminationReason
+                 if r.name in ("CostTolerance", "StateTolerance", "RelativeReductionTolerance",
+                               "NoCostDecrease")]
+    assert sum(summary.num_problems_by_reason[int(r)] for r in converged) == batch
     assert summary.max_violation <= 1e-4
     result = x.numpy().reshape(batch, n)
     # Float32 inner solves stop when the cost decrease vanishes, and their
@@ -246,7 +250,7 @@ def test_hs6_python_factor_as_nonlinear_equality(stream):
         batch.set_num_active_factors(1)
         problem.add_factor_batch(batch, [states.state_device_ptr(0)])
     summary = make_solver().minimize(stream, problem)
-    assert summary.status == pycunls.AugmentedLagrangianMinimizerStatus.Converged
+    assert summary.converged()
     assert summary.max_violation <= 1e-4
     np.testing.assert_allclose(x.numpy(), [1.0, 1.0], atol=1e-3)
 
@@ -295,9 +299,11 @@ def test_augmented_lagrangian_options_extend_levenberg_marquardt_options():
     assert options.base_options.max_num_iterations == 50
     options.initial_lambda = 1e-2                   # the inner solves' damping
     options.base_options.real_time = True           # the call's budget
-    solver = pycunls.AugmentedLagrangianMinimizer(options)
-    assert solver.options.initial_lambda == pytest.approx(1e-2)
-    assert solver.options.base_options.real_time
+    pycunls.AugmentedLagrangianMinimizer(options)
+    copied = copy.copy(options)                     # a copy for another minimizer
+    copied.initial_lambda = 1.0
+    assert copied.base_options.real_time
+    assert options.initial_lambda == pytest.approx(1e-2)
     with pytest.raises(TypeError):
         pycunls.AugmentedLagrangianMinimizer(pycunls.LevenbergMarquardtMinimizer())
     with pytest.raises(ValueError, match="max_num_iterations"):

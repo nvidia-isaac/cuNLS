@@ -35,9 +35,9 @@
 #include "cunls/factor/between/vector_between_factor_batch.h"
 #include "cunls/factor/pnp_factor_batch.h"
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/se3_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 #include "tests/ransac_test_support.h"
@@ -309,14 +309,15 @@ TEST(DynamicProblem, RansacWithDeviceIndexTable) {
     pose.CopyFromHost(&scene.world_from_cam,
                       1);  // start at the truth: robustness is tested elsewhere
     pnp.SetNumActiveFactors(n);
-    const RansacSummary s = ransac.Minimize(stream.GetStream(), problem);
+    const MinimizerSummary s = ransac.Minimize(stream.GetStream(), problem);
+    const RansacStatistics &stats = ransac.Statistics();
     EXPECT_EQ(ransac.InlierMaskSize(0), static_cast<size_t>(n));
     std::vector<uint8_t> mask(n);
     THROW_ON_CUDA_ERROR(cudaMemcpy(mask.data(), ransac.InlierMask(0), n, cudaMemcpyDeviceToHost));
     size_t accepted_outliers = 0;
     for (int i = 0; i < n; ++i) accepted_outliers += mask[i] && scene.is_outlier[i];
     EXPECT_EQ(accepted_outliers, 0u) << n << " matches";
-    EXPECT_GT(s.inlier_ratio, 0.5f) << n << " matches";
+    EXPECT_GT(stats.inlier_ratio, 0.5f) << n << " matches";
   }
 }
 

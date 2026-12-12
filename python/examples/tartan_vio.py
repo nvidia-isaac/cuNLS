@@ -444,10 +444,11 @@ class VisualPnP:
             self.pnp.set_num_active_factors(n)
             self.problem.set_state_pointers(0, [self.pose.state_device_ptr(0)] * n)
             start = time.perf_counter()
-            summary = self.ransac.minimize(self.stream, self.problem)
+            self.ransac.minimize(self.stream, self.problem)
             estimate.solve_ms = 1e3 * (time.perf_counter() - start)
-            estimate.num_hypotheses = summary.num_hypotheses
-            if summary.num_inliers >= self.MIN_INLIERS:
+            stats = self.ransac.statistics()
+            estimate.num_hypotheses = stats.num_hypotheses
+            if stats.num_inliers >= self.MIN_INLIERS:
                 estimate.pose = self.pose_buf.numpy()[0].astype(np.float64)
                 estimate.inlier_mask = self.ransac.inlier_mask(0)[:n].copy()
         # Too few matches or inliers: the frame is a failure, coast on the prediction.

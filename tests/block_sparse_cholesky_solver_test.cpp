@@ -44,7 +44,8 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "tests/solver_matrix.h"
 
 namespace cunls {
 namespace {
@@ -143,32 +144,46 @@ struct DeviceSystem {
 };
 
 /**
- * Relative residual ‖A x - b‖ / ‖b‖ (double) of the GPU solution; the test
- * matrices are diagonally dominant, so it bounds the relative error too.
+ * Writes and factors the matrix of `d`, then solves `solves` random right-hand
+ * sides with that one factorization (the first Solve() factors, the later ones
+ * only substitute) and returns the largest relative residual ‖A x - b‖ / ‖b‖
+ * (double); the test matrices are diagonally dominant, so it bounds the
+ * relative error too. Solve k draws its right-hand side from seed
+ * `seed + solves - 1 - k`: the last one, whose solution `d.result` holds, from
+ * `seed`.
  */
 double SolveError(BlockSparseCholeskySolver &solver, cudaStream_t stream, const HostSystem &s,
-                  DeviceSystem &d, unsigned seed, bool *ok) {
-  std::mt19937 rng(seed);
+                  DeviceSystem &d, unsigned seed, bool *ok, const int *row_active = nullptr,
+                  int solves = 1) {
   std::uniform_real_distribution<double> u(-1.0, 1.0);
-  std::vector<double> b(s.n);
-  std::vector<float> bf(s.n);
-  for (int i = 0; i < s.n; ++i) bf[i] = static_cast<float>(b[i] = u(rng));
-  if (s.n > 0) d.rhs.CopyFromHost(bf.data(), bf.size());
-  *ok = solver.Solve(stream, d.matrix, d.rhs, d.result);
-  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-  if (s.n == 0) return 0.0;
-  std::vector<float> x(s.n);
-  d.result.CopyToHost(x.data(), x.size());
-  double num = 0.0, den = 0.0;
-  for (int i = 0; i < s.n; ++i) {
-    double r = -b[i];
-    for (int e = s.row_offsets[i]; e < s.row_offsets[i + 1]; ++e) {
-      r += s.Get(i, s.col_ids[e]) * x[s.col_ids[e]];
+  test_utils::WriteMatrix(stream, solver, d.matrix);
+  *ok = solver.Factorize(stream, row_active);
+  double worst = 0.0;
+  for (int k = 0; k < solves; ++k) {
+    std::mt19937 rng(seed + static_cast<unsigned>(solves - 1 - k));
+    std::vector<double> b(s.n);
+    std::vector<float> bf(s.n);
+    for (int i = 0; i < s.n; ++i) bf[i] = static_cast<float>(b[i] = u(rng));
+    if (s.n > 0) d.rhs.CopyFromHost(bf.data(), bf.size());
+    *ok = solver.Solve(stream, d.rhs, d.result) && *ok;
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
+    if (s.n == 0) return 0.0;
+    std::vector<float> x(s.n);
+    d.result.CopyToHost(x.data(), x.size());
+    double num = 0.0, den = 0.0;
+    for (int i = 0; i < s.n; ++i) {
+      double r = -b[i];
+      for (int e = s.row_offsets[i]; e < s.row_offsets[i + 1]; ++e) {
+        r += s.Get(i, s.col_ids[e]) * x[s.col_ids[e]];
+      }
+      num += r * r;
+      den += b[i] * b[i];
     }
-    num += r * r;
-    den += b[i] * b[i];
+    // A NaN residual fails the caller's comparison (max would drop it).
+    const double error = std::sqrt(num / den);
+    worst = (error > worst || std::isnan(error)) ? error : worst;
   }
-  return std::sqrt(num / den);
+  return worst;
 }
 
 /** Keyframes of state blocks {6, 3, 6} (pose, velocity, bias), each coupled to the next `band`. */
@@ -308,7 +323,7 @@ TEST_P(BlockSparseCholeskyTest, SolvesAccurately) {
   DeviceSystem d(s);
   CudaStream stream;
   BlockSparseCholeskySolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
   bool ok = false;
   EXPECT_LT(SolveError(solver, stream.GetStream(), s, d, 2, &ok), 1e-5);
   EXPECT_TRUE(ok);
@@ -317,6 +332,22 @@ TEST_P(BlockSparseCholeskyTest, SolvesAccurately) {
   const HostSystem s2 = MakeSystem(GetParam().pattern, 4);
   d.SetValues(s2);
   EXPECT_LT(SolveError(solver, stream.GetStream(), s2, d, 5, &ok), 1e-5);
+  EXPECT_TRUE(ok);
+}
+
+/** Later solves substitute with the factor of the first; also a refactorization. */
+TEST_P(BlockSparseCholeskyTest, RepeatedSolvesReuseTheFactorization) {
+  const HostSystem s = MakeSystem(GetParam().pattern, 1);
+  DeviceSystem d(s);
+  CudaStream stream;
+  BlockSparseCholeskySolver solver;
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
+  bool ok = false;
+  EXPECT_LT(SolveError(solver, stream.GetStream(), s, d, 2, &ok, nullptr, 4), 1e-5);
+  EXPECT_TRUE(ok);
+  const HostSystem s2 = MakeSystem(GetParam().pattern, 4);
+  d.SetValues(s2);
+  EXPECT_LT(SolveError(solver, stream.GetStream(), s2, d, 5, &ok, nullptr, 3), 1e-5);
   EXPECT_TRUE(ok);
 }
 
@@ -331,7 +362,7 @@ TEST(BlockSparseCholeskyPlanTest, PanelsCoverTheColumns) {
   DeviceSystem d(s);
   CudaStream stream;
   BlockSparseCholeskySolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
   const internal::CholeskyPlan &plan = solver.Plan();
   int next = 0;
   for (const auto &panel : plan.panels) {
@@ -368,7 +399,7 @@ TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
     DeviceSystem d(s);
     CudaStream stream;
     BlockSparseCholeskySolver solver;
-    EXPECT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+    EXPECT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
     return solver.Plan();
   };
   constexpr int kBatch = internal::kCholeskyMinSmallPanelsPerLevel;
@@ -402,7 +433,7 @@ TEST(BlockSparseCholeskyPlanTest, SmallPanelsOfBatchesTakeWarps) {
 }
 
 /**
- * SetRowActivity: a block-diagonal system of three independent chains with
+ * Row activity (Factorize's row_active): a block-diagonal system of three independent chains with
  * the middle chain declared idle. Its panels are skipped (an indefinite
  * matrix there does not fail the solve), its solution entries are 0, and the
  * other chains get the solution of the full system.
@@ -429,7 +460,7 @@ TEST_P(BlockSparseCholeskyBatchTest, SkipsIdleComponents) {
   CudaStream stream;
   DeviceSystem d(healthy);
   BlockSparseCholeskySolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
   bool ok = false;
   EXPECT_LT(SolveError(solver, stream.GetStream(), healthy, d, 7, &ok), 1e-5);
   ASSERT_TRUE(ok);
@@ -440,10 +471,24 @@ TEST_P(BlockSparseCholeskyBatchTest, SkipsIdleComponents) {
   for (int i = chain; i < 2 * chain; ++i) active[i] = 0;  // the second chain
   dvector<int> row_active(active);
   d.SetValues(broken);
-  SolveError(solver, stream.GetStream(), broken, d, 7, &ok);
+  SolveError(solver, stream.GetStream(), broken, d, 7, &ok, nullptr, 2);
   EXPECT_FALSE(ok) << "the indefinite chain fails a full solve";
-  solver.SetRowActivity(row_active.data());
-  SolveError(solver, stream.GetStream(), broken, d, 7, &ok);
+  {
+    // The failure is local (also in the substitution-only second solve): the healthy chains
+    // keep their solution, the broken chain's entries are non-finite.
+    std::vector<float> x(n);
+    d.result.CopyToHost(x.data(), n);
+    for (int i = 0; i < n; ++i) {
+      const bool in_broken_chain = i >= chain && i < 2 * chain;
+      if (in_broken_chain) {
+        EXPECT_FALSE(std::isfinite(x[i])) << "row " << i;
+      } else {
+        EXPECT_NEAR(x[i], full[i], 1e-5f * (1.f + std::fabs(full[i]))) << "row " << i;
+      }
+    }
+  }
+  // Two solves: the factoring one and a substitution-only one.
+  SolveError(solver, stream.GetStream(), broken, d, 7, &ok, row_active.data(), 2);
   EXPECT_TRUE(ok) << "the idle chain is not factored";
   std::vector<float> x(n);
   d.result.CopyToHost(x.data(), n);
@@ -455,7 +500,6 @@ TEST_P(BlockSparseCholeskyBatchTest, SkipsIdleComponents) {
     }
   }
   // Every row active again: the same solution as without row activity.
-  solver.SetRowActivity(nullptr);
   d.SetValues(healthy);
   EXPECT_LT(SolveError(solver, stream.GetStream(), healthy, d, 7, &ok), 1e-5);
   EXPECT_TRUE(ok);
@@ -467,8 +511,8 @@ TEST(BlockSparseCholeskySolverTest, EmptySystem) {
   DeviceSystem d(s);
   CudaStream stream;
   BlockSparseCholeskySolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
-  EXPECT_TRUE(solver.Solve(stream.GetStream(), d.matrix, d.rhs, d.result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
+  EXPECT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, d.matrix, d.rhs, d.result));
 }
 
 /** A negative pivot is reported with safety checks; without them the result is non-finite. */
@@ -479,9 +523,8 @@ TEST_P(BlockSparseCholeskyBatchTest, ReportsNonPositiveDefinite) {
   for (bool checks : {true, false}) {
     DeviceSystem d(s);
     CudaStream stream;
-    BlockSparseCholeskySolver solver;
-    if (!checks) solver.DisableSafetyChecks();
-    ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+    BlockSparseCholeskySolver solver(checks);
+    ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
     bool ok = true;
     SolveError(solver, stream.GetStream(), s, d, 2, &ok);
     std::vector<float> x(s.n);
@@ -490,6 +533,8 @@ TEST_P(BlockSparseCholeskyBatchTest, ReportsNonPositiveDefinite) {
     for (float v : x) finite = finite && std::isfinite(v);
     if (checks) {
       EXPECT_FALSE(ok);
+      // The failed factors are not reused: a further solve fails as well.
+      EXPECT_FALSE(solver.Solve(stream.GetStream(), d.rhs, d.result));
     } else {
       EXPECT_TRUE(ok);
       EXPECT_FALSE(finite);
@@ -517,7 +562,7 @@ TEST_P(BlockSparseCholeskyBatchTest, ReportsInfiniteDiagonal) {
     DeviceSystem d(s);
     CudaStream stream;
     BlockSparseCholeskySolver solver;
-    ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+    ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
     bool ok = true;
     SolveError(solver, stream.GetStream(), s, d, 2, &ok);
     EXPECT_FALSE(ok) << "infinite diagonal at " << i;
@@ -565,8 +610,8 @@ TEST_P(BlockSparseCholeskyBatchTest, SolvesConsistentSemidefiniteSystems) {
   d.rhs.CopyFromHost(bf.data(), n);
   CudaStream stream;
   BlockSparseCholeskySolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
-  EXPECT_TRUE(solver.Solve(stream.GetStream(), d.matrix, d.rhs, d.result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
+  EXPECT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, d.matrix, d.rhs, d.result));
   std::vector<float> x(n);
   d.result.CopyToHost(x.data(), n);
   double num = 0.0, den = 0.0;
@@ -595,8 +640,8 @@ TEST(BlockSparseCholeskySolverTest, KeepsSmallRegularPivots) {
   d.rhs.CopyFromHost(b.data(), 2);
   CudaStream stream;
   BlockSparseCholeskySolver solver;
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
-  EXPECT_TRUE(solver.Solve(stream.GetStream(), d.matrix, d.rhs, d.result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
+  EXPECT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, d.matrix, d.rhs, d.result));
   std::vector<float> x(2);
   d.result.CopyToHost(x.data(), 2);
   // x = (1, -1) / (1 - c) = ±2e4; float32 keeps about 4 digits at this conditioning.
@@ -645,14 +690,13 @@ TEST(BlockSparseCholeskyBenchmark, DISABLED_SolveTime) {
     DeviceSystem d(s);
     const std::vector<float> ones(s.n, 1.f);
     d.rhs.CopyFromHost(ones.data(), ones.size());
-    BlockSparseCholeskySolver solver;
-    solver.DisableSafetyChecks();
-    ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), d.matrix, d.rhs, d.result));
+    BlockSparseCholeskySolver solver(/*safety_checks=*/false);
+    ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), d.matrix));
     std::vector<float> times;
     constexpr int kWarmUp = 3;
     for (int rep = 0, reps = kWarmUp + 1; rep < reps; ++rep) {
       THROW_ON_CUDA_ERROR(cudaEventRecord(start, stream.GetStream()));
-      solver.Solve(stream.GetStream(), d.matrix, d.rhs, d.result);
+      test_utils::SolveMatrix(stream.GetStream(), solver, d.matrix, d.rhs, d.result);
       THROW_ON_CUDA_ERROR(cudaEventRecord(stop, stream.GetStream()));
       THROW_ON_CUDA_ERROR(cudaEventSynchronize(stop));
       float ms = 0.f;

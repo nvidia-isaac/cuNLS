@@ -447,6 +447,101 @@ def _naive_bounded(data):
     return {"params": res.params.tolist()}
 
 
+SMOOTH_STEPS = 200
+SMOOTH_WEIGHT = 4.0
+SMOOTH_RATE = 0.05
+
+
+def _smoothing_objective(x, y):
+    return float(np.sum((x - y) ** 2) + SMOOTH_WEIGHT * np.sum(np.diff(x) ** 2))
+
+
+def _solve_smoothing(y, constrained):
+    """min sum (x - y)^2 + 4 sum (dx)^2 (s.t. |dx| <= 0.05, -1 <= x <= 1 when constrained)."""
+    import pycunls
+    import warp as wp
+
+    n = y.size
+    x = wp.array(np.clip(y, -1, 1).astype(np.float32))
+    states = pycunls.VectorStateBatch1(x, n)
+    states.set_num_active_states(n)
+    keep = [x, states]
+    if constrained:
+        lo, hi = wp.full(n, -1.0, dtype=float), wp.full(n, 1.0, dtype=float)
+        states.set_bounds(lo, hi)
+        keep += [lo, hi]
+    targets = wp.array(y.astype(np.float32))
+    prior = pycunls.PriorVectorFactorBatch1(targets, n)
+    prior.set_num_active_factors(n)
+    zeros = wp.zeros(n - 1, dtype=float)
+    between = pycunls.VectorBetweenFactorBatch1(zeros, n - 1)
+    between.set_num_active_factors(n - 1)
+    smooth = pycunls.WeightedFactorBatch(between, float(np.sqrt(SMOOTH_WEIGHT)))
+    problem = pycunls.Problem()
+    problem.add_state_batch(states)
+    ptrs = [states.state_device_ptr(i) for i in range(n)]
+    pairs = [p for k in range(n - 1) for p in (ptrs[k], ptrs[k + 1])]
+    problem.add_factor_batch(prior, ptrs)
+    problem.add_factor_batch(smooth, pairs)
+    keep += [targets, prior, zeros, between, smooth]
+    if constrained:
+        # x[k] - x[k+1] - 0.05 <= 0 and x[k+1] - x[k] - 0.05 <= 0.
+        limit = wp.full(n - 1, SMOOTH_RATE, dtype=float)
+        down = pycunls.VectorBetweenFactorBatch1(limit, n - 1)
+        up = pycunls.VectorBetweenFactorBatch1(limit, n - 1)
+        down.set_num_active_factors(n - 1)
+        up.set_num_active_factors(n - 1)
+        rows = [pycunls.ConstraintFactorBatch(b, pycunls.ConstraintKind.Inequality)
+                for b in (down, up)]
+        problem.add_factor_batch(rows[0], pairs)
+        problem.add_factor_batch(rows[1], [p for k in range(n - 1)
+                                           for p in (ptrs[k + 1], ptrs[k])])
+        keep += [limit, down, up, rows]
+        options = pycunls.SequentialQuadraticMinimizerOptions()
+        options.constraint_tolerance = 1e-5
+        options.base_options.max_num_iterations = 50
+        solver = pycunls.SequentialQuadraticMinimizer(options)
+    else:
+        solver = pycunls.LevenbergMarquardtMinimizer()
+    stream = wp.get_stream()
+    solver.minimize(stream, problem)
+    return x.numpy().astype(np.float64)
+
+
+def _make_smoothing(seed):
+    rng = np.random.default_rng(seed)
+    t = np.linspace(0, 1, SMOOTH_STEPS)
+    y = 1.3 * np.sign(np.sin(2 * np.pi * (2 + seed % 3) * t)) + rng.normal(0, 0.1, t.size)
+    x = _solve_smoothing(y, constrained=True)
+    return {"y": y.astype(np.float32)}, {"objective": _smoothing_objective(x, y), "y": y.tolist()}
+
+
+def _check_smoothing(answer, truth):
+    y = np.asarray(truth["y"])
+    x, error = _vector(answer, "x", y.shape)
+    if x is None:
+        return False, error
+    if np.any(np.abs(x) > 1 + 1e-3):
+        return False, f"x leaves [-1, 1] (max |x| = {np.abs(x).max():.4g})"
+    rate = np.abs(np.diff(x)).max()
+    if rate > SMOOTH_RATE + 1e-3:
+        return False, f"a step |x[k+1] - x[k]| = {rate:.4g} exceeds {SMOOTH_RATE}"
+    objective = _smoothing_objective(x, y)
+    if objective > truth["objective"] * (1 + 1e-3) + 1e-6:
+        return False, (f"objective {objective:.6g} is above the optimum "
+                       f"{truth['objective']:.6g}")
+    return True, "ok"
+
+
+def _reference_smoothing(data):
+    return {"x": _solve_smoothing(data["y"].astype(np.float64), constrained=True).tolist()}
+
+
+def _naive_smoothing(data):
+    return {"x": np.clip(_solve_smoothing(data["y"].astype(np.float64), constrained=False),
+                         -1, 1).tolist()}
+
+
 TASKS = {t.name: t for t in [
     Task("decay_curve",
          "data.npz has x and y: y = a*exp(-b*x) + c plus Gaussian noise (sigma 0.02). Estimate "
@@ -472,6 +567,12 @@ TASKS = {t.name: t for t in [
          "data.npz has x and y (noise sigma 0.01). Fit y = a*exp(-b*x) + c and decide whether this "
          "model explains the data. Answer: {\"model_adequate\": true or false}.",
          _make_adequacy, _check_adequacy, _reference_adequacy, _naive_adequacy),
+    Task("limited_smoothing",
+         "data.npz has y: 200 noisy samples of a signal. Find x minimizing "
+         "sum((x - y)**2) + 4 * sum((x[1:] - x[:-1])**2) subject to |x[k+1] - x[k]| <= 0.05 for "
+         "every k and -1 <= x[k] <= 1 (hard limits, to 1e-3). Answer: {\"x\": [...]} with 200 "
+         "values.",
+         _make_smoothing, _check_smoothing, _reference_smoothing, _naive_smoothing),
     Task("oscillator_ode",
          "data.npz has y: the position of a damped oscillator x'' = -k*x - c*x' sampled every 0.05 "
          "time units from t = 0.05, with x(0) = 1 and x'(0) = 0, plus noise (sigma 0.01). "

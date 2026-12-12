@@ -20,7 +20,7 @@
 // (KKT), a batch of box projections with a different active set per
 // subproblem, and an SE2 trajectory whose last pose is constrained to a goal.
 
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
 
 #include <gtest/gtest.h>
 
@@ -43,8 +43,8 @@
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/factor/prior/se2_prior_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/robustifier/huber_loss_function_batch.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
@@ -138,7 +138,7 @@ TEST(AugmentedLagrangianMinimizerTest, BoxProjection) {
   CudaStream stream;
   AugmentedLagrangianMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_TRUE(summary.Converged());
   EXPECT_LE(summary.max_violation, 1e-4f);
   const auto result = test_utils::ToHost(b.x);
   double expected_cost = 0.0;
@@ -173,7 +173,7 @@ TEST(AugmentedLagrangianMinimizerTest, HalfspaceProjection) {
 
     AugmentedLagrangianMinimizer solver(Options());
     const auto summary = solver.Minimize(stream.GetStream(), problem);
-    EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+    EXPECT_TRUE(summary.Converged());
     const float excess = std::max(0.f, a[0] * target[0] + a[1] * target[1] - b) / 5.f;
     const auto result = test_utils::ToHost(x);
     EXPECT_NEAR(result[0], target[0] - excess * a[0], 2e-4f);
@@ -209,7 +209,7 @@ TEST(AugmentedLagrangianMinimizerTest, RuntimeSizedVectorProjections) {
   CudaStream stream;
   AugmentedLagrangianMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_TRUE(summary.Converged());
   float sum = 0.f;
   for (int i = 0; i < kDim; ++i) sum += target[kDim + i];
   const float excess = std::max(0.f, sum - kOffset) / kDim;
@@ -261,7 +261,7 @@ TEST(AugmentedLagrangianMinimizerTest, AffineEqualityMatchesKkt) {
 
   AugmentedLagrangianMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_TRUE(summary.Converged());
   EXPECT_LE(summary.max_violation, 1e-4f);
   const auto result = test_utils::ToHost(x);
   for (int k = 0; k < 4; ++k) EXPECT_NEAR(result[k], expected[k], 2e-4) << "component " << k;
@@ -292,9 +292,9 @@ TEST(AugmentedLagrangianMinimizerTest, BatchedBoxProjections) {
 
   AugmentedLagrangianMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
-  EXPECT_EQ(summary.num_problems, static_cast<size_t>(kBatch));
-  EXPECT_EQ(summary.num_converged, static_cast<size_t>(kBatch));
+  EXPECT_TRUE(summary.Converged());
+  EXPECT_EQ(test_utils::NumCounted(summary), static_cast<size_t>(kBatch));
+  EXPECT_EQ(test_utils::NumConverged(summary), static_cast<size_t>(kBatch));
   // Finished subproblems keep their multipliers, so they stay feasible while
   // the others iterate.
   EXPECT_LE(summary.max_violation, 1e-4f);
@@ -327,13 +327,31 @@ TEST(AugmentedLagrangianMinimizerTest, BatchFinishesBesideAnInfeasibleSubproblem
   options.max_penalty = 1e4f;
   AugmentedLagrangianMinimizer solver(options);
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kMaxPenalty);
-  EXPECT_EQ(summary.num_converged, static_cast<size_t>(kBatch - 1));
-  EXPECT_EQ(summary.num_max_penalty, 1u);
+  EXPECT_EQ(summary.termination_reason, TerminationReason::Infeasible);
+  EXPECT_EQ(test_utils::NumConverged(summary), static_cast<size_t>(kBatch - 1));
+  EXPECT_EQ(test_utils::NumStopped(summary, TerminationReason::Infeasible), 1u);
   const auto result = test_utils::ToHost(b.x);
   for (int i = 0; i < kBatch; ++i) {
     if (i == kInfeasible) continue;
     EXPECT_NEAR(result[i], b.Projection(i), 2e-4f) << "subproblem " << i;
+  }
+  // Per subproblem: the infeasible one is named, the others converged feasible.
+  ASSERT_EQ(solver.NumSubproblems(), static_cast<size_t>(kBatch));
+  std::vector<int> reasons(kBatch);
+  std::vector<float> violations(kBatch);
+  THROW_ON_CUDA_ERROR(cudaMemcpy(reasons.data(), solver.SubproblemTerminationReasons(),
+                                 kBatch * sizeof(int), cudaMemcpyDeviceToHost));
+  THROW_ON_CUDA_ERROR(cudaMemcpy(violations.data(), solver.SubproblemViolations(),
+                                 kBatch * sizeof(float), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < kBatch; ++i) {
+    const auto reason = static_cast<TerminationReason>(reasons[i]);
+    if (i == kInfeasible) {
+      EXPECT_EQ(reason, TerminationReason::Infeasible);
+      EXPECT_GT(violations[i], 0.5f);
+    } else {
+      EXPECT_TRUE(IsConvergence(reason)) << "subproblem " << i << ": " << ToString(reason);
+      EXPECT_LE(violations[i], options.constraint_tolerance) << "subproblem " << i;
+    }
   }
 }
 
@@ -397,7 +415,7 @@ TEST(AugmentedLagrangianMinimizerTest, Se2GoalEquality) {
 
   std::vector<float> hard_pose, soft_pose;
   const auto summary = solve(true, 0.f, &hard_pose);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_TRUE(summary.Converged());
   EXPECT_LE(summary.max_violation, 1e-4f);
   EXPECT_NEAR(hard_pose[2], 4.f, 1e-3f);
   EXPECT_NEAR(hard_pose[5], 2.f, 1e-3f);
@@ -422,8 +440,8 @@ TEST(AugmentedLagrangianMinimizerTest, NoConstraintsIsOneFullSolve) {
   problem.AddFactorBatch(&prior, {states.StateDevicePtr(0)});
   AugmentedLagrangianMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
-  EXPECT_EQ(summary.outer_iterations, 1u);
+  EXPECT_TRUE(summary.Converged());
+  EXPECT_EQ(summary.num_iterations, 1u);
   const auto result = test_utils::ToHost(x);
   EXPECT_NEAR(result[0], 1.f, 1e-5f);
   EXPECT_NEAR(result[2], 3.f, 1e-5f);
@@ -455,8 +473,8 @@ TEST(AugmentedLagrangianMinimizerTest, IterationCapMessageNamesTheCapThatApplied
   al.base_options.max_num_iterations = 1;
   AugmentedLagrangianMinimizer solver(al);
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kMaxOuterIterations);
-  EXPECT_EQ(summary.inner_iterations, 1u);
+  EXPECT_EQ(summary.termination_reason, TerminationReason::MaxIterations);
+  EXPECT_EQ(summary.num_inner_iterations, 1u);
   EXPECT_NE(summary.message.find("base_options.max_num_iterations"), std::string::npos)
       << summary.message;
   EXPECT_EQ(summary.message.find("raise max_num_iterations"), std::string::npos) << summary.message;
@@ -483,15 +501,14 @@ TEST(AugmentedLagrangianMinimizerTest, FailedInnerSolveIsNotConvergence) {
   problem.AddFactorBatch(&constraint, {states.StateDevicePtr(0)});
   AugmentedLagrangianMinimizer solver(Options());
   const auto summary = solver.Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kInnerSolveFailed)
-      << summary.message;
-  EXPECT_EQ(summary.num_converged, 0u);
-  EXPECT_EQ(summary.num_inner_failed, 1u);
+  EXPECT_GE(summary.termination_reason, TerminationReason::NonFiniteStep) << summary.message;
+  EXPECT_EQ(test_utils::NumConverged(summary), 0u);
+  EXPECT_EQ(test_utils::NumNonFinite(summary), 1u);
   EXPECT_NE(summary.message.find("non-finite"), std::string::npos) << summary.message;
 }
 
 // Contradicting bounds (lower > upper): no feasible point. The penalty
-// reaches its cap and the solve ends with kMaxPenalty, not a loop.
+// reaches its cap and the solve ends Infeasible, not a loop.
 TEST(AugmentedLagrangianMinimizerTest, InfeasibleStopsAtMaxPenalty) {
   BoxProblem<1> b({0.f}, {1.f}, {-1.f});
   CudaStream stream;
@@ -499,15 +516,16 @@ TEST(AugmentedLagrangianMinimizerTest, InfeasibleStopsAtMaxPenalty) {
   options.max_penalty = 1e4f;
   AugmentedLagrangianMinimizer solver(options);
   const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kMaxPenalty);
-  EXPECT_EQ(summary.num_max_penalty, 1u);
-  EXPECT_LT(summary.outer_iterations, options.max_outer_iterations);
+  EXPECT_EQ(summary.termination_reason, TerminationReason::Infeasible);
+  EXPECT_EQ(test_utils::NumStopped(summary, TerminationReason::Infeasible), 1u);
+  EXPECT_LT(summary.num_iterations, options.max_outer_iterations);
   EXPECT_NEAR(summary.max_violation, 1.f, 1e-2f);  // x = 0 is the least-violating point
 }
 
 // Re-solving with warm_start keeps the multipliers and penalties: the second
 // solve of the same problem from a perturbed start needs fewer outer
-// iterations and reaches the same solution.
+// iterations and reaches the same solution, also with another minimizer
+// (they live in the constraint batches).
 TEST(AugmentedLagrangianMinimizerTest, WarmStartReusesMultipliers) {
   BoxProblem<3> b({2.f, -3.f, 0.5f}, std::vector<float>(3, -1.f), std::vector<float>(3, 1.f));
   CudaStream stream;
@@ -515,17 +533,89 @@ TEST(AugmentedLagrangianMinimizerTest, WarmStartReusesMultipliers) {
   options.warm_start = true;
   AugmentedLagrangianMinimizer solver(options);
   const auto cold = solver.Minimize(stream.GetStream(), b.problem);
-  ASSERT_EQ(cold.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  ASSERT_TRUE(cold.Converged());
   const std::vector<float> perturbed = {0.9f, -0.8f, 0.3f};
   THROW_ON_CUDA_ERROR(
       cudaMemcpy(b.x.data(), perturbed.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
   const auto warm = solver.Minimize(stream.GetStream(), b.problem);
-  EXPECT_EQ(warm.status, AugmentedLagrangianMinimizerStatus::kConverged);
-  EXPECT_LT(warm.outer_iterations, cold.outer_iterations);
+  EXPECT_TRUE(warm.Converged());
+  EXPECT_LT(warm.num_iterations, cold.num_iterations);
   const auto result = test_utils::ToHost(b.x);
   EXPECT_NEAR(result[0], 1.f, 2e-4f);
   EXPECT_NEAR(result[1], -1.f, 2e-4f);
   EXPECT_NEAR(result[2], 0.5f, 2e-4f);
+
+  THROW_ON_CUDA_ERROR(
+      cudaMemcpy(b.x.data(), perturbed.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+  AugmentedLagrangianMinimizer second(options);
+  const auto adopted = second.Minimize(stream.GetStream(), b.problem);
+  EXPECT_TRUE(adopted.Converged());
+  EXPECT_LT(adopted.num_iterations, cold.num_iterations);
+  const auto second_result = test_utils::ToHost(b.x);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_NEAR(second_result[i], result[i], 2e-4f) << i;
+  }
+  // Without warm_start the same start takes more outer iterations (λ = 0 again).
+  THROW_ON_CUDA_ERROR(
+      cudaMemcpy(b.x.data(), perturbed.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+  AugmentedLagrangianMinimizerOptions cold_options = options;
+  cold_options.warm_start = false;
+  AugmentedLagrangianMinimizer third(cold_options);
+  EXPECT_GT(third.Minimize(stream.GetStream(), b.problem).num_iterations, adopted.num_iterations);
+}
+
+// The constraint batches hold the violation history: every call writes the
+// violation of its last outer iteration back (+inf after a reset), and a
+// warm-started minimizer judges its first violation decrease against the
+// history it adopts: an earlier, much larger violation keeps the penalty, a
+// history of 0 grows it.
+TEST(AugmentedLagrangianMinimizerTest, BatchesHoldTheViolationHistory) {
+  BoxProblem<3> b({2.f, -3.f, 0.5f}, std::vector<float>(3, -1.f), std::vector<float>(3, 1.f));
+  CudaStream stream;
+  auto history = [&]() {
+    float h = 0.f;
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(&h, b.bounds.PreviousViolations(), sizeof(float), cudaMemcpyDeviceToHost));
+    return h;
+  };
+  auto penalty = [&]() {
+    float p = 0.f;
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(&p, b.bounds.Penalties(), sizeof(float), cudaMemcpyDeviceToHost));
+    return p;
+  };
+  EXPECT_TRUE(std::isinf(history()));
+  AugmentedLagrangianMinimizerOptions options = Options();
+  options.max_outer_iterations = 1;
+  const auto summary =
+      AugmentedLagrangianMinimizer(options).Minimize(stream.GetStream(), b.problem);
+  EXPECT_FLOAT_EQ(history(), summary.max_violation);
+  b.bounds.ResetMultipliers(stream.GetStream());
+  EXPECT_TRUE(std::isinf(history()));
+
+  // A real-time adopter from x = 0 with one short inner solve ends infeasible.
+  AugmentedLagrangianMinimizerOptions real_time = Options();
+  real_time.warm_start = true;
+  real_time.max_outer_iterations = 1;
+  real_time.base_options.real_time = true;
+  real_time.base_options.max_num_iterations = 1;
+  const float start_penalty = real_time.initial_penalty;  // the floor of the schedule
+  for (const float written : {1e30f, 0.f}) {
+    const std::vector<float> zero(3, 0.f);
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(b.x.data(), zero.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+    b.bounds.ResetMultipliers(stream.GetStream());
+    b.bounds.SetPenalty(start_penalty, stream.GetStream());
+    THROW_ON_CUDA_ERROR(
+        cudaMemcpy(b.bounds.PreviousViolations(), &written, sizeof(float), cudaMemcpyHostToDevice));
+    const auto adopted =
+        AugmentedLagrangianMinimizer(real_time).Minimize(stream.GetStream(), b.problem);
+    ASSERT_GT(adopted.max_violation, real_time.constraint_tolerance) << "written " << written;
+    EXPECT_FLOAT_EQ(history(), adopted.max_violation) << "written " << written;
+    EXPECT_FLOAT_EQ(penalty(),
+                    written > 0.f ? start_penalty : start_penalty * real_time.penalty_increase)
+        << "written " << written;
+  }
 }
 
 // Real time: a fixed budget without per-iteration read-backs reaches the box
@@ -544,7 +634,7 @@ TEST(AugmentedLagrangianMinimizerTest, RealTimeBudget) {
   AugmentedLagrangianMinimizer solver(options);
   for (int call = 0; call < 2; ++call) {
     const auto summary = solver.Minimize(stream.GetStream(), b.problem);
-    EXPECT_EQ(summary.outer_iterations, 12u);
+    EXPECT_EQ(summary.num_iterations, 12u);
     EXPECT_TRUE(std::isnan(summary.final_cost));
     EXPECT_LE(summary.max_violation, 1e-3f) << "call " << call;
     const auto result = test_utils::ToHost(b.x);
@@ -583,7 +673,7 @@ TEST(AugmentedLagrangianMinimizerTest, RobustObjective) {
     problem.AddFactorBatch(&bound, {states.StateDevicePtr(0)});
     AugmentedLagrangianMinimizer solver(Options());
     const auto summary = solver.Minimize(stream.GetStream(), problem);
-    EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged) << robust;
+    EXPECT_TRUE(summary.Converged()) << robust;
     EXPECT_NEAR(test_utils::ToHost(x)[0], robust ? 0.5f : 2.01f, 2e-3f) << "robust " << robust;
   }
 }
@@ -633,10 +723,9 @@ TEST(AugmentedLagrangianMinimizerOptions, RejectsInvalidOptions) {
   options.base_options.max_num_iterations = 0;
   EXPECT_THROW(AugmentedLagrangianMinimizer{options}, std::invalid_argument);
   EXPECT_EQ(AugmentedLagrangianMinimizerOptions().base_options.max_line_search_steps, 10u);
-  AugmentedLagrangianMinimizer solver;
   options = AugmentedLagrangianMinimizerOptions();
   options.max_outer_iterations = 0;
-  EXPECT_THROW(solver.SetOptions(options), std::invalid_argument);
+  EXPECT_THROW(AugmentedLagrangianMinimizer{options}, std::invalid_argument);
 }
 
 // The AL transform: equality r = √ρ (s c + λ/ρ); an inactive inequality row

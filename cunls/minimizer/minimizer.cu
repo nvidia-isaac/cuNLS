@@ -31,11 +31,11 @@
 #include "cunls/common/log.h"
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/device_reduction.h"
+#include "cunls/minimizer/linear_system/normal_equations.h"
+#include "cunls/minimizer/linear_system/schur_system.h"
+#include "cunls/minimizer/linear_system/sparse_matrix.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/normal_equations.h"
-#include "cunls/minimizer/residual_batch.h"
-#include "cunls/minimizer/schur_system.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 
 namespace cunls {
 namespace {
@@ -117,7 +117,8 @@ float const *const *GatherItemStatePointers(cudaStream_t stream, const int *orde
  */
 void ComputeResidualAndJacobian(cudaStream_t stream, const Problem &problem,
                                 const MinimizerState &state, const MinimizerOptions &options,
-                                MinimizerSystem &system, MinimizerScratch &scratch) {
+                                MinimizerSystem &system, MinimizerScratch &scratch,
+                                const std::vector<bool> *batches) {
   const auto &state_pointers = state.GetStatePointers();
   const auto &residual_batches = problem.GetResidualBatches();
   size_t max_n = 0;
@@ -134,10 +135,12 @@ void ComputeResidualAndJacobian(cudaStream_t stream, const Problem &problem,
     const auto &rb = residual_batches[i];
     auto ptrs = state_pointers[i].data();
     const auto &factor_batch = rb.GetFactorBatch();
-    if (problem.JacobianModeFor(i, options.jacobian_mode) == JacobianMode::kAnalytic) {
+    if (batches != nullptr && !(*batches)[i]) {
+      // Not evaluated: its slots keep their contents.
+    } else if (problem.JacobianModeFor(i, options.jacobian_mode) == JacobianMode::kAnalytic) {
       // Items in the linear system's order (residuals and Jacobians alike);
       // the state pointers are per item (FactorBatch::Evaluate).
-      const int *order = system.linear_system->EvaluationOrder(i);
+      const int *order = system.linear_system->Layout().evaluation_order[i];
       const size_t num_factors = factor_batch->NumActiveFactors();
       float const *const *item_ptrs = ptrs;
       if (order != nullptr && num_factors > 0) {
@@ -173,10 +176,14 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
                const internal::InnerSolve &inner, bool reject_failed_solve,
                MinimizerSystem &system) {
   // A failed solve either throws or, when the minimizer can recover (by more
-  // damping), becomes a NaN step: its trial cost is non-finite, so step
-  // control rejects it like any other bad step.
+  // damping), still gives a step whose entries for the failed subproblems are
+  // non-finite (LinearSystem::Solve): their trial costs are non-finite, so step
+  // control rejects those steps only; the other subproblems keep theirs.
   auto solve = [&]() {
-    if (system.linear_system->Solve(stream, system.rhs, system.step)) return true;
+    const bool factored = system.linear_system->Factorize(stream, system.modifications);
+    if (system.linear_system->Solve(stream, system.rhs, system.step) && factored) {
+      return true;
+    }
     if (!reject_failed_solve) {
       std::string str =
           "GaussNewtonMinimizer: failed to solve the linear system (the normal equations are "
@@ -188,16 +195,18 @@ void SolveStep(cudaStream_t stream, const MinimizerOptions &options, const Minim
       throw std::runtime_error(str);
     }
     LogWarning(
-        "Failed to solve the linear system (singular or indefinite); the step is rejected and "
-        "the damping grows");
-    THROW_ON_CUDA_ERROR(
-        cudaMemsetAsync(system.step.data(), 0xff, system.step.size() * sizeof(float), stream));
+        "Failed to solve the linear system (singular or indefinite) for some subproblems; their "
+        "steps are rejected and their damping grows");
     return false;
   };
-  if (!solve()) return;
-  while (inner.restrict_system &&
-         inner.restrict_system(stream, state, *system.linear_system, system.rhs, &system.step)) {
-    if (!solve()) return;
+  // A failed solve ends the caller's refinements (its step is used as it is).
+  if (solve()) {
+    while (inner.restrict_system &&
+           inner.restrict_system(stream, state, system.modifications, system.rhs, &system.step)) {
+      if (!solve()) {
+        break;
+      }
+    }
   }
   if (options.column_scaling != ColumnScaling::None && !system.step.empty()) {
     ElementwiseMultiplyInPlace(stream, system.step.data(), system.column_scale.data(),
@@ -248,6 +257,34 @@ bool StreamIsCapturing(cudaStream_t stream) {
   return status != cudaStreamCaptureStatusNone;
 }
 
+bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
+                  bool safety_checks, bool set_up) {
+  if (!StreamIsCapturing(stream)) return false;
+  const std::string capturing = caller + ": the stream is being captured into a CUDA graph, but ";
+  std::string msg;
+  if (!real_time) {
+    msg = capturing +
+          "a converging solve reads its progress back every iteration (got real_time=false, "
+          "expected true). Fix: set MinimizerOptions::real_time, or solve outside the capture.";
+  } else if (safety_checks) {
+    msg = capturing +
+          "the solver safety checks read failures back after every solve (got "
+          "disable_safety_checks=false, expected true). Fix: set "
+          "MinimizerOptions::disable_safety_checks, or solve outside the capture.";
+  } else if (!set_up) {
+    msg = capturing +
+          "this call sets up the problem's structure, which synchronizes (got a problem that is "
+          "not set up, a call without reuse_structure or changed sizes; expected a structure set "
+          "up before). Fix: set MinimizerOptions::reuse_structure and call Initialize(stream, "
+          "problem) before the capture.";
+  }
+  if (!msg.empty()) {
+    LogError(msg);
+    throw std::invalid_argument(msg);
+  }
+  return true;
+}
+
 void SetUpStructure(cudaStream_t stream, const Problem &problem, const MinimizerOptions &options,
                     StateBatchOps &state_ops, MinimizerSystem &system) {
   // Cheap host-only guard (no device work): sizes within capacities,
@@ -269,7 +306,7 @@ void SetUpStructure(cudaStream_t stream, const Problem &problem, const Minimizer
   }
   system.linear_system->Initialize(stream, problem, static_cast<int>(state_ops.NumReducedStates()),
                                    analytic);
-  const size_t jacobian_floats = system.linear_system->JacobianValuesSize();
+  const size_t jacobian_floats = system.linear_system->Layout().num_values;
   if (system.factor_jacobians.size() != jacobian_floats) {
     system.factor_jacobians.resize(jacobian_floats);
   }
@@ -277,10 +314,9 @@ void SetUpStructure(cudaStream_t stream, const Problem &problem, const Minimizer
 
 std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options) {
   const auto create_solver = [&](SparseLinearSolverType type) {
-    SparseLinearSolverPtr solver =
-        CreateSparseLinearSolver(type, options.sparse_linear_solver_config);
-    if (options.disable_safety_checks) solver->DisableSafetyChecks();
-    return solver;
+    SparseLinearSolverConfig config = options.sparse_linear_solver_config;
+    config.safety_checks = !options.disable_safety_checks;
+    return CreateSparseLinearSolver(type, config);
   };
   switch (options.linear_system) {
     case LinearSystemType::Assembled:
@@ -302,18 +338,18 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
 
 void BuildSystem(cudaStream_t stream, const Problem &problem, const MinimizerState &state,
                  const MinimizerOptions &options, MinimizerSystem &system,
-                 MinimizerScratch &scratch) {
-  ComputeResidualAndJacobian(stream, problem, state, options, system, scratch);
+                 MinimizerScratch &scratch, const std::vector<bool> *batches) {
+  ComputeResidualAndJacobian(stream, problem, state, options, system, scratch, batches);
   LinearSystem &linear_system = *system.linear_system;
   linear_system.Assemble(stream, problem, system.factor_jacobians.data(), system.residuals.data(),
-                         system.rhs);
-  linear_system.ClearModifications();
+                         system.rhs, batches);
+  system.modifications = SystemModifications{};
   if (options.column_scaling != ColumnScaling::None) {
     // H_jj = ||J_{:,j}||^2: scaling by the Hessian diagonal is scaling by the
     // Jacobian column norms.
-    linear_system.ExtractHessianDiagonal(stream, system.column_scale);
+    linear_system.HessianDiagonal(stream, system.column_scale);
     InvertSqrtWithFloorInPlace(stream, system.column_scale);
-    linear_system.SetColumnScale(&system.column_scale);
+    system.modifications.column_scale = &system.column_scale;
     ElementwiseMultiplyInPlace(stream, system.rhs.data(), system.column_scale.data(),
                                system.rhs.size());
   }
@@ -388,6 +424,10 @@ std::string DescribeReason(TerminationReason reason, const MinimizerSummary &sum
              "the final cost is still high, check the Jacobian (pycunls.check_jacobians), fix "
              "gauge freedoms (make a state constant), or improve the initial guess.";
       break;
+    case TerminationReason::Infeasible:
+      out << "Stopped: the constraints are violated and the violation no longer decreases; "
+          << costs() << ".";
+      break;
     case TerminationReason::NonFiniteStep:
       out << "Stopped: the last trial steps were not finite; " << costs()
           << ". The linear solve failed (a singular system: a gauge freedom no constant state "
@@ -455,6 +495,8 @@ const char *ToString(TerminationReason reason) {
       return "MaxIterations";
     case TerminationReason::MaxRejectedSteps:
       return "MaxRejectedSteps";
+    case TerminationReason::Infeasible:
+      return "Infeasible";
     case TerminationReason::NonFiniteStep:
       return "NonFiniteStep";
     case TerminationReason::NonFiniteCost:
@@ -467,11 +509,49 @@ bool IsConvergence(TerminationReason reason) {
   return reason >= TerminationReason::CostTolerance && reason <= TerminationReason::NoCostDecrease;
 }
 
+namespace {
+
+__global__ void count_reasons_kernel(const int *reasons, size_t n, unsigned int *counts) {
+  const size_t p = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (p >= n) {
+    return;
+  }
+  const int r = reasons[p];
+  if (r >= 0 && r < kNumTerminationReasons) {
+    atomicAdd(counts + r, 1u);
+  }
+}
+
+}  // namespace
+
+void internal::CountTerminationReasons(cudaStream_t stream, const int *reasons, size_t n,
+                                       unsigned int *d_counts) {
+  THROW_ON_CUDA_ERROR(
+      cudaMemsetAsync(d_counts, 0, kNumTerminationReasons * sizeof(unsigned int), stream));
+  if (n == 0) {
+    return;
+  }
+  count_reasons_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(reasons, n,
+                                                                                   d_counts);
+  THROW_ON_CUDA_ERROR(cudaGetLastError());
+}
+
+void internal::SetTermination(const unsigned int *counts, MinimizerSummary &summary) {
+  summary.num_problems_by_reason.assign(kNumTerminationReasons, 0);
+  for (int r = 0; r < kNumTerminationReasons; ++r) {
+    summary.num_problems_by_reason[r] = counts[r];
+    if (counts[r] != 0) {
+      summary.termination_reason = static_cast<TerminationReason>(r);
+    }
+  }
+}
+
 bool MinimizerSummary::Converged() const {
   return termination_reason == TerminationReason::NoFreeStates || IsConvergence(termination_reason);
 }
 
-Minimizer::Minimizer(const MinimizerOptions &options) : options_(options) {
+internal::UnconstrainedMinimizer::UnconstrainedMinimizer(const MinimizerOptions &options)
+    : options_(options) {
   system_.linear_system = internal::CreateLinearSystem(options_);
 }
 
@@ -495,7 +575,7 @@ void RejectConstrained(const Problem &problem) {
 
 }  // namespace
 
-void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
+void internal::UnconstrainedMinimizer::Initialize(cudaStream_t stream, const Problem &problem) {
   if (internal::StreamIsCapturing(stream)) {
     throw std::invalid_argument(
         "Minimizer::Initialize: the stream is being captured into a CUDA graph, but the setup "
@@ -532,17 +612,8 @@ void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
     ComputeCostAsync(stream, problem, current_state_, scratch_, nullptr);
     partition_.SumFactorCosts(stream, scratch_.buffer.data(), partition_.Cost());
     internal::BuildSystem(stream, problem, current_state_, options_, system_, scratch_);
-    UpdateSystem(stream, 0, *system_.linear_system, partition_);
+    UpdateSystem(stream, 0, *system_.linear_system, system_.modifications, partition_);
     system_.step.resize(system_.rhs.size());
-    auto range = profiler_domain_.CreateDomainRange("PerformSymbolicAnalysis");
-    if (!system_.linear_system->PrepareSolver(stream, problem, system_.rhs, system_.step)) {
-      const std::string msg =
-          "Minimizer::Initialize: the linear solver rejected the system (see the log for its "
-          "reason). Fix: check the problem (Problem::FindStructureError), or choose another "
-          "MinimizerOptions::sparse_linear_solver_type.";
-      LogError(msg);
-      throw std::runtime_error(msg);
-    }
   }
   // Set up only once the setup's work has completed.
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
@@ -550,7 +621,7 @@ void Minimizer::Initialize(cudaStream_t stream, const Problem &problem) {
   structure_.signature = StructureSignature(problem);
 }
 
-MinimizerSummary Minimizer::Minimize(cudaStream_t stream, Problem &problem) {
+MinimizerSummary internal::UnconstrainedMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
   internal::InnerSolve settings;
   settings.max_num_iterations = options_.max_num_iterations;
   settings.max_line_search_steps = options_.max_line_search_steps;
@@ -567,33 +638,18 @@ MinimizerSummary Minimizer::Minimize(cudaStream_t stream, Problem &problem) {
  * all subproblems together. One 2-float read-back per iteration (total cost,
  * active subproblems), none with fixed_iterations.
  */
-MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Problem &problem,
-                                         const InnerSolve &inner) {
+MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cudaStream_t stream,
+                                         Problem &problem, const InnerSolve &inner) {
   if (!inner.constraints_managed) RejectConstrained(problem);
   // Structure setup is skipped when the caller vouches for an unchanged
   // structure and the sizes agree.
   const internal::MinimizerStructure &structure = m.structure_;
   const bool set_up = inner.reuse_structure && structure.problem == &problem &&
                       StructureSignature(problem) == structure.signature;
-  // A call captured into a CUDA graph must not synchronize or allocate: it is
-  // real time, on a structure Initialize() (or an earlier call) set up. Checked
+  // A call captured into a CUDA graph must not synchronize or allocate. Checked
   // before any work, so the capture stays valid.
-  if (internal::StreamIsCapturing(stream)) {
-    if (!inner.fixed_iterations) {
-      throw std::invalid_argument(
-          "Minimizer::Minimize: the stream is being captured into a CUDA graph, but a "
-          "converging solve reads its progress back every iteration (got real_time=false, "
-          "expected true). Fix: set MinimizerOptions::real_time, or solve outside the capture.");
-    }
-    if (!set_up) {
-      throw std::invalid_argument(
-          "Minimizer::Minimize: the stream is being captured into a CUDA graph, but this call "
-          "sets up the problem's structure, which synchronizes (got a problem that is not set "
-          "up, a call without reuse_structure or changed sizes; expected a structure set up "
-          "before). Fix: set MinimizerOptions::reuse_structure and call Initialize(stream, "
-          "problem) before the capture.");
-    }
-  }
+  internal::CheckCapture(stream, "Minimizer::Minimize", inner.fixed_iterations,
+                         !m.options_.disable_safety_checks, set_up);
   problem.CheckDevice("Minimizer::Minimize", stream, &m.device_);
   auto range = m.profiler_domain_.CreateDomainRange("Minimize");
   const MinimizerOptions &options = m.options_;
@@ -663,13 +719,7 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
   };
   auto read_termination = [&]() {
     if (fixed) return;
-    summary.num_problems_by_reason.assign(kNumTerminationReasons, 0);
-    for (int r = 0; r < kNumTerminationReasons; ++r) {
-      summary.num_problems_by_reason[r] = scratch.h_termination_counts[r];
-      if (scratch.h_termination_counts[r] != 0) {
-        summary.termination_reason = static_cast<TerminationReason>(r);
-      }
-    }
+    SetTermination(scratch.h_termination_counts.data(), summary);
   };
   // ComputeCostAsync leaves the per-factor costs at the start of the buffer.
   auto evaluate = [&](const MinimizerState &state, float *costs) {
@@ -698,9 +748,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
   // The subclass's update (damping) and the caller's restriction, on the
   // system built at the current states.
   auto update = [&](size_t iteration) {
-    m.UpdateSystem(stream, iteration, *system.linear_system, partition);
+    m.UpdateSystem(stream, iteration, *system.linear_system, system.modifications, partition);
     if (inner.restrict_system) {
-      inner.restrict_system(stream, current, *system.linear_system, system.rhs, nullptr);
+      inner.restrict_system(stream, current, system.modifications, system.rhs, nullptr);
     }
   };
   auto build = [&](size_t iteration) {
@@ -724,9 +774,9 @@ MinimizerSummary internal::InnerMinimize(Minimizer &m, cudaStream_t stream, Prob
         system.row_active.resize(partition.NumRows());
       }
       partition.ActiveRows(stream, system.row_active.data());
-      system.linear_system->SetRowActivity(&system.row_active);
+      system.modifications.row_active = &system.row_active;
     } else {
-      system.linear_system->SetRowActivity(nullptr);
+      system.modifications.row_active = nullptr;
     }
     {
       auto solve_range = m.profiler_domain_.CreateDomainRange("LinearSolve");

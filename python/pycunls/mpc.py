@@ -21,7 +21,8 @@ dynamics factors of a :class:`Model`, cost factors (existing priors,
 betweens, weights), constraint wrappers and the subproblem partition (one
 subproblem per trajectory). Everything it builds is an ordinary
 :class:`pycunls.Problem`; :meth:`Horizon.build` returns a :class:`Controller`
-that solves it with :class:`pycunls.AugmentedLagrangianMinimizer` and runs the
+that solves it with :class:`pycunls.AugmentedLagrangianMinimizer` (or, with
+``method="sqp"``, :class:`pycunls.SequentialQuadraticMinimizer`) and runs the
 receding horizon (:meth:`Controller.step`: shift, set the measured state,
 solve, return the first control).
 
@@ -53,6 +54,8 @@ side, or from the zero-motion default rather than a path through the obstacle.
 
 from __future__ import annotations
 
+import copy
+import warnings
 from dataclasses import dataclass, field
 from typing import Optional, Sequence, Tuple, Union
 
@@ -466,9 +469,15 @@ class Horizon:
 
     # --- build -------------------------------------------------------------------------
 
-    def build(self, options: Optional[pycunls.AugmentedLagrangianMinimizerOptions] = None,
-              real_time: Optional[Tuple[int, int]] = None):
+    def build(self, options=None, real_time: Optional[Tuple[int, int]] = None,
+              method: str = "al"):
         """Assemble the problem and return a :class:`Controller`.
+
+        ``method``: ``"al"`` (default) solves with
+        :class:`pycunls.AugmentedLagrangianMinimizer`, ``"sqp"`` with
+        :class:`pycunls.SequentialQuadraticMinimizer` (the dynamics and limits
+        hold to its constraint tolerance without growing penalties). ``options``,
+        when given, must be the options class of the method.
 
         ``options`` default to the block-tridiagonal linear solver (the problem
         declares its stages), a state tolerance of 1e-5, a warm start, structure
@@ -482,8 +491,18 @@ class Horizon:
         (``base_options.real_time`` of :class:`pycunls.AugmentedLagrangianMinimizerOptions`), with
         the penalty capped at :data:`REAL_TIME_MAX_PENALTY`. The warm start
         carries the solution and the multipliers forward, so the iterations of
-        consecutive steps add up, as in real-time iteration schemes.
+        consecutive steps add up, as in real-time iteration schemes. With
+        ``method="sqp"``, ``real_time=(iterations, qp_iterations)``: that many
+        SQP iterations of that many interior-point iterations each.
         """
+        if method not in ("al", "sqp"):
+            raise ValueError(f"Horizon.build: method must be 'al' or 'sqp' (got {method!r})")
+        options_class = (pycunls.SequentialQuadraticMinimizerOptions if method == "sqp" else
+                         pycunls.AugmentedLagrangianMinimizerOptions)
+        if options is not None and not isinstance(options, options_class):
+            raise ValueError(f"Horizon.build: method={method!r} takes a "
+                             f"{options_class.__name__} (got a {type(options).__name__}). Fix: "
+                             "pass the options of the method, or the method of the options.")
         problem = pycunls.Problem()
         problem.add_state_batch(self.pose_states)
         for name, _ in self.model.vectors:
@@ -503,7 +522,13 @@ class Horizon:
         stages.append(to_device(np.tile(np.arange(N, dtype=np.int32), B)))
         self._keep += stages
         problem.set_state_stages(stages)
-        if options is None:
+        if options is None and method == "sqp":
+            options = pycunls.SequentialQuadraticMinimizerOptions()
+            options.base_options.sparse_linear_solver_type = (
+                pycunls.SparseLinearSolverType.BlockTridiagonal)
+            options.base_options.state_tolerance = 1e-5
+            options.base_options.reuse_structure = True
+        elif options is None:
             options = pycunls.AugmentedLagrangianMinimizerOptions()
             options.base_options.sparse_linear_solver_type = (
                 pycunls.SparseLinearSolverType.BlockTridiagonal)
@@ -534,34 +559,32 @@ class Controller:
 
     def __init__(self, horizon: Horizon, problem, options, real_time=None):
         self.horizon, self.problem = horizon, problem
-        self.solver = pycunls.AugmentedLagrangianMinimizer(options)
+        self._sqp = isinstance(options, pycunls.SequentialQuadraticMinimizerOptions)
+        # Copies: a minimizer's options are fixed at construction, and the caller's stay theirs.
+        self._options = copy.copy(options)
+        self.solver = self._minimizer(self._options)
         self.summary = None
         self._started = False
-        self._real_time = real_time
+        # The real-time minimizer, built (and its options checked) now; it takes over after the
+        # first solve (initialize() then, once the converged state is in the batches).
+        self._real_time_solver = None
+        if real_time is not None:
+            self._real_time_solver = self._minimizer(self._real_time_options(real_time))
 
-    def solve(self, stream):
-        """Solve the current problem (warm-started from the current buffers).
+    def _minimizer(self, options):
+        return (pycunls.SequentialQuadraticMinimizer(options) if self._sqp else
+                pycunls.AugmentedLagrangianMinimizer(options))
 
-        With ``real_time`` (see :meth:`Horizon.build`), the first call converges
-        and switches the solver to the fixed budget for the following calls.
-        The solve runs on ``stream`` after the work queued on Warp's current
-        stream, and later work on Warp's current stream (:meth:`shift`,
-        :meth:`set_initial_state`, reading the buffers) runs after the solve, so
-        a real-time solve, which returns without waiting for the GPU, needs no
-        synchronization, also when the two streams differ.
-        """
-        device_stream = wp.get_stream(self.horizon.controls.device)
-        # Buffer writes (assign, Horizon setup) run on Warp's stream: the solve waits for them.
-        warp_stream(stream).wait_stream(device_stream)
-        self.summary = self.solver.minimize(stream, self.problem)
-        device_stream.wait_stream(warp_stream(stream))  # later writes and reads wait for the solve
-        if self._real_time is not None and not self.solver.options.base_options.real_time:
-            outer, inner = self._real_time
-            o = self.solver.options
-            o.base_options.real_time = True
+    def _real_time_options(self, real_time):
+        """The options of the fixed budget ``real_time`` (see :meth:`Horizon.build`)."""
+        o = copy.copy(self._options)
+        if self._sqp:
+            iterations, qp_iterations = real_time
+            o.base_options.max_num_iterations = int(iterations)
+            o.qp_iterations = int(qp_iterations)
+        else:
+            outer, inner = real_time
             o.base_options.max_num_iterations = int(inner)
-            o.base_options.max_line_search_steps = 2
-            o.base_options.reuse_structure = True
             o.max_outer_iterations = int(outer)
             o.inner_iterations = int(inner)
             # A few iterations per step cannot absorb large penalties: the
@@ -569,13 +592,45 @@ class Controller:
             # (quadrotors). The multipliers carry the constraints across steps.
             o.max_penalty = min(o.max_penalty, REAL_TIME_MAX_PENALTY)
             o.initial_penalty = min(o.initial_penalty, o.max_penalty)
+            # warm_start takes the multipliers, penalties and violation history from the batches.
             o.warm_start = True
-            self.solver.options = o
+        o.base_options.real_time = True
+        o.base_options.max_line_search_steps = 2
+        o.base_options.reuse_structure = True
+        return o
+
+    def solve(self, stream):
+        """Solve the current problem (warm-started from the current buffers).
+
+        With ``real_time`` (see :meth:`Horizon.build`), the first call converges
+        and the following calls run the fixed budget. The solve runs on
+        ``stream`` after the work queued on Warp's current stream, and later
+        work on Warp's current stream (:meth:`shift`, :meth:`set_initial_state`,
+        reading the buffers) runs after the solve, so a real-time solve, which
+        returns without waiting for the GPU, needs no synchronization, also
+        when the two streams differ.
+        """
+        device_stream = wp.get_stream(self.horizon.controls.device)
+        # Buffer writes (assign, Horizon setup) run on Warp's stream: the solve waits for them.
+        warp_stream(stream).wait_stream(device_stream)
+        self.summary = self.solver.minimize(stream, self.problem)
+        device_stream.wait_stream(warp_stream(stream))  # later writes and reads wait for the solve
+        if self._real_time_solver is not None:
+            if not self.summary.converged():
+                warnings.warn(
+                    "Controller.solve: the first (converging) solve did not converge; the "
+                    "real-time solves continue from its result. " + self.summary.message,
+                    stacklevel=2)
+            # The structure setup now, so the real-time calls allocate nothing (and can be
+            # captured); the switch happens only once it succeeded.
+            self._real_time_solver.initialize(stream, self.problem)
+            self.solver, self._real_time_solver = self._real_time_solver, None
         return self.summary
 
     def shift(self):
         """Receding-horizon warm start: states, controls and the constraint
-        multipliers and penalties advance one step; the last step repeats."""
+        multipliers, penalties and violation history advance one step; the
+        last step repeats."""
         h = self.horizon
         for buffer in [h.poses, h.controls, *h.vectors.values()]:
             _shift(buffer)
@@ -584,7 +639,8 @@ class Controller:
                 continue
             n = batch.capacity
             rows = batch.residuals_size
-            for ptr, width in ((batch.multipliers_ptr, rows), (batch.penalties_ptr, 1)):
+            for ptr, width in ((batch.multipliers_ptr, rows), (batch.penalties_ptr, 1),
+                               (batch.previous_violations_ptr, 1)):
                 _shift(wp.array(ptr=ptr, dtype=float, shape=(h.batch, per_trajectory, n *
                                 width // (h.batch * per_trajectory)), device=h.poses.device,
                                 copy=False))

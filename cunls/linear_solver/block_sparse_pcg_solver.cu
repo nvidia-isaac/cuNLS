@@ -96,8 +96,8 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/block_sparse_pcg_solver.h"
-#include "cunls/minimizer/bsr_matrix.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linear_system/bsr_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/state_batch.h"
 
 namespace cunls {
@@ -983,7 +983,7 @@ BlockSparsePCGSolver::~BlockSparsePCGSolver() = default;
 
 bool BlockSparsePCGSolver::BuildSegmentTables(int matrix_dim) {
   segments_.clear();
-  // The layout: the one derived from the last Initialize's state batches when
+  // The layout: the one derived from the last Analyze's state batches when
   // it covers the matrix, else the user-supplied block_layout, else a single
   // segment of size `options_.block_size`.
   auto rows = [](const std::vector<std::pair<int, int>> &l) {
@@ -1037,41 +1037,35 @@ bool BlockSparsePCGSolver::BuildSegmentTables(int matrix_dim) {
   return true;
 }
 
-bool BlockSparsePCGSolver::Initialize(cudaStream_t stream, const Problem &problem,
-                                      const BSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-                                      dvector<float> &result) {
-  bsr_view_ = initialized_bsr_ = &spd_matrix;
-  csr_view_ = initialized_csr_ = nullptr;
-  values_.resize(spd_matrix.values.size());
-  return InitializeCommon(stream, &problem, spd_matrix.NumRows(), rhs, result);
-}
-
-bool BlockSparsePCGSolver::Initialize(cudaStream_t stream, const Problem &problem,
-                                      const CSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-                                      dvector<float> &result) {
-  csr_view_ = initialized_csr_ = &spd_matrix;
-  bsr_view_ = initialized_bsr_ = nullptr;
-  values_.resize(spd_matrix.values.size());
-  if (!InitializeCommon(stream, &problem, static_cast<int>(spd_matrix.NumRows()), rhs, result)) {
+bool BlockSparsePCGSolver::Analyze(cudaStream_t stream, const Problem &problem,
+                                   const SparsityPattern &pattern) {
+  if ((pattern.csr == nullptr) == (pattern.bsr == nullptr)) {
+    LogError("BlockSparsePCGSolver::Analyze: needs exactly one of a CSR and a BSR pattern");
     return false;
   }
-  InitializeCsrSpMV(stream, spd_matrix);
+  if (pattern.bsr != nullptr) {
+    bsr_view_ = pattern.bsr;
+    csr_view_ = nullptr;
+    values_.resize(pattern.bsr->values.size());
+    return AnalyzeCommon(stream, &problem, pattern.bsr->NumRows());
+  }
+  csr_view_ = pattern.csr;
+  bsr_view_ = nullptr;
+  values_.resize(pattern.csr->values.size());
+  if (!AnalyzeCommon(stream, &problem, static_cast<int>(pattern.csr->NumRows()))) {
+    return false;
+  }
+  AnalyzeCsrSpMV(stream, *pattern.csr);
   return true;
 }
 
 /** @brief Checks sizes and sets up the block layout, segment tables, BA product and scratch. */
-bool BlockSparsePCGSolver::InitializeCommon(cudaStream_t stream, const Problem *problem, int n,
-                                            const dvector<float> &rhs, dvector<float> &result) {
-  if (n != static_cast<int>(rhs.size()) || n != static_cast<int>(result.size())) {
-    LogError("BlockSparsePCGSolver: dim mismatch (matrix={}, rhs={}, result={})", n, rhs.size(),
-             result.size());
-    return false;
-  }
+bool BlockSparsePCGSolver::AnalyzeCommon(cudaStream_t stream, const Problem *problem, int n) {
   // With @p problem, the layout follows its state batches (when it has any):
   // each non-empty batch contributes a segment with `size = TangentSize()`
   // and `count = NumActiveStates() - NumConstStates()`; consecutive segments
   // of equal size are merged (typically 1 entry for PGO, 2 for SBA).
-  // Re-deriving on every Initialize lets one solver serve a stream of
+  // Re-deriving on every Analyze lets one solver serve a stream of
   // differently-sized problems. A problem without state batches (a raw
   // matrix) uses options_.block_layout or the uniform block_size. Without
   // @p problem (Solve re-initializing after a size or pattern change) the
@@ -1099,7 +1093,7 @@ bool BlockSparsePCGSolver::InitializeCommon(cudaStream_t stream, const Problem *
     return false;
   }
   matrix_size_ = n;
-  InitializeBaProduct(stream);
+  AnalyzeBaProduct(stream);
 
   if (precond_factors_.size() < total_factor_floats_) {
     precond_factors_.resize(total_factor_floats_);
@@ -1122,7 +1116,7 @@ bool BlockSparsePCGSolver::InitializeCommon(cudaStream_t stream, const Problem *
 }
 
 /** @brief Builds ba_product_ for the bundle-adjustment layout when selected; warns otherwise. */
-void BlockSparsePCGSolver::InitializeBaProduct(cudaStream_t stream) {
+void BlockSparsePCGSolver::AnalyzeBaProduct(cudaStream_t stream) {
   if (options_.hessian_product != BlockSparsePCGOptions::HessianProduct::kBundleAdjustment) {
     return;
   }
@@ -1131,13 +1125,6 @@ void BlockSparsePCGSolver::InitializeBaProduct(cudaStream_t stream) {
       segments_.size() == 2 && segments_[0].block_size == 6 && segments_[1].block_size == 3;
   const int num_cameras = ba_layout ? segments_[0].num_blocks : 0;
   const int num_points = ba_layout ? segments_[1].num_blocks : 0;
-  // Recorded whether or not Build succeeds, so a matrix that does not fit is not re-checked on
-  // every Solve.
-  ba_pattern_ = bsr_view_ != nullptr
-                    ? std::make_tuple(bsr_view_->row_offsets.data(), bsr_view_->col_ids.data(),
-                                      bsr_view_->block_size, bsr_view_->col_ids.size())
-                    : std::make_tuple(csr_view_->row_offsets.data(), csr_view_->col_ids.data(), 1,
-                                      csr_view_->col_ids.size());
   const bool built =
       bsr_view_ != nullptr
           ? ba_product_.Build(stream, bsr_view_->row_offsets.data(), bsr_view_->col_ids.data(),
@@ -1149,13 +1136,6 @@ void BlockSparsePCGSolver::InitializeBaProduct(cudaStream_t stream) {
   } else {
     WarnBaProductNotUsed();
   }
-}
-
-/** @brief See the header: compares the matrix with @ref ba_pattern_. */
-bool BlockSparsePCGSolver::BaPatternChanged(const int *row_offsets, const int *col_ids,
-                                            int storage_block, size_t num_entries) const {
-  return options_.hessian_product == BlockSparsePCGOptions::HessianProduct::kBundleAdjustment &&
-         ba_pattern_ != std::make_tuple(row_offsets, col_ids, storage_block, num_entries);
 }
 
 /** @brief Logs ba_product_'s failure reason unless it was the last one logged. */
@@ -1172,8 +1152,7 @@ void BlockSparsePCGSolver::WarnBaProductNotUsed() {
 
 /** Creates the cuSPARSE SpMV plan for CSR input with the algorithm chosen by
  *  @ref SpmvAlg. */
-void BlockSparsePCGSolver::InitializeCsrSpMV(cudaStream_t stream,
-                                             const CSRSparseMatrix &spd_matrix) {
+void BlockSparsePCGSolver::AnalyzeCsrSpMV(cudaStream_t stream, const CSRSparseMatrix &spd_matrix) {
   const int n = static_cast<int>(spd_matrix.NumRows());
   // cuSPARSE SpMV setup.  The descriptor is reused across all PCG steps
   // and across all Solve calls until the matrix structure changes.
@@ -1204,90 +1183,32 @@ void BlockSparsePCGSolver::InitializeCsrSpMV(cudaStream_t stream,
   WARN_ON_CUSPARSE_ERROR(cusparseDestroyDnVec(vecY));
 }
 
-bool BlockSparsePCGSolver::Solve(cudaStream_t stream, const BSRSparseMatrix &spd_matrix,
-                                 const dvector<float> &rhs, dvector<float> &result) {
-  const int n = spd_matrix.NumRows();
-  if (n != static_cast<int>(rhs.size()) || n != static_cast<int>(result.size())) {
-    LogError("BlockSparsePCGSolver: dim mismatch (matrix={}, rhs={}, result={})", n, rhs.size(),
-             result.size());
-    return false;
-  }
-  if (n == 0) {
-    return true;
-  }
-  bsr_view_ = &spd_matrix;
-  csr_view_ = nullptr;
-  if (n != matrix_size_ ||
-      BaPatternChanged(spd_matrix.row_offsets.data(), spd_matrix.col_ids.data(),
-                       spd_matrix.block_size, spd_matrix.col_ids.size())) {
-    // The layout now follows this matrix: the storage of Initialize() no longer fits it.
-    initialized_csr_ = nullptr;
-    initialized_bsr_ = nullptr;
-    if (!InitializeCommon(stream, nullptr, n, rhs, result)) {
-      return false;
-    }
-  }
-  return SolveCommon(stream, n, spd_matrix.values.data(), rhs, result);
+SolverMatrixStorage BlockSparsePCGSolver::MatrixStorage(cudaStream_t) { return {values_.data()}; }
+
+bool BlockSparsePCGSolver::Factorize(cudaStream_t, const int *) {
+  // CG has no factorization: each Solve() builds the preconditioner from the stored values.
+  return csr_view_ != nullptr || bsr_view_ != nullptr;
 }
 
-bool BlockSparsePCGSolver::Solve(cudaStream_t stream, const CSRSparseMatrix &spd_matrix,
-                                 const dvector<float> &rhs, dvector<float> &result) {
-  int n = static_cast<int>(spd_matrix.NumRows());
-  if (n != static_cast<int>(rhs.size()) || n != static_cast<int>(result.size())) {
-    LogError("BlockSparsePCGSolver: dim mismatch (matrix={}, rhs={}, result={})", n, rhs.size(),
-             result.size());
-    return false;
-  }
-  if (n == 0) {
-    return true;
-  }
-  csr_view_ = &spd_matrix;
-  bsr_view_ = nullptr;
-  if (n != matrix_size_ ||
-      BaPatternChanged(spd_matrix.row_offsets.data(), spd_matrix.col_ids.data(), 1,
-                       spd_matrix.col_ids.size())) {
-    // Recovery path: matrix dim (or, with the bundle-adjustment product, the
-    // pattern) changed since the last Initialize. Keep the derived layout
-    // while it covers the matrix (see InitializeCommon). The storage of
-    // Initialize() no longer fits that layout.
-    initialized_csr_ = nullptr;
-    initialized_bsr_ = nullptr;
-    if (!InitializeCommon(stream, nullptr, n, rhs, result)) {
-      return false;
-    }
-    InitializeCsrSpMV(stream, spd_matrix);
-  }
-
-  // Refresh the cuSPARSE descriptor's value pointer; the matrix's
-  // structure is unchanged so no re-preprocess is needed.
-  mat_desc_.UpdatePointers(spd_matrix);
-  return SolveCommon(stream, n, spd_matrix.values.data(), rhs, result);
-}
-
-SolverMatrixStorage BlockSparsePCGSolver::MatrixStorage() { return {values_.data()}; }
-
-bool BlockSparsePCGSolver::SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                                             dvector<float> &result) {
-  if (initialized_csr_ == nullptr && initialized_bsr_ == nullptr) {
-    LogError(
-        "BlockSparsePCGSolver::SolveStoredMatrix: no stored pattern (got none: not initialized, "
-        "or a matrix-taking Solve changed the pattern since Initialize, expected the pattern of "
-        "Initialize). Fix: call Initialize() with the matrix whose values MatrixStorage() holds.");
+bool BlockSparsePCGSolver::Solve(cudaStream_t stream, const dvector<float> &rhs,
+                                 dvector<float> &x) {
+  if (csr_view_ == nullptr && bsr_view_ == nullptr) {
+    LogError("BlockSparsePCGSolver::Solve: no pattern. Fix: call Analyze() first.");
     return false;
   }
   const int n = matrix_size_;
-  if (n != static_cast<int>(rhs.size()) || n != static_cast<int>(result.size())) {
-    LogError("BlockSparsePCGSolver: dim mismatch (initialized={}, rhs={}, result={})", n,
-             rhs.size(), result.size());
+  if (n != static_cast<int>(rhs.size()) || n != static_cast<int>(x.size())) {
+    LogError("BlockSparsePCGSolver: dim mismatch (analyzed={}, rhs={}, x={})", n, rhs.size(),
+             x.size());
     return false;
   }
-  if (n == 0) return true;
-  // The pattern is the one Initialize() saw, even after a matrix-taking Solve
-  // replaced the views; the values are the storage.
-  csr_view_ = initialized_csr_;
-  bsr_view_ = initialized_bsr_;
-  if (csr_view_ != nullptr) mat_desc_.UpdatePointers(*csr_view_, values_.data());
-  return SolveCommon(stream, n, values_.data(), rhs, result);
+  if (n == 0) {
+    return true;
+  }
+  if (csr_view_ != nullptr) {
+    mat_desc_.UpdatePointers(*csr_view_, values_.data());
+  }
+  return SolveCommon(stream, n, values_.data(), rhs, x);
 }
 
 /**
@@ -1337,7 +1258,7 @@ bool BlockSparsePCGSolver::SolveCommon(cudaStream_t stream, int n, const float *
   // Fixed-order dot products need the partial sums and tickets in d_scratch_.
   float *dot_work = options_.deterministic_mode ? d_scratch_.data() + kDotWork : nullptr;
   if (dot_work != nullptr) {
-    // Clear the dot tickets on this stream; Initialize may have used another one.
+    // Clear the dot tickets on this stream; Analyze may have used another one.
     THROW_ON_CUDA_ERROR(
         cudaMemsetAsync(dot_work + 2 * kMaxDotBlocks, 0, 2 * sizeof(unsigned), stream));
   }

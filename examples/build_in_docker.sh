@@ -44,6 +44,7 @@ docker run --gpus all --rm -it \
     cp /tmp/examples_build/motion_prior_example /output/
     cp /tmp/examples_build/pnp_example /output/
     cp /tmp/examples_build/ransac_pnp_example /output/
+    cp /tmp/examples_build/constrained_trajectory_example /output/
 
     cat > /output/run_all_examples.sh <<'EOF'
 #!/bin/bash
@@ -58,6 +59,7 @@ export LD_LIBRARY_PATH=\"\$SCRIPT_DIR/lib:\${LD_LIBRARY_PATH:-}\"
 \"\$SCRIPT_DIR/motion_prior_example\"
 \"\$SCRIPT_DIR/pnp_example\"
 \"\$SCRIPT_DIR/ransac_pnp_example\"
+\"\$SCRIPT_DIR/constrained_trajectory_example\"
 EOF
     chmod +x /output/run_all_examples.sh
   "

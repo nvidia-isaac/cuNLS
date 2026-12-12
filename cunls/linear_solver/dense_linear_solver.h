@@ -47,6 +47,10 @@ namespace cunls {
  * accurate bool return from Solve().
  */
 class DenseLDLTSolver : public DenseLinearSolverBase {
+ public:
+  /** @brief `safety_checks`: read the factorization's and the solve's status flags back. */
+  explicit DenseLDLTSolver(bool safety_checks = true) : DenseLinearSolverBase(safety_checks) {}
+
  protected:
   /**
    * @copydoc DenseLinearSolverBase::EnsureBuffersSize
@@ -58,29 +62,17 @@ class DenseLDLTSolver : public DenseLinearSolverBase {
   void EnsureBuffersSize(cudaStream_t stream, size_t n) final;
 
   /**
-   * @brief Factorizes the dense matrix via pivoted LDLT and solves.
-   *
-   * Handles symmetric matrices including indefinite ones (not limited to SPD).
-   *
-   * The pipeline is:
-   *   1. Pivoted LDLT factorization kernel -> writes status_[0].
-   *   2. Triangular/diagonal solve kernel  -> writes status_[1].
-   *   3. Single async copy of status_[0..1] to status_pinned_[0..1].
-   *   4. Stream synchronization.
-   *   5. Host-side check of both status flags.
-   *
-   * If the factorization encounters a (near-)singular pivot, status_[0] is
-   * set to 0 and the function returns false.  If the solve encounters a zero
-   * diagonal element, status_[1] is set to 0 and the function returns false.
-   *
-   * @param stream CUDA stream for asynchronous GPU operations.
-   * @param n Matrix dimension.
-   * @param rhs The right-hand side vector b.
-   * @param result Output vector x.
-   * @return true on success, false on a singular pivot or zero diagonal.
+   * @brief Pivoted LDLT in place (symmetric, also indefinite); with safety
+   * checks, status_[0] is read back (false: a (near-)singular pivot).
    */
-  bool FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
-                         dvector<float> &result) final;
+  bool Factor(cudaStream_t stream, int n) final;
+
+  /**
+   * @brief The permuted triangular / diagonal solves with the factors; with
+   * safety checks, status_[1] is read back (false: a zero diagonal).
+   */
+  bool SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                        dvector<float> &x) final;
 
  private:
   dvector<int> permutation_;              ///< Pivot permutation vector.

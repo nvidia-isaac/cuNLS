@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``to_dict()`` and ``report()`` for the summaries of the native module.
+"""``to_dict()`` and ``report()`` for ``MinimizerSummary``, the summary of every minimizer.
 
-The summaries are plain native structs; these two methods make them easy to log, compare and
+The summary is a plain native struct; these two methods make it easy to log, compare and
 read in a pipeline: ``to_dict()`` gives JSON-ready values (enums as names), ``report()`` a short
 multi-line text with the outcome first.
 """
@@ -25,23 +25,12 @@ import math
 
 import numpy as np
 
-from pycunls._pycunls_core import (
-    AugmentedLagrangianMinimizerSummary,
-    MinimizerSummary,
-    RansacSummary,
-    TerminationReason,
-)
+from pycunls._pycunls_core import MinimizerSummary, TerminationReason
 
-# Fields of each summary, in report order (inherited fields first).
-_MINIMIZER_FIELDS = ("termination_reason", "message", "num_iterations", "initial_cost",
-                     "final_cost", "num_free_parameters", "solve_time_ms",
-                     "num_problems_by_reason", "iteration_costs")
-_RANSAC_FIELDS = _MINIMIZER_FIELDS + ("num_rounds", "num_hypotheses", "num_valid_hypotheses",
-                                      "num_inliers", "inlier_ratio", "best_score",
-                                      "refinement_reverted")
-_AL_FIELDS = ("status", "message", "outer_iterations", "inner_iterations", "max_violation",
-              "initial_cost", "final_cost", "num_problems", "num_converged", "num_max_penalty",
-              "num_inner_failed", "solve_time_ms")
+# The summary's fields, in report order.
+_FIELDS = ("termination_reason", "message", "num_iterations", "num_inner_iterations",
+           "initial_cost", "final_cost", "max_violation", "num_free_parameters", "solve_time_ms",
+           "num_problems_by_reason", "iteration_costs")
 
 
 def _plain(value):
@@ -50,8 +39,7 @@ def _plain(value):
     Enums become their names, non-finite numbers None, NumPy scalars Python numbers, arrays,
     lists and tuples lists, dicts dicts (all nested).
     """
-    if isinstance(value, enum.Enum) or type(value).__name__ in ("TerminationReason",
-                                                                 "AugmentedLagrangianMinimizerStatus"):
+    if isinstance(value, enum.Enum) or type(value).__name__ == "TerminationReason":
         return value.name
     if isinstance(value, np.ndarray):
         return _plain(value.tolist())
@@ -66,21 +54,13 @@ def _plain(value):
     return value
 
 
-def _fields(summary):
-    if isinstance(summary, RansacSummary):
-        return _RANSAC_FIELDS
-    if isinstance(summary, AugmentedLagrangianMinimizerSummary):
-        return _AL_FIELDS
-    return _MINIMIZER_FIELDS
-
-
 def _to_dict(self):
     """All fields as a JSON-ready dict (enums as names, NaN as None) plus ``converged``.
 
     ``num_problems_by_reason`` becomes a ``{reason name: count}`` dict without zero counts.
     """
     out = {"converged": bool(self.converged())}
-    for name in _fields(self):
+    for name in _FIELDS:
         value = getattr(self, name)
         if name == "num_problems_by_reason":
             value = {TerminationReason(i).name: int(c) for i, c in enumerate(value) if c}
@@ -107,6 +87,5 @@ def _report(self):
     return "\n".join(lines)
 
 
-for _cls in (MinimizerSummary, AugmentedLagrangianMinimizerSummary):
-    _cls.to_dict = _to_dict
-    _cls.report = _report
+MinimizerSummary.to_dict = _to_dict
+MinimizerSummary.report = _report

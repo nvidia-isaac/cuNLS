@@ -31,8 +31,10 @@ CI runs the same four commands, parameterized by `CUDA_VERSION` / `UBUNTU_VERSIO
   `ArticulationTopology` + `ArticulationStateBatch`). `FactorBatch`: batched residuals with
   analytic Jacobians (kinematic factors and `LinkFrameFactorBatch` in `cunls/factor/kinematics/`).
   `Problem` composes them; `GaussNewtonMinimizer` / `LevenbergMarquardtMinimizer`, their RANSAC
-  versions, and `AugmentedLagrangianMinimizer` (constraints, box bounds; its own LM inner solves) solve; a
-  problem runs on the device of its states (`Problem::Device`). Umbrella header:
+  versions, `AugmentedLagrangianMinimizer` (constraints, box bounds; its own LM inner solves) and
+  `SequentialQuadraticMinimizer` (the same constraints and bounds by SQP: a batched interior-point
+  QP per iteration, no penalties) solve; a problem runs on the device of its states
+  (`Problem::Device`). Umbrella header:
   `cunls/cunls.h`.
 - `python/pycunls`: bindings plus `fitting.py` (`fit`), `builder.py` (`ProblemBuilder`, `solve`),
   `diagnostics.py`, `catalog.py`, `articulation.py`, `mpc.py`, `warp.py` (`WarpFactorBatch`,

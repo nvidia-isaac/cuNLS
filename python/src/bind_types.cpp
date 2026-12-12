@@ -35,9 +35,9 @@
 #include "cunls/common/cuda_stream.h"
 #include "cunls/common/log.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/jacobian_mode.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 
 // Python arrays to raw device pointers. inspect_device_array accepts a plain
 // int (a device pointer, unchecked), an object with __cuda_array_interface__
@@ -437,9 +437,11 @@ void bind_types(nb::module_ &m) {
       "Why a minimizer stopped iterating a (sub)problem, ordered by severity. Convergence: "
       "CostTolerance, StateTolerance, RelativeReductionTolerance (Levenberg-Marquardt), "
       "NoCostDecrease (Gauss-Newton: a step no longer lowered the cost). Not converged: "
-      "MaxIterations, MaxRejectedSteps, NonFiniteStep (a failed linear solve or NaN at the "
-      "trial states), NonFiniteCost (NaN/Inf initial cost). Also NoFreeStates (all states "
-      "constant) and NotDetermined (real-time solves).")
+      "MaxIterations, MaxRejectedSteps, Infeasible (augmented Lagrangian / SQP: the "
+      "constraints are violated and the violation no longer decreases), NonFiniteStep (a "
+      "failed linear solve or NaN at the trial states), NonFiniteCost (NaN/Inf cost). Also "
+      "NoFreeStates (all states constant) and NotDetermined (real-time solves). Every "
+      "minimizer reports these.")
       .value("NotDetermined", cunls::TerminationReason::NotDetermined,
              "Real-time (fixed-iteration) solve: not read back.")
       .value("NoFreeStates", cunls::TerminationReason::NoFreeStates,
@@ -457,26 +459,40 @@ void bind_types(nb::module_ &m) {
              "Not converged: max_num_iterations was reached.")
       .value("MaxRejectedSteps", cunls::TerminationReason::MaxRejectedSteps,
              "Not converged: max_consecutive_rejected_steps steps were rejected in a row.")
+      .value("Infeasible", cunls::TerminationReason::Infeasible,
+             "Not converged (AugmentedLagrangianMinimizer, SequentialQuadraticMinimizer): the "
+             "constraints are violated and the violation no longer decreases; they cannot be "
+             "met together near this point.")
       .value("NonFiniteStep", cunls::TerminationReason::NonFiniteStep,
              "Not converged: the last trial steps were not finite (a failed linear solve or NaN "
              "at the trial states).")
       .value("NonFiniteCost", cunls::TerminationReason::NonFiniteCost,
-             "Not started: the initial cost is NaN or infinite.");
+             "Not started, or stopped: a cost or constraint value is NaN or infinite.");
 
   nb::class_<cunls::MinimizerSummary>(
       m, "MinimizerSummary",
-      "Result of Minimizer.minimize(): iterations, costs, why the solve stopped "
-      "(termination_reason, message) and the wall time. Check converged() first; message "
-      "says what went wrong and what to try. to_dict() gives a JSON-ready dict, report() a "
-      "multi-line text.")
+      "Result of every minimizer's minimize(): iterations, costs, the largest constraint "
+      "violation, why the solve stopped (termination_reason, message) and the wall time. "
+      "Check converged() first; message says what went wrong and what to try. to_dict() "
+      "gives a JSON-ready dict, report() a multi-line text.")
       .def_ro("num_iterations", &cunls::MinimizerSummary::num_iterations,
-              "Iterations performed (each builds and solves one linear system).")
+              "Iterations performed: Gauss-Newton / Levenberg-Marquardt iterations, the outer "
+              "iterations of the augmented Lagrangian, the SQP iterations, the RANSAC "
+              "refinement's iterations.")
+      .def_ro("num_inner_iterations", &cunls::MinimizerSummary::num_inner_iterations,
+              "Iterations inside them, summed: the augmented Lagrangian's inner "
+              "Levenberg-Marquardt iterations, SQP's interior-point iterations; 0 otherwise.")
       .def_ro("initial_cost", &cunls::MinimizerSummary::initial_cost,
-              "Total cost 1/2 sum rho(|r|^2) of the states passed in.")
+              "Total cost 1/2 sum rho(|r|^2) of the states passed in (with constraint "
+              "batches: the objective, the cost of the other factors).")
       .def_ro("final_cost", &cunls::MinimizerSummary::final_cost,
               "Total cost of the states written back to the problem.")
       .def_ro("iteration_costs", &cunls::MinimizerSummary::iteration_costs,
-              "Total cost at the start of each iteration.")
+              "Total cost at the start of each iteration (Gauss-Newton, Levenberg-Marquardt; "
+              "empty otherwise).")
+      .def_ro("max_violation", &cunls::MinimizerSummary::max_violation,
+              "Largest constraint violation over all rows and subproblems (measured as "
+              "constraint_tolerance is); 0 without constraint batches.")
       .def_ro("termination_reason", &cunls::MinimizerSummary::termination_reason,
               "TerminationReason: why the solve stopped (with a partition, the most severe "
               "reason of any subproblem).")

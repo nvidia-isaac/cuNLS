@@ -24,7 +24,7 @@
  * norms against CPU reference implementations.
  */
 
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/linear_system/sparse_matrix.h"
 
 #include <gtest/gtest.h>
 

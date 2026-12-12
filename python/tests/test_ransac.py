@@ -131,13 +131,15 @@ class TestRansacPnP:
             minimizer = pycunls.RansacGaussNewtonMinimizer(_ransac_options())
         summary = minimizer.minimize(stream, p.problem)
 
-        assert isinstance(summary, pycunls.RansacSummary)
+        assert isinstance(summary, pycunls.MinimizerSummary)
+        assert isinstance(minimizer, pycunls.Minimizer)
+        stats = minimizer.statistics()
         assert _rot_err_deg(p.pose(), gt) < 0.2
         mask = minimizer.inlier_mask(0)
         assert mask.dtype == np.uint8 and mask.shape == (1000,)
         assert int(np.sum((mask == 1) & is_outlier)) == 0
         assert int(np.sum((mask == 1) & ~is_outlier)) >= 0.97 * np.sum(~is_outlier)
-        assert summary.num_inliers == int(mask.sum())
+        assert stats.num_inliers == int(mask.sum())
 
     def test_always_on_prior_is_not_classified(self, stream):
         gt, init, pts, obs, _ = _pnp_scene(600, 0.3, seed=2)
@@ -265,9 +267,9 @@ class TestCustomTypesUnderRansac:
         o = pycunls.RansacMinimizerOptions()
         o.default_inlier_threshold = 0.05
         minimizer = pycunls.RansacGaussNewtonMinimizer(o)
-        summary = minimizer.minimize(stream, problem)
+        minimizer.minimize(stream, problem)
         a, b = ab.numpy()
         assert abs(a - 1.5) < 0.01 and abs(b + 2.0) < 0.01
         mask = minimizer.inlier_mask(0)
         assert int(np.sum((mask == 1) & out)) == 0
-        assert summary.num_inliers >= 0.95 * np.sum(~out)
+        assert minimizer.statistics().num_inliers >= 0.95 * np.sum(~out)

@@ -84,7 +84,7 @@ def solve_with_lm(scene):
 
 
 def solve_with_ransac_lm(scene):
-    """RANSAC + Levenberg-Marquardt. Returns (pose, inlier mask, summary)."""
+    """RANSAC + Levenberg-Marquardt. Returns (pose, inlier mask, RANSAC statistics)."""
     p = PnPProblem(scene)
 
     options = pycunls.RansacLevenbergMarquardtMinimizerOptions()
@@ -101,9 +101,9 @@ def solve_with_ransac_lm(scene):
     ransac.seed = 1                    # same seed -> bitwise identical result
 
     minimizer = pycunls.RansacLevenbergMarquardtMinimizer(options)
-    summary = minimizer.minimize(pycunls.CudaStream(), p.problem)  # writes the pose back
-    mask = minimizer.inlier_mask(0)                                # numpy uint8, 1 = inlier
-    return p.pose(), mask, summary
+    minimizer.minimize(pycunls.CudaStream(), p.problem)  # writes the pose back
+    mask = minimizer.inlier_mask(0)                      # numpy uint8, 1 = inlier
+    return p.pose(), mask, minimizer.statistics()
 
 
 def main():
@@ -119,7 +119,7 @@ def main():
 
     # 2. Solve with plain LM and with RANSAC-LM.
     lm_pose = solve_with_lm(scene)
-    ransac_pose, mask, summary = solve_with_ransac_lm(scene)
+    ransac_pose, mask, stats = solve_with_ransac_lm(scene)
 
     # 3. Report and check.
     for label, pose in [("Initial guess", scene.initial_pose), ("LevenbergMarquardt", lm_pose),
@@ -127,8 +127,8 @@ def main():
         report.print_pose_error(label, metrics.rotation_error_deg(pose, scene.gt_pose),
                                 metrics.translation_error(pose, scene.gt_pose))
     kept, true_inliers, accepted = metrics.inlier_mask_stats(mask, scene.is_outlier)
-    print(f"  RANSAC: {summary.num_rounds} round(s), {summary.num_hypotheses} hypotheses, "
-          f"{summary.num_inliers} inliers ({summary.inlier_ratio * 100:.1f}%)")
+    print(f"  RANSAC: {stats.num_rounds} round(s), {stats.num_hypotheses} hypotheses, "
+          f"{stats.num_inliers} inliers ({stats.inlier_ratio * 100:.1f}%)")
     print(f"  Inlier mask: {kept} of {true_inliers} true inliers kept, "
           f"{accepted} outliers accepted")
     report.check(metrics.rotation_error_deg(ransac_pose, scene.gt_pose) < 0.5 and

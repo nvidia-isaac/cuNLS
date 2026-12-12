@@ -41,29 +41,23 @@ namespace cunls {
  * reports a non-zero devInfo from potrf).
  */
 class DenseCholeskySolver : public DenseLinearSolverBase {
+ public:
+  /** @brief `safety_checks`: read potrf's devInfo back after each factorization. */
+  explicit DenseCholeskySolver(bool safety_checks = true) : DenseLinearSolverBase(safety_checks) {}
+
  protected:
   /** @copydoc DenseLinearSolverBase::EnsureBuffersSize */
   void EnsureBuffersSize(cudaStream_t stream, size_t n) final;
 
   /**
-   * @brief Factorizes the dense matrix via Cholesky and solves.
-   *
-   * The pipeline is:
-   *   1. cusolverDnSpotrf  (in-place Cholesky factorization).
-   *   2. devInfo check after potrf (if safety checks enabled).
-   *   3. Copy rhs into result (potrs works in-place on B).
-   *   4. cusolverDnSpotrs  (triangular solve; its devInfo reports only
-   *      invalid arguments, which are fixed here, so it is not read back).
-   *
-   * @param stream CUDA stream for asynchronous GPU operations.
-   * @param n Matrix dimension.
-   * @param rhs The right-hand side vector b.
-   * @param result Output vector x.
-   * @return true on success, false on a non-SPD matrix (devInfo > 0 from
-   *         potrf, with safety checks enabled).
+   * @brief cusolverDnSpotrf in place; with safety checks, devInfo is read back
+   * (false for a matrix that is not positive definite).
    */
-  bool FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
-                         dvector<float> &result) final;
+  bool Factor(cudaStream_t stream, int n) final;
+
+  /** @brief cusolverDnSpotrs with the factor (its devInfo reports only invalid arguments). */
+  bool SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                        dvector<float> &x) final;
 
  private:
   cuSolverHandle cusolver_handle_;

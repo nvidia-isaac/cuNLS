@@ -70,7 +70,7 @@ struct BlockSparsePCGOptions {
    *
    * For a Gauss-Newton Hessian, the natural layout follows the order of
    * @ref Problem state batches with the tangent dimension of each batch
-   * as the segment block size.  BlockSparsePCGSolver::Initialize derives
+   * as the segment block size.  BlockSparsePCGSolver::Analyze derives
    * that layout itself when its Problem has state batches (the minimizer
    * always passes its Problem), and the derived layout takes precedence.
    * This field applies when the solver is used directly on a matrix,
@@ -146,14 +146,14 @@ struct BlockSparsePCGOptions {
    * @c kBundleAdjustment applies when the layout is exactly
    * `{{num_cameras, 6}, {num_points, 3}}` (cameras first), `H` is scalar CSR
    * or 3x3 block storage with the bundle-adjustment pattern described on
-   * @ref BaHessianProduct, and the GPU is sm_80 or newer.  @ref Initialize
+   * @ref BaHessianProduct, and the GPU is sm_80 or newer.  @ref Analyze
    * validates this and otherwise keeps @c kGeneric, logging a warning that
    * names the reason (not repeated for the same reason until the product is
    * built again).  @ref Solve repeats the check when it is given a matrix
    * with other row offset or column index buffers, another storage block
    * size or another entry count than the last check; a pattern rewritten in
    * place in the same buffers with the same entry count needs
-   * @ref Initialize, as for the CSR SpMV plan.  If the cooperative launch
+   * @ref Analyze, as for the CSR SpMV plan.  If the cooperative launch
    * does not fit at solve time (e.g. a reduced SM share under MPS), that
    * solve and later ones use @c kGeneric, whose products are
    * bit-reproducible for scalar CSR input only with @ref deterministic_mode.
@@ -215,7 +215,7 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
    *
    * Validates the uniform `block_size` (must be in `[1, 16]`) and the
    * `block_layout` per-segment sizes (same range).  Allocation of
-   * device buffers is deferred to @ref Initialize.
+   * device buffers is deferred to @ref Analyze.
    *
    * @param options Convergence and preconditioner-layout knobs.
    */
@@ -224,87 +224,36 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
   /** @brief Releases owned resources. */
   ~BlockSparsePCGSolver() override;
 
+  /** @brief Always true: CG reads CSR entries or BSR tiles. */
+  bool AcceptsBlockPattern() const override { return true; }
+
   /**
-   * @brief Prepares working buffers and the cuSPARSE SpMV plan for a
-   *        system of the given size.
+   * @brief Working buffers, the block-Jacobi layout and the cuSPARSE SpMV plan
+   * for the pattern (symbolic only).
    *
-   * Performs symbolic setup only — no PCG steps run here.  Must be
-   * called once before the first @ref Solve.  Subsequent @ref Solve
-   * calls may invoke this implicitly when the matrix dimension changes.
-   *
-   * When @p problem has registered state batches, the block-Jacobi
-   * layout is derived automatically from
-   * `problem.GetStateBatches()`: each batch contributes one layout
-   * segment with `size = TangentSize()` and
-   * `count = NumActiveStates() - NumConstStates()`.  Consecutive
-   * segments of equal size are merged so the dispatch loop only sees
-   * distinct-size groups.  The derived layout takes precedence over
-   * @ref BlockSparsePCGOptions::block_layout; a problem without state
-   * batches (default-constructed) uses @c block_layout, or the uniform
+   * When @p problem has registered state batches, the block-Jacobi layout is
+   * derived from `problem.GetStateBatches()`: each batch contributes one
+   * segment with `size = TangentSize()` and `count = NumActiveStates() -
+   * NumConstStates()` (consecutive equal sizes merged). It takes precedence
+   * over @ref BlockSparsePCGOptions::block_layout; a problem without state
+   * batches uses @c block_layout, or the uniform
    * @ref BlockSparsePCGOptions::block_size when that is empty.
-   *
-   * @param stream     CUDA stream used for all device work.
-   * @param problem    The originating optimization problem.  Its state
-   *                   batches, if any, give the block-Jacobi
-   *                   preconditioner layout.
-   * @param spd_matrix Coefficient matrix `H` in CSR format.  Only its
-   *                   sparsity pattern is examined here; values are read
-   *                   on every @ref Solve.
-   * @param rhs        Right-hand side vector `b`.  Used only to validate
-   *                   dimensions; never read here.
-   * @param result     Solution vector `x`.  Used only to validate
-   *                   dimensions; never written here.
-   * @return true on success, false on dimension mismatch or invalid
-   *         layout.
    */
-  bool Initialize(cudaStream_t stream, const Problem &problem, const CSRSparseMatrix &spd_matrix,
-                  const dvector<float> &rhs, dvector<float> &result) final;
+  bool Analyze(cudaStream_t stream, const Problem &problem, const SparsityPattern &pattern) final;
 
-  /** @copydoc SparseLinearSolver::SupportsBlockStorage */
-  bool SupportsBlockStorage() const override { return true; }
+  /** @brief The values of the pattern, in its layout (the identity map; nothing to zero). */
+  SolverMatrixStorage MatrixStorage(cudaStream_t stream) final;
 
-  /** @copydoc SparseLinearSolver::Initialize */
-  bool Initialize(cudaStream_t stream, const Problem &problem, const BSRSparseMatrix &spd_matrix,
-                  const dvector<float> &rhs, dvector<float> &result) override;
-
-  /** @copydoc SparseLinearSolver::Solve */
-  bool Solve(cudaStream_t stream, const BSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-             dvector<float> &result) override;
+  /** @brief Nothing to factor: each Solve() builds the preconditioner from the stored values. */
+  bool Factorize(cudaStream_t stream, const int *row_active) final;
 
   /**
-   * @brief Runs the PCG loop on `H x = b`, writing into @p result.
-   *
-   * Recomputes the preconditioner from the current values of `H`, runs
-   * up to @ref BlockSparsePCGOptions::max_iterations iterations of PCG,
-   * and stops when the residual norm satisfies the tolerance rule
-   * documented on @ref BlockSparsePCGOptions::relative_tolerance.
-   *
-   * @param stream     CUDA stream used for all device work.
-   * @param spd_matrix Coefficient matrix `H` in CSR format (same
-   *                   sparsity pattern as in @ref Initialize, but
-   *                   values are read fresh on every call).
-   * @param rhs        Right-hand side `b`.
-   * @param result     Output vector `x`.  Caller-allocated.  The
-   *                   solver initializes `x_0 = 0` (a zero warm start is
-   *                   the right choice for Gauss-Newton's per-step
-   *                   reset).
-   * @return true on success, false on dimension mismatch.
+   * @brief Runs PCG on `H x = b` from x_0 = 0 with the stored values: the
+   * block-Jacobi preconditioner, then up to
+   * @ref BlockSparsePCGOptions::max_iterations iterations until the tolerance
+   * rule of @ref BlockSparsePCGOptions::relative_tolerance holds.
    */
-  bool Solve(cudaStream_t stream, const CSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-             dvector<float> &result) final;
-
-  /**
-   * @brief The values of the pattern of Initialize(), in its layout (the
-   * identity map; CSR entries or BSR tile values).
-   */
-  SolverMatrixStorage MatrixStorage() final;
-
-  /** @brief Every slot is a pattern value: nothing to clear. */
-  void ClearMatrixStorage(cudaStream_t) final {}
-
-  /** @brief Solve() with the pattern of Initialize() and the values in MatrixStorage(). */
-  bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                         dvector<float> &result) final;
+  bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) final;
 
   /**
    * @brief Number of PCG iterations consumed by the most recent
@@ -332,7 +281,7 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
    *
    * Computes per-segment offsets into the factor buffer and the
    * required preconditioner-factor storage size.  Called by
-   * @ref Initialize whenever the matrix dimension or layout changes.
+   * @ref Analyze whenever the matrix dimension or layout changes.
    *
    * @param matrix_dim Total matrix size N.
    * @return false if the layout doesn't tile N exactly, true otherwise.
@@ -340,27 +289,17 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
   bool BuildSegmentTables(int matrix_dim);
 
   /**
-   * @brief Shared part of Initialize: layout, segments, BA product and scratch.
-   * @param problem The Initialize call's problem (its state batches set
-   *        @ref problem_layout_), or null when Solve re-initializes after a
-   *        size or pattern change (keeps @ref problem_layout_).
+   * @brief Shared part of Analyze: layout, segments, BA product and scratch.
+   * @param problem The Analyze call's problem (its state batches set
+   *        @ref problem_layout_).
    */
-  bool InitializeCommon(cudaStream_t stream, const Problem *problem, int n,
-                        const dvector<float> &rhs, dvector<float> &result);
+  bool AnalyzeCommon(cudaStream_t stream, const Problem *problem, int n);
 
   /** @brief Builds the generic-API SpMV plan used by the CSR path only. */
-  void InitializeCsrSpMV(cudaStream_t stream, const CSRSparseMatrix &spd_matrix);
+  void AnalyzeCsrSpMV(cudaStream_t stream, const CSRSparseMatrix &spd_matrix);
 
   /** @brief Builds @ref ba_product_ for the current view when the options ask for it. */
-  void InitializeBaProduct(cudaStream_t stream);
-
-  /**
-   * @brief Whether the bundle-adjustment product is selected and the matrix
-   *        differs (buffers, storage block size or entry count) from the one
-   *        @ref ba_product_ was last checked against.
-   */
-  bool BaPatternChanged(const int *row_offsets, const int *col_ids, int storage_block,
-                        size_t num_entries) const;
+  void AnalyzeBaProduct(cudaStream_t stream);
 
   /** @brief Logs why the bundle-adjustment product is not used, unless already logged. */
   void WarnBaProductNotUsed();
@@ -370,12 +309,12 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
                    dvector<float> &result);
 
   BlockSparsePCGOptions options_;
-  /** Layout derived from the state batches of the last Initialize's
+  /** Layout derived from the state batches of the last Analyze's
    *  Problem (empty when it had none); takes precedence over
    *  `options_.block_layout`, which is never modified. */
   std::vector<std::pair<int, int>> problem_layout_;
 
-  /** Total matrix dimension N (cached from the last @ref Initialize). */
+  /** Total matrix dimension N (cached from the last @ref Analyze). */
   int matrix_size_ = 0;
   /** Total entries in @ref precond_factors_. */
   size_t total_factor_floats_ = 0;
@@ -422,21 +361,12 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
   /** Non-owning view of the matrix passed to the current Solve; exactly one
    *  of the two is non-null and selects the storage layout. */
   const CSRSparseMatrix *csr_view_ = nullptr;
-  /// MatrixStorage(): the values of the pattern of Initialize() (its layout: the identity map).
+  /// MatrixStorage(): the values of the pattern of Analyze() (its layout: the identity map).
   dvector<float> values_;
   const BSRSparseMatrix *bsr_view_ = nullptr;
-  /** The matrix Initialize() received (one of the two is non-null): SolveStoredMatrix
-   *  reads its pattern, whatever matrix of that pattern a matrix-taking Solve passed
-   *  since. Both null when a matrix-taking Solve changed the pattern (stored solves
-   *  then fail until the next Initialize). */
-  const CSRSparseMatrix *initialized_csr_ = nullptr;
-  const BSRSparseMatrix *initialized_bsr_ = nullptr;
 
   /** Bundle-adjustment `H p`, ready only when selected and applicable. */
   BaHessianProduct ba_product_;
-  /** Row offsets, column indices, storage block size and entry count of the
-   *  matrix @ref ba_product_ was last checked against. */
-  std::tuple<const int *, const int *, int, size_t> ba_pattern_{nullptr, nullptr, 0, 0};
   /** Reason of the last "not used" warning, so a repeated reason is logged once. */
   std::string last_ba_warning_;
 

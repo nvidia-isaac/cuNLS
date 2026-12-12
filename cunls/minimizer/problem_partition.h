@@ -26,11 +26,12 @@
 
 #include <cuda_runtime.h>
 
+#include <string>
 #include <vector>
 
 #include "cunls/common/device_vector.h"
-#include "cunls/minimizer/minimizer_state.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/minimizer_state.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 
@@ -43,6 +44,39 @@ namespace cunls {
  */
 void ComputeFactorProblemIds(cudaStream_t stream, const Problem &problem,
                              size_t residual_batch_index, int *factor_problem);
+
+class ConstraintFactorBatchBase;
+
+namespace internal {
+
+/**
+ * @brief A constraint batch of a problem as the constrained minimizers
+ * (AugmentedLagrangianMinimizer, SequentialQuadraticMinimizer) see it.
+ */
+struct ConstraintBatchState {
+  size_t residual_batch = 0;                   ///< Index into Problem::GetResidualBatches().
+  ConstraintFactorBatchBase *batch = nullptr;  ///< The constraint batch.
+  size_t num_factors = 0;                      ///< Active factors when it was found.
+  dvector<int> factor_problem;  ///< Per active factor: its subproblem (empty: not computed).
+};
+
+/**
+ * @brief The problem's constraint batches (ConstraintFactorBatchBase), in
+ * residual-batch order, with their active counts; with `subproblems` also the
+ * subproblem of every active factor (ComputeFactorProblemIds; call
+ * Problem::PrepareStatePointers first; synchronizes `stream`).
+ */
+std::vector<ConstraintBatchState> FindConstraintBatches(cudaStream_t stream, const Problem &problem,
+                                                        bool subproblems);
+
+/**
+ * @brief Constraints are hard: throws std::invalid_argument, naming `caller`
+ * and the residual batch, when a constraint batch carries a robust loss (a
+ * TrivialLossFunctionBatch counts as none).
+ */
+void RejectConstraintLosses(const Problem &problem, const std::string &caller);
+
+}  // namespace internal
 
 /** @brief Parameters of ProblemPartition::StepControl. */
 struct StepControlParams {
@@ -175,7 +209,7 @@ class ProblemPartition {
   /**
    * @brief row_active[r] = Active()[subproblem of row r] for every row of the
    * reduced system (NumRows() ints): the rows whose step is still needed
-   * (LinearSystem::SetRowActivity). Only with a partition (NumProblems() > 1).
+   * (SystemModifications::row_active). Only with a partition (NumProblems() > 1).
    */
   void ActiveRows(cudaStream_t stream, int *row_active) const;
 

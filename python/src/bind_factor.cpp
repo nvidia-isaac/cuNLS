@@ -487,12 +487,21 @@ void bind_factor(nb::module_ &m) {
             return reinterpret_cast<uintptr_t>(self.Penalties());
           },
           "Device pointer to capacity float penalties, one per factor.")
+      .def_prop_ro(
+          "previous_violations_ptr",
+          [](cunls::ConstraintFactorBatchBase &self) {
+            return reinterpret_cast<uintptr_t>(self.PreviousViolations());
+          },
+          "Device pointer to capacity float violations, one per factor: the violation of the "
+          "batch in the factor's subproblem at the last outer iteration of an "
+          "AugmentedLagrangianMinimizer (+inf before any). A warm-started augmented Lagrangian "
+          "judges its first violation decrease against it.")
       .def(
           "reset_multipliers",
           [](cunls::ConstraintFactorBatchBase &self, cunls::CudaStream &stream) {
             self.ResetMultipliers(stream.GetStream());
           },
-          nb::arg("stream"), "Sets every multiplier to 0.")
+          nb::arg("stream"), "Sets every multiplier to 0 and every previous violation to +inf.")
       .def(
           "set_penalty",
           [](cunls::ConstraintFactorBatchBase &self, float penalty, cunls::CudaStream &stream) {

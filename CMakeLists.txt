@@ -202,6 +202,7 @@ if(BUILD_TESTING)
     nls_tests
     tests/utils.cpp
     tests/bsr_expansion.cu
+    tests/solver_matrix.cu
     tests/factor_batch_test.cpp
     tests/problem_test.cpp
     tests/termination_test.cpp
@@ -269,6 +270,8 @@ if(BUILD_TESTING)
     tests/pose_prior_factor_batch_test.cpp
     tests/reprojection_reference_test.cpp
     tests/augmented_lagrangian_nonlinear_test.cu
+    tests/sequential_quadratic_minimizer_test.cu
+    tests/sqp_benchmark_test.cu
   )
 
   if(CUNLS_BUILD_NUMERIC_DIFF_E2E_PERF_TEST)

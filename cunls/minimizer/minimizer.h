@@ -28,11 +28,11 @@
 #include "cunls/common/profiler.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/jacobian_mode.h"
-#include "cunls/minimizer/linear_system.h"
-#include "cunls/minimizer/minimizer_state.h"
-#include "cunls/minimizer/numeric_diff_jacobian.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/linear_system/linear_system.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
+#include "cunls/minimizer/problem/minimizer_state.h"
+#include "cunls/minimizer/problem/numeric_diff_jacobian.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/minimizer/problem_partition.h"
 #include "cunls/state/state_batch_ops.h"
 
@@ -91,17 +91,24 @@ enum class TerminationReason : int {
    */
   MaxRejectedSteps = 7,
   /**
+   * Not converged (AugmentedLagrangianMinimizer, SequentialQuadraticMinimizer):
+   * the constraints are violated and the violation no longer decreases (the
+   * augmented Lagrangian at its maximum penalty; SQP without progress while
+   * infeasible). The constraints cannot be met together near this point.
+   */
+  Infeasible = 8,
+  /**
    * Not converged: as MaxRejectedSteps, but the last trial step or its cost
    * was not finite (a failed linear solve, or a factor that returns NaN at
    * the trial states).
    */
-  NonFiniteStep = 8,
-  /** Not started: the initial cost was NaN or infinite. */
-  NonFiniteCost = 9,
+  NonFiniteStep = 9,
+  /** Not started, or stopped: a cost (or a constraint value) was NaN or infinite. */
+  NonFiniteCost = 10,
 };
 
 /** @brief Number of TerminationReason values. */
-constexpr int kNumTerminationReasons = 10;
+constexpr int kNumTerminationReasons = 11;
 
 /** @brief The enumerator's name, e.g. "MaxIterations". */
 const char *ToString(TerminationReason reason);
@@ -110,13 +117,27 @@ const char *ToString(TerminationReason reason);
 bool IsConvergence(TerminationReason reason);
 
 /**
- * @brief Result of one Minimizer::Minimize() call.
+ * @brief Result of one Minimizer::Minimize() call, of every minimizer.
  *
- * Costs are totals over all subproblems (see Problem::SetProblemPartition).
+ * Costs are totals over all subproblems (see Problem::SetProblemPartition);
+ * with constraint batches they are the objective, the cost of the other
+ * factors.
  */
 struct MinimizerSummary {
-  /** @brief Iterations performed (each builds and solves one linear system). */
+  /**
+   * @brief Iterations performed: Gauss-Newton / Levenberg-Marquardt
+   * iterations (each builds and solves one linear system), the outer
+   * iterations of AugmentedLagrangianMinimizer, the SQP iterations of
+   * SequentialQuadraticMinimizer, the refinement iterations of RANSAC.
+   */
   size_t num_iterations = 0;
+
+  /**
+   * @brief Iterations inside them, summed: the inner Levenberg-Marquardt
+   * iterations of AugmentedLagrangianMinimizer, the interior-point
+   * iterations of SequentialQuadraticMinimizer; 0 for the others.
+   */
+  size_t num_inner_iterations = 0;
 
   /** @brief Total cost of the states passed in. */
   float initial_cost = 0.0f;
@@ -124,8 +145,18 @@ struct MinimizerSummary {
   /** @brief Total cost of the states written back to the problem. */
   float final_cost = 0.0f;
 
-  /** @brief Total cost at the start of each iteration. */
+  /**
+   * @brief Total cost at the start of each iteration (Gauss-Newton,
+   * Levenberg-Marquardt); empty for the others.
+   */
   std::vector<float> iteration_costs;
+
+  /**
+   * @brief Largest constraint violation over all rows and subproblems
+   * (AugmentedLagrangianMinimizerOptions / SequentialQuadraticMinimizerOptions
+   * ::constraint_tolerance measures it); 0 without constraint batches.
+   */
+  float max_violation = 0.f;
 
   /**
    * @brief Why the solve stopped. With several subproblems
@@ -359,9 +390,73 @@ struct MinimizerOptions {
   NumericDiffOptions numeric_diff_options = {};
 };
 
-class Minimizer;
+/**
+ * @brief The interface of every minimizer: GaussNewtonMinimizer,
+ * LevenbergMarquardtMinimizer, AugmentedLagrangianMinimizer,
+ * SequentialQuadraticMinimizer and the RANSAC minimizers.
+ *
+ * A minimizer is constructed with its options (fixed for its lifetime),
+ * bound to no problem, and caches the structure of the last problem it
+ * solved (see MinimizerOptions::reuse_structure). Use a `Minimizer &` to
+ * accept any of them.
+ */
+class Minimizer {
+ public:
+  virtual ~Minimizer() = default;
+  Minimizer(const Minimizer &) = delete;
+  Minimizer &operator=(const Minimizer &) = delete;
+  Minimizer(Minimizer &&) = delete;
+  Minimizer &operator=(Minimizer &&) = delete;
+
+  /**
+   * @brief Minimizes the problem from its current states; on return the
+   * states hold the result (also when it did not converge).
+   *
+   * Enqueues work on `stream` and synchronizes it before returning, except a
+   * real-time call (MinimizerOptions::real_time), which reads nothing back
+   * and returns a summary with NaN costs and TerminationReason::NotDetermined.
+   *
+   * @param stream CUDA stream for all device work.
+   * @param problem Problem to solve; its states are updated in place.
+   * @return Iterations, costs, the outcome (termination_reason,
+   *         num_problems_by_reason, message) and the wall time.
+   * @throws std::invalid_argument for a problem the method does not solve
+   *         (see each class), invalid sizes or partition (Problem::CheckSizes),
+   *         or a call that would synchronize while `stream` is being captured
+   *         into a CUDA graph (thrown before any work is enqueued).
+   */
+  virtual MinimizerSummary Minimize(cudaStream_t stream, Problem &problem) = 0;
+
+  /**
+   * @brief Sets the problem's structure up without solving: the part of a
+   * first Minimize() call that synchronizes. Optional: Minimize() does it
+   * itself when needed. Call it before capturing Minimize() in a CUDA graph
+   * (real_time and reuse_structure set), or to keep the setup out of the
+   * first solve. Leaves the states unchanged and synchronizes `stream`.
+   *
+   * @throws std::invalid_argument if `stream` is being captured, or the
+   *         problem is invalid for the method.
+   */
+  virtual void Initialize(cudaStream_t stream, const Problem &problem) = 0;
+
+  /**
+   * @brief Device array of NumSubproblems() ints: the TerminationReason value
+   * of each subproblem in the last Minimize() call (NotDetermined after a
+   * real-time call). Valid until the next call. Use it to find which of many
+   * independent subproblems did not converge.
+   */
+  virtual const int *SubproblemTerminationReasons() const = 0;
+
+  /** @brief Subproblems of the last Minimize() call (Problem::NumProblems()). */
+  virtual size_t NumSubproblems() const = 0;
+
+ protected:
+  Minimizer() = default;
+};
 
 namespace internal {
+
+class UnconstrainedMinimizer;
 
 /**
  * @brief Settings of one inner solve of AugmentedLagrangianMinimizer (internal).
@@ -387,14 +482,15 @@ struct InnerSolve {
   /// (otherwise a problem with either is rejected).
   bool constraints_managed = false;
   /// Removes unknowns from the linear system: declares the mask that holds
-  /// them (LinearSystem::SetMask) and zeroes their right-hand side entries,
+  /// them (SystemModifications::mask) and zeroes their right-hand side entries,
   /// so their step is exactly 0. Called every iteration once the system is built (and
   /// updated by the subclass) with `step` null, before the solve; then after
   /// each solve with the solved `step`: returning true asks for another solve
   /// (it removed more unknowns), false keeps the step. `state` holds the
   /// current states. Empty: nothing is removed.
-  std::function<bool(cudaStream_t stream, const MinimizerState &state, LinearSystem &system,
-                     dvector<float> &rhs, const dvector<float> *step)>
+  std::function<bool(cudaStream_t stream, const MinimizerState &state,
+                     SystemModifications &modifications, dvector<float> &rhs,
+                     const dvector<float> *step)>
       restrict_system;
   /// Device array of Problem::NumProblems() ints, written: nonzero where a
   /// subproblem stopped at an iteration cap (max_num_iterations, or its own
@@ -414,8 +510,8 @@ struct InnerSolve {
 };
 
 /** @brief Minimize() with the settings of `inner` (AugmentedLagrangianMinimizer, tests). */
-MinimizerSummary InnerMinimize(Minimizer &minimizer, cudaStream_t stream, Problem &problem,
-                               const InnerSolve &inner);
+MinimizerSummary InnerMinimize(UnconstrainedMinimizer &minimizer, cudaStream_t stream,
+                               Problem &problem, const InnerSolve &inner);
 
 /**
  * @brief Whether `stream` is being captured into a CUDA graph (also an
@@ -423,6 +519,18 @@ MinimizerSummary InnerMinimize(Minimizer &minimizer, cudaStream_t stream, Proble
  * any work, and throw instead of running a call that would synchronize.
  */
 bool StreamIsCapturing(cudaStream_t stream);
+
+/**
+ * @brief Checks a Minimize() call before any work: when `stream` is being
+ * captured into a CUDA graph, throws std::invalid_argument (named after
+ * `caller`) if the call would synchronize: a converging solve (`real_time`
+ * false), solver safety checks on (`safety_checks`; they read failures back
+ * after every solve) or a structure that is not set up yet (`set_up` false).
+ * Shared by every minimizer, so all reject the same captures with the same fix.
+ * @return Whether the stream is being captured (the call passed the checks).
+ */
+bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
+                  bool safety_checks, bool set_up);
 
 /**
  * @brief The problem Minimizer::Initialize() set up last (null while none is, or
@@ -443,8 +551,12 @@ struct MinimizerSystem {
   dvector<float> column_scale;                  ///< S of ColumnScaling::HessianDiagonal.
   dvector<float> step;                          ///< The step δ, one entry per free column.
   /// Per free column: nonzero while its subproblem iterates (partitioned
-  /// problems; LinearSystem::SetRowActivity).
+  /// problems; SystemModifications::row_active).
   dvector<int> row_active;
+  /// What the next solve changes in H: the column scale (BuildSystem()), the
+  /// subclass's damping (UpdateSystem), the caller's mask (restrict_system)
+  /// and the active rows; LinearSystem::Factorize() reads it.
+  SystemModifications modifications;
 };
 
 /** @brief Scratch buffers and read-back slots. */
@@ -453,7 +565,7 @@ struct MinimizerScratch {
   dvector<float> d_scalars;              ///< Device scalars: totals and read-back slots.
   PinnedVector<float> h_scalars;         ///< Host mirror of d_scalars.
   dvector<float> d_partials;             ///< Reduction partials.
-  dvector<float *> item_state_pointers;  ///< State pointers in LinearSystem::EvaluationOrder().
+  dvector<float *> item_state_pointers;  ///< State pointers in JacobianLayout::evaluation_order.
   dvector<unsigned int> d_termination_counts;       ///< Subproblems per TerminationReason.
   PinnedVector<unsigned int> h_termination_counts;  ///< Host mirror of d_termination_counts.
 };
@@ -483,15 +595,36 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
  * rhs = -Jᵀr, then S H S z = S b with column scaling. Requires SetUpStructure
  * for the same problem. Internal; tests use it to assemble systems in
  * isolation.
+ *
+ * @param batches Residual batches to evaluate and assemble (`(*batches)[i]`
+ *        for batch i), or nullptr for all. The others are not evaluated (their
+ *        residual and Jacobian slots keep their contents) and contribute
+ *        nothing: SequentialQuadraticMinimizer builds its objective without
+ *        its constraint batches, which it evaluates itself.
  */
 void BuildSystem(cudaStream_t stream, const Problem &problem, const MinimizerState &state,
                  const MinimizerOptions &options, MinimizerSystem &system,
-                 MinimizerScratch &scratch);
-
-}  // namespace internal
+                 MinimizerScratch &scratch, const std::vector<bool> *batches = nullptr);
 
 /**
- * @brief Common base of GaussNewtonMinimizer and LevenbergMarquardtMinimizer.
+ * @brief The number of subproblems per TerminationReason in `reasons` (one int
+ * per subproblem, `n` of them) into `d_counts` (kNumTerminationReasons
+ * unsigned ints on the device, zeroed here). Asynchronous: the minimizers
+ * read the counts back with their final synchronization.
+ */
+void CountTerminationReasons(cudaStream_t stream, const int *reasons, size_t n,
+                             unsigned int *d_counts);
+
+/**
+ * @brief summary.num_problems_by_reason from the host copy of the counts of
+ * CountTerminationReasons(), and summary.termination_reason, the most severe
+ * reason present.
+ */
+void SetTermination(const unsigned int *counts, MinimizerSummary &summary);
+
+/**
+ * @brief The Gauss-Newton loop shared by GaussNewtonMinimizer and
+ * LevenbergMarquardtMinimizer (internal: construct one of them).
  *
  * Minimizes the problem's total cost, ½ Σ ρ(‖r‖²), by repeating:
  *   1. build the linear system H δ = -g at the current states (LinearSystem;
@@ -515,19 +648,12 @@ void BuildSystem(cudaStream_t stream, const Problem &problem, const MinimizerSta
  * Each iteration makes one small read-back to the host (total cost and number
  * of running subproblems), plus one per line-search step.
  *
- * Not instantiable on its own: construct a GaussNewtonMinimizer or a
- * LevenbergMarquardtMinimizer, and use a `Minimizer &` to accept either.
- * A minimizer is bound to no problem; it caches the structure of the last
- * problem it solved (see MinimizerOptions::reuse_structure).
+ * The problems it solves have no constraint batches and no box-bounded
+ * states (AugmentedLagrangianMinimizer and SequentialQuadraticMinimizer solve
+ * those; the augmented Lagrangian runs this loop for its inner solves).
  */
-class Minimizer {
+class UnconstrainedMinimizer : public Minimizer {
  public:
-  virtual ~Minimizer() = default;
-  Minimizer(const Minimizer &) = delete;
-  Minimizer &operator=(const Minimizer &) = delete;
-  Minimizer(Minimizer &&) = delete;
-  Minimizer &operator=(Minimizer &&) = delete;
-
   /**
    * @brief Minimizes the problem's cost, starting from its current states.
    *
@@ -552,7 +678,7 @@ class Minimizer {
    * @throws std::runtime_error if the linear solver fails and the method
    *         cannot recover from it (see RejectsFailedSolves()).
    */
-  MinimizerSummary Minimize(cudaStream_t stream, Problem &problem);
+  MinimizerSummary Minimize(cudaStream_t stream, Problem &problem) override;
 
   /**
    * @brief Sets the problem's structure up without solving: the work a
@@ -576,33 +702,27 @@ class Minimizer {
    *         graph, or the problem's sizes or device are invalid.
    * @throws std::runtime_error if the linear solver rejects the system.
    */
-  void Initialize(cudaStream_t stream, const Problem &problem);
+  void Initialize(cudaStream_t stream, const Problem &problem) override;
 
-  /**
-   * @brief Options the minimizer runs with (for Levenberg-Marquardt the base
-   * options, with max_consecutive_rejected_steps widened by the damping's
-   * escalation room).
-   */
-  const MinimizerOptions &Options() const { return options_; }
+  /** @copydoc Minimizer::SubproblemTerminationReasons */
+  const int *SubproblemTerminationReasons() const override { return partition_.Termination(); }
 
-  /**
-   * @brief Device array of the last Minimize() call's subproblem count of
-   * ints (Problem::NumProblems()): the TerminationReason value of each
-   * subproblem. Valid until the next Minimize() call; NotDetermined entries
-   * after a real-time (fixed-iteration) solve. Use it to find which of many
-   * independent subproblems did not converge.
-   */
-  const int *SubproblemTerminationReasons() const { return partition_.Termination(); }
-
-  /** @brief Number of entries of SubproblemTerminationReasons(). */
-  size_t NumSubproblems() const { return partition_.NumProblems(); }
+  /** @copydoc Minimizer::NumSubproblems */
+  size_t NumSubproblems() const override { return partition_.NumProblems(); }
 
  protected:
   /**
    * @brief For subclasses: stores the options and creates the linear system.
    * @param options Options common to all minimizers.
    */
-  explicit Minimizer(const MinimizerOptions &options);
+  explicit UnconstrainedMinimizer(const MinimizerOptions &options);
+
+  /**
+   * @brief Options the loop runs with (for Levenberg-Marquardt the base
+   * options, with max_consecutive_rejected_steps widened by the damping's
+   * escalation room).
+   */
+  const MinimizerOptions &Options() const { return options_; }
 
  private:
   /**
@@ -610,15 +730,18 @@ class Minimizer {
    *
    * Called once per iteration, after the Gauss-Newton system for the current
    * states has been assembled into `system`. Gauss-Newton leaves it as is;
-   * Levenberg-Marquardt declares its damping (LinearSystem::SetDamping).
+   * Levenberg-Marquardt declares its damping (SystemModifications::damping).
    *
    * @param stream CUDA stream; enqueue only, do not synchronize.
    * @param iteration 0 on the first iteration of this Minimize() call.
-   * @param system The linear system; its damping may be declared.
+   * @param system The assembled linear system (H and its diagonal); read only.
+   * @param modifications The modifications of the coming solve: its column
+   *        scale is set; the subclass may set the damping.
    * @param partition Subproblems, with the outcome of the previous
    *        iteration's steps (ProblemPartition::Outcome); read only.
    */
-  virtual void UpdateSystem(cudaStream_t stream, size_t iteration, LinearSystem &system,
+  virtual void UpdateSystem(cudaStream_t stream, size_t iteration, const LinearSystem &system,
+                            SystemModifications &modifications,
                             const ProblemPartition &partition) = 0;
 
   /**
@@ -654,9 +777,8 @@ class Minimizer {
    */
   virtual bool RejectsFailedSolves() const { return false; }
 
-  friend MinimizerSummary internal::InnerMinimize(Minimizer &minimizer, cudaStream_t stream,
-                                                  Problem &problem,
-                                                  const internal::InnerSolve &inner);
+  friend MinimizerSummary InnerMinimize(UnconstrainedMinimizer &minimizer, cudaStream_t stream,
+                                        Problem &problem, const internal::InnerSolve &inner);
 
   // Implementation state; the behaviour lives in minimizer.cu.
   const MinimizerOptions options_;
@@ -671,4 +793,5 @@ class Minimizer {
   profiler::Domain profiler_domain_{"Minimizer"};
 };
 
+}  // namespace internal
 }  // namespace cunls

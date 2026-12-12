@@ -38,9 +38,9 @@
 #include "cunls/factor/between/se2_between_factor_batch.h"
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/factor/prior/se2_prior_factor_batch.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 #include "tests/utils.h"
@@ -202,7 +202,7 @@ void BatchMatchesIndividualSolves(Kind kind, SparseLinearSolverType solver) {
 class ProblemPartitionTest : public ::testing::TestWithParam<Kind> {};
 
 // Also with BlockSparseCholesky, which skips the panels of the subproblems
-// that stopped iterating (LinearSystem::SetRowActivity): the subproblems start
+// that stopped iterating (SystemModifications::row_active): the subproblems start
 // at different distances, so they finish at different iterations.
 TEST_P(ProblemPartitionTest, BatchMatchesIndividualSolves) {
   for (auto solver :

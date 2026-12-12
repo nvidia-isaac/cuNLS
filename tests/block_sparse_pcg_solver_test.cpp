@@ -43,10 +43,11 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/ba_hessian_vector_product.h"
-#include "cunls/minimizer/bsr_matrix.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/sparse_matrix.h"
+#include "cunls/minimizer/linear_system/bsr_matrix.h"
+#include "cunls/minimizer/linear_system/sparse_matrix.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/vector_state_batch.h"
+#include "tests/solver_matrix.h"
 #include "tests/utils.h"
 
 namespace cunls {
@@ -172,8 +173,8 @@ std::pair<std::vector<float>, int> SolveOnce(const Matrix &m, const std::vector<
   dvector<float> result(n);
   CudaStream stream;
   BlockSparsePCGSolver solver(options);
-  EXPECT_TRUE(solver.Initialize(stream.GetStream(), Problem(), m, rhs, result));
-  EXPECT_TRUE(solver.Solve(stream.GetStream(), m, rhs, result));
+  EXPECT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), m));
+  EXPECT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, m, rhs, result));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
   std::vector<float> x(n);
   result.CopyToHost(x.data(), n);
@@ -292,32 +293,21 @@ BlockSparsePCGOptions BaOptions(int num_bodies, int num_points, bool ba_product)
   return options;
 }
 
-/**
- * Initializes with @p init, solves once with @p m and returns x; *uses_ba
- * reports which H p the solver took.
- */
-template <typename InitMatrix, typename Matrix>
-std::vector<float> SolveAfterInitialize(const InitMatrix &init, const Matrix &m,
-                                        const std::vector<float> &b,
-                                        const BlockSparsePCGOptions &options, bool *uses_ba) {
+/** Solves once and returns x; *uses_ba reports which H p the solver took. */
+template <typename Matrix>
+std::vector<float> SolveWith(const Matrix &m, const std::vector<float> &b,
+                             const BlockSparsePCGOptions &options, bool *uses_ba) {
   dvector<float> rhs(b);
   dvector<float> result(b.size());
   CudaStream stream;
   BlockSparsePCGSolver solver(options);
-  EXPECT_TRUE(solver.Initialize(stream.GetStream(), Problem(), init, rhs, result));
-  EXPECT_TRUE(solver.Solve(stream.GetStream(), m, rhs, result));
+  EXPECT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), m));
+  EXPECT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, m, rhs, result));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
   *uses_ba = solver.UsesBundleAdjustmentProduct();
   std::vector<float> x(b.size());
   result.CopyToHost(x.data(), x.size());
   return x;
-}
-
-/** Solves once and returns x; *uses_ba reports which H p the solver took. */
-template <typename Matrix>
-std::vector<float> SolveWith(const Matrix &m, const std::vector<float> &b,
-                             const BlockSparsePCGOptions &options, bool *uses_ba) {
-  return SolveAfterInitialize(m, m, b, options, uses_ba);
 }
 
 /** Copy of @p s with rows a and a + 3 coupled: no longer a bundle-adjustment pattern. */
@@ -488,9 +478,9 @@ TEST(BlockSparsePCGSolverTest, DerivedLayoutDoesNotOverwriteTheOptions) {
   Problem with_states;
   with_states.AddStateBatch(&states);
   BlockSparsePCGSolver solver(options);
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), with_states, m, rhs, result));  // {n/6, 6}
-  ASSERT_TRUE(solver.Initialize(stream.GetStream(), Problem(), m, rhs, result));    // {n/3, 3}
-  ASSERT_TRUE(solver.Solve(stream.GetStream(), m, rhs, result));
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, with_states, m));  // {n/6, 6}
+  ASSERT_TRUE(test_utils::Analyze(stream.GetStream(), solver, Problem(), m));    // {n/3, 3}
+  ASSERT_TRUE(test_utils::SolveMatrix(stream.GetStream(), solver, m, rhs, result));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
   std::vector<float> x(s.n);
   result.CopyToHost(x.data(), s.n);
@@ -967,56 +957,6 @@ TEST(BlockSparsePCGSolverTest, BundleAdjustmentProductPointsWithoutCameras) {
       EXPECT_EQ(std::memcmp(y_again.data(), y.data(), y.size() * sizeof(float)), 0);
     }
   }
-}
-
-/**
- * Solve with another storage or pattern than Initialize re-checks the
- * matrix: it rebuilds the product when the new matrix fits and falls back
- * to the generic product when it does not.
- */
-TEST(BlockSparsePCGSolverTest, BundleAdjustmentProductPatternChangeAfterInitialize) {
-  if (!BaProductSupported()) GTEST_SKIP() << "needs sm_80 or newer";
-  constexpr int kPoints = 2000;
-  const System s = MakeBundleAdjustmentSystem(kBaBodies, kPoints, 4);
-  const System other = MakeBundleAdjustmentSystem(kBaBodies, kPoints, 4, 23);
-  const System coupled = CoupleRows(s, 6 * kBaBodies + 3 * (kPoints - 2));
-  CSRSparseMatrix csr;
-  CSRSparseMatrix other_csr;
-  CSRSparseMatrix coupled_csr;
-  BSRSparseMatrix bsr;
-  ToCsr(s, csr);
-  ToCsr(other, other_csr);
-  ToCsr(coupled, coupled_csr);
-  ToBsr(s, 3, bsr);
-  std::vector<float> b;
-  test_utils::GenerateRandomVector(s.n, b);
-  BlockSparsePCGOptions ba = BaOptions(kBaBodies, kPoints, true);
-  BlockSparsePCGOptions generic = BaOptions(kBaBodies, kPoints, false);
-  for (auto *options : {&generic, &ba}) {
-    options->relative_tolerance = 0.f;
-    options->absolute_tolerance = 0.f;
-    options->max_iterations = 30;
-  }
-  // The PCG dot products sum in arbitrary order, so solves are compared to 1e-5, not bitwise; a
-  // product with stale tables is off by far more.
-  bool uses_ba = false;
-  const std::vector<float> x_fresh = SolveWith(csr, b, ba, &uses_ba);
-  EXPECT_TRUE(uses_ba);
-  const std::vector<float> x_bsr_then_csr = SolveAfterInitialize(bsr, csr, b, ba, &uses_ba);
-  EXPECT_TRUE(uses_ba);
-  EXPECT_LT(RelativeDistance(x_bsr_then_csr, x_fresh), 1e-5);
-
-  const std::vector<float> x_other_fresh = SolveWith(other_csr, b, ba, &uses_ba);
-  EXPECT_TRUE(uses_ba);
-  const std::vector<float> x_other = SolveAfterInitialize(csr, other_csr, b, ba, &uses_ba);
-  EXPECT_TRUE(uses_ba);
-  EXPECT_LT(RelativeDistance(x_other, x_other_fresh), 1e-5);
-  EXPECT_GT(RelativeDistance(x_other, x_fresh), 1e-2);
-
-  const std::vector<float> x_coupled_generic = SolveWith(coupled_csr, b, generic, &uses_ba);
-  const std::vector<float> x_coupled = SolveAfterInitialize(csr, coupled_csr, b, ba, &uses_ba);
-  EXPECT_FALSE(uses_ba);
-  EXPECT_LT(RelativeDistance(x_coupled, x_coupled_generic), 1e-5);
 }
 
 /**

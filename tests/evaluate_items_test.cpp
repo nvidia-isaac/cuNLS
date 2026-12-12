@@ -39,7 +39,7 @@
 #include "cunls/factor/pnp_factor_batch.h"
 #include "cunls/factor/prior/se3_prior_factor_batch.h"
 #include "cunls/factor/reprojection_factor_batch.h"
-#include "cunls/minimizer/residual_batch.h"
+#include "cunls/minimizer/problem/residual_batch.h"
 #include "cunls/robustifier/cauchy_loss_function_batch.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/se3_state_batch.h"

@@ -250,10 +250,11 @@ column-scaling note in the theory section earlier on this page.
 ``pycunls.MinimizerSummary``
 --------------------------------------------------------------------------------
 
-Returned by ``Minimizer.minimize`` (``GaussNewtonMinimizer`` and
-``LevenbergMarquardtMinimizer``).  All fields are read-only
-properties. Check ``converged()`` first; ``message`` says why the solve stopped
-and what to try (see :doc:`../troubleshooting`).
+Returned by ``minimize`` of every minimizer (``GaussNewtonMinimizer``,
+``LevenbergMarquardtMinimizer``, ``AugmentedLagrangianMinimizer``,
+``SequentialQuadraticMinimizer``, the RANSAC minimizers).  All fields are
+read-only properties. Check ``converged()`` first; ``message`` says why the
+solve stopped and what to try (see :doc:`../troubleshooting`).
 
 **Properties**
 
@@ -263,13 +264,21 @@ and what to try (see :doc:`../troubleshooting`).
   converged, the likely causes and the fix.
 - **num_problems_by_reason** (``list[int]``) — subproblems per reason, indexed
   by ``int(TerminationReason)``; empty for real-time solves.
-- **num_iterations** (``int``) — nonlinear iterations executed (each builds and
-  solves one linear system, including rejected steps in LM).
+- **num_iterations** (``int``) — iterations executed: nonlinear iterations of
+  Gauss-Newton / Levenberg-Marquardt (each builds and solves one linear system,
+  including rejected steps in LM), outer iterations of the augmented
+  Lagrangian, SQP iterations, the RANSAC refinement's iterations.
+- **num_inner_iterations** (``int``) — iterations inside them, summed: the
+  augmented Lagrangian's inner Levenberg-Marquardt iterations, SQP's
+  interior-point iterations; 0 otherwise.
 - **initial_cost** (``float``) — objective value :math:`S(x_0)` before the
-  first iteration.
+  first iteration (with constraint batches: the cost of the other factors).
 - **final_cost** (``float``) — objective value at termination.
+- **max_violation** (``float``) — largest constraint violation over all rows
+  and subproblems; 0 without constraint batches.
 - **iteration_costs** (``list[float]``) — the cost at the start of each
-  iteration (``num_iterations`` entries; element 0 is ``initial_cost``).
+  iteration of Gauss-Newton / Levenberg-Marquardt (``num_iterations``
+  entries; element 0 is ``initial_cost``); empty for the others.
 - **num_free_parameters** (``int``) — free tangent-space parameters.
 - **solve_time_ms** (``float``) — wall time of the call.
 
@@ -353,26 +362,30 @@ parameters for Levenberg-Marquardt.
 ``pycunls.Minimizer``
 --------------------------------------------------------------------------------
 
-Common base of ``GaussNewtonMinimizer`` and ``LevenbergMarquardtMinimizer``.
-Not constructible; use it to accept either minimizer (the inner minimizer of
-``AugmentedLagrangianMinimizer`` is a ``LevenbergMarquardtMinimizer``).  Each iteration builds the
+The interface of every minimizer: ``GaussNewtonMinimizer``,
+``LevenbergMarquardtMinimizer``, ``AugmentedLagrangianMinimizer``,
+``SequentialQuadraticMinimizer`` and the RANSAC minimizers.  Not
+constructible; use it to accept any of them.  A minimizer's options are fixed
+at construction (keep the options object to build another one).
+
+Gauss-Newton and Levenberg-Marquardt share one loop: each iteration builds the
 normal equations :math:`J^T J \,\Delta x = -J^T r` at the current states,
-lets the subclass adjust them (Levenberg-Marquardt adds its damping), solves
-for the step, evaluates the cost at the trial states (with optional line
-search), lets the subclass classify the step, and takes or rejects it.  With a
-problem partition every decision is taken per subproblem.
+the method adjusts them (Levenberg-Marquardt adds its damping), solves for the
+step, evaluates the cost at the trial states (with optional line search),
+classifies the step and takes or rejects it.  With a problem partition every
+decision is taken per subproblem.
 
 **Methods**
 
 - ``minimize(stream: CudaStream, problem: Problem) -> MinimizerSummary`` —
   minimizes the cost starting from the problem's current states.  The state
   memory owned by the state batches inside *problem* is updated **in-place**
-  on the GPU (also when the iteration limit is hit).  A problem with
-  box-bounded states or constraint batches raises ``ValueError``: solve it
-  with ``AugmentedLagrangianMinimizer``.  All GPU work is issued on *stream*, which is
-  synchronized before the call returns.  Returns a
-  :ref:`MinimizerSummary <py-minimizer-summary-label>` with iteration count
-  and cost statistics.
+  on the GPU (also when the iteration limit is hit).  Gauss-Newton and
+  Levenberg-Marquardt raise ``ValueError`` for a problem with box-bounded
+  states or constraint batches: solve it with ``AugmentedLagrangianMinimizer``
+  or ``SequentialQuadraticMinimizer``.  All GPU work is issued on *stream*,
+  which is synchronized before the call returns (except a real-time call).
+  Returns a :ref:`MinimizerSummary <py-minimizer-summary-label>`.
 - ``initialize(stream: CudaStream, problem: Problem) -> None`` — sets the
   problem's structure up without solving: the part of a first ``minimize``
   that synchronizes (Hessian pattern, subproblem maps, the linear solver's
@@ -380,14 +393,11 @@ problem partition every decision is taken per subproblem.
   set up.  Call it before capturing ``minimize`` in a CUDA graph (with
   ``real_time`` and ``reuse_structure``).  Leaves the states unchanged,
   synchronizes *stream*, and raises ``ValueError`` on a stream being captured.
-  ``AugmentedLagrangianMinimizer.initialize`` also sets up its constraint maps.
-
-**Properties**
-
-- ``options`` (``MinimizerOptions``, read-only copy) — the options the
-  minimizer runs with (for Levenberg-Marquardt the base options, with
-  ``max_consecutive_rejected_steps`` widened by the damping's escalation
-  room).
+  The constrained minimizers also set up their constraint maps; RANSAC
+  validates and sizes its buffers.
+- ``subproblem_termination_reasons() -> numpy.ndarray`` — the
+  ``TerminationReason`` value of every subproblem of the last call
+  (``NotDetermined`` for subproblems still iterating after a real-time call).
 
 .. _py-gauss-newton-label:
 
@@ -437,6 +447,38 @@ unchanged.
   are used.
 - **Raises** ``ValueError`` unless ``0 < lambda_min <= lambda_max``.
 
+--------------------------------------------------------------------------------
+``pycunls.SequentialQuadraticMinimizer``
+--------------------------------------------------------------------------------
+
+Sequential quadratic programming for problems with constraint batches and
+bounded states (a :ref:`Minimizer <py-minimizer-label>`, like
+``AugmentedLagrangianMinimizer``). Theory, options and when to choose it:
+:ref:`sqp`.
+
+**Constructor**
+
+.. code-block:: python
+
+   minimizer = pycunls.SequentialQuadraticMinimizer(
+       options=pycunls.SequentialQuadraticMinimizerOptions())
+
+- **options** (``SequentialQuadraticMinimizerOptions``, optional) — the SQP
+  and interior-point settings and ``base_options`` (linear solver, Jacobian
+  mode, budget). **Raises** ``ValueError`` for options out of range, a
+  ``SchurComplement`` linear system or column scaling.
+
+**Methods**
+
+- ``minimize(stream, problem)`` → ``MinimizerSummary``: solves from the
+  problem's states (bounded components clamped first); the states hold the
+  result and every constraint batch's multipliers the solution's.
+- ``initialize(stream, problem)``: the structure setup alone (call it before
+  capturing a real-time ``minimize`` in a CUDA graph).
+- ``subproblem_termination_reasons()`` (numpy int array of
+  ``TerminationReason`` values) and ``subproblem_violations()`` (numpy float
+  array): per subproblem, after the last call.
+
 .. _py-ransac-label:
 
 --------------------------------------------------------------------------------
@@ -483,25 +525,26 @@ and defaults: **hypotheses_per_round** (``int``, 256), **max_rounds**
 (1e-6), **step_accept_threshold** (0.25), **lambda_downscale_threshold**
 (0.75).
 
-**pycunls.RansacSummary** — subclass of :ref:`MinimizerSummary
-<py-minimizer-summary-label>` with read-only **num_rounds**,
-**num_hypotheses**, **num_valid_hypotheses**, **num_inliers**,
-**inlier_ratio**, **best_score**, **refinement_reverted**.
+**pycunls.RansacStatistics** — read-only **num_rounds**, **num_hypotheses**,
+**num_valid_hypotheses**, **num_inliers**, **inlier_ratio**, **best_score**,
+**refinement_reverted** of a RANSAC run (``RansacMinimizer.statistics()``).
 
-**pycunls.RansacMinimizer** — common base of the two RANSAC minimizers below;
-not constructible, use it to accept either.
+**pycunls.RansacMinimizer** — common base of the two RANSAC minimizers below
+(a :ref:`Minimizer <py-minimizer-label>`); not constructible, use it to
+accept either.
 
-- ``minimize(stream: CudaStream, problem: Problem) -> RansacSummary`` — runs
-  RANSAC; the estimate is written into the problem's state batches. Releases
-  the GIL while running (custom Python factors re-acquire it). Invalid
-  configurations raise ``ValueError``.
+- ``minimize(stream: CudaStream, problem: Problem) -> MinimizerSummary`` — runs
+  RANSAC; the estimate is written into the problem's state batches, and the
+  summary describes the final refinement. Releases the GIL while running
+  (custom Python factors re-acquire it). Invalid configurations raise
+  ``ValueError``.
+- ``statistics() -> RansacStatistics`` — rounds, hypotheses, inliers and score
+  of the last ``minimize``.
 - ``inlier_mask(residual_batch_index: int) -> numpy.ndarray`` — host copy
   (``uint8``, 1 = inlier) of the mask of a ``sampled`` batch of the problem
   passed to the last ``minimize``, one entry per factor as that batch had in
   that run. Raises ``RuntimeError`` for an out-of-range index, an
   ``always_on`` batch, or before any run.
-- ``options`` (``RansacMinimizerOptions``, read-only copy) — the options
-  common to all RANSAC minimizers, as constructed.
 
 **pycunls.RansacGaussNewtonMinimizer(options=RansacMinimizerOptions())** — a
 ``RansacMinimizer`` whose hypotheses and refinement take Gauss-Newton steps.
@@ -525,7 +568,8 @@ Levenberg-Marquardt steps, each hypothesis with its own damping.
    ransac = pycunls.RansacLevenbergMarquardtMinimizer(opts)
    summary = ransac.minimize(stream, problem)   # problem built as usual
    mask = ransac.inlier_mask(0)        # numpy uint8, 1 = inlier
-   print(summary.num_inliers, summary.inlier_ratio)
+   stats = ransac.statistics()
+   print(summary.termination_reason, stats.num_inliers, stats.inlier_ratio)
 
 .. _py-problem-label:
 
@@ -722,8 +766,9 @@ Structures
 :code:`MinimizerSummary`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Returned by :cpp:func:`Minimizer::Minimize`. Holds why the solve stopped and
-its statistics. Costs are totals over all subproblems.
+Returned by :cpp:func:`Minimizer::Minimize` of every minimizer. Holds why the
+solve stopped and its statistics. Costs are totals over all subproblems (with
+constraint batches: the objective, the cost of the other factors).
 
 - **termination_reason** [out]: :code:`TerminationReason` — why the solve
   stopped; with a partition the most severe (highest) reason of any
@@ -732,12 +777,19 @@ its statistics. Costs are totals over all subproblems.
   enumerator value; empty in real time).
 - **message** [out]: the reason and, when not converged, the likely causes and
   the fix.
-- **num_iterations** [out]: Iterations performed (each builds and solves one
-  linear system, including the last one that converged).
+- **num_iterations** [out]: Iterations performed: Gauss-Newton /
+  Levenberg-Marquardt iterations (each builds and solves one linear system),
+  augmented Lagrangian outer iterations, SQP iterations, the RANSAC
+  refinement's iterations.
+- **num_inner_iterations** [out]: iterations inside them, summed (the
+  augmented Lagrangian's inner LM iterations, SQP's interior-point
+  iterations); 0 otherwise.
 - **initial_cost** [out]: Cost of the states passed in.
 - **final_cost** [out]: Cost of the states written back to the problem.
-- **iteration_costs** [out]: Cost at the start of each iteration (for plotting
-  or debugging).
+- **max_violation** [out]: largest constraint violation over all rows and
+  subproblems; 0 without constraint batches.
+- **iteration_costs** [out]: Cost at the start of each Gauss-Newton /
+  Levenberg-Marquardt iteration (for plotting or debugging); empty otherwise.
 - **num_free_parameters** [out]: free tangent-space parameters.
 - **solve_time_ms** [out]: wall time of the call.
 - **Converged()**: true when every subproblem stopped at a convergence
@@ -747,8 +799,9 @@ its statistics. Costs are totals over all subproblems.
 :code:`NoFreeStates`, :code:`CostTolerance`, :code:`StateTolerance`,
 :code:`RelativeReductionTolerance`, :code:`NoCostDecrease` (the convergence
 reasons), :code:`MaxIterations`, :code:`MaxRejectedSteps`,
-:code:`NonFiniteStep`, :code:`NonFiniteCost`; :code:`ToString(reason)` names
-one. :code:`Minimizer::SubproblemTerminationReasons()` is a device array with
+:code:`Infeasible` (constrained minimizers: the violation no longer
+decreases), :code:`NonFiniteStep`, :code:`NonFiniteCost`;
+:code:`ToString(reason)` names one. :code:`Minimizer::SubproblemTerminationReasons()` is a device array with
 the reason of every subproblem of the last call. See :doc:`../troubleshooting`.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -834,7 +887,7 @@ criterion is applied per subproblem.
 :code:`JacobianMode` / :code:`NumericDiffOptions`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Header: :code:`cunls/minimizer/jacobian_mode.h`. Selects, per factor batch,
+Header: :code:`cunls/minimizer/problem/jacobian_mode.h`. Selects, per factor batch,
 whether its Jacobian comes from the factor's own hand-derived
 :cpp:func:`FactorBatch::Evaluate` output, or from cuNLS differentiating the
 factor's residual numerically. See :doc:`../numeric_jacobians` for a full
@@ -902,7 +955,7 @@ constructing a :code:`LevenbergMarquardtMinimizer`.
 RANSAC structures
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Header: :code:`cunls/minimizer/ransac_minimizer.h` (included by
+Header: :code:`cunls/minimizer/ransac/ransac_minimizer.h` (included by
 :code:`cunls/cunls.h`). See :doc:`../ransac` for how each option is used.
 
 **kMaxRansacTangentDim** — ``constexpr int kMaxRansacTangentDim = 64``. The
@@ -1002,11 +1055,12 @@ damping :math:`\lambda`:
 - **lambda_downscale_threshold** [in]: Decrease damping if actual / predicted
   reduction exceeds this. Default: 0.75.
 
-:code:`RansacSummary` — result of a RANSAC run; extends
-:code:`MinimizerSummary` (whose **num_iterations** and **iteration_costs**
-describe the final refinement, **initial_cost** is over all factors at the
-initial guess and **final_cost** is the refined cost over the inliers and the
-``kAlwaysOn`` factors):
+:code:`RansacStatistics` — rounds, hypotheses and inliers of a RANSAC run
+(:code:`RansacMinimizer::Statistics()`). The run's :code:`MinimizerSummary`
+describes the final refinement: **num_iterations** and **iteration_costs** are
+the refinement's, **initial_cost** is over all factors at the initial guess and
+**final_cost** is the refined cost over the inliers and the ``kAlwaysOn``
+factors.
 
 - **num_rounds** [out]: Rounds executed.
 - **num_hypotheses** [out]: Hypotheses generated across all rounds.
@@ -1029,22 +1083,25 @@ Class APIs
 :code:`Minimizer`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Purpose:** Common base of :code:`GaussNewtonMinimizer` and
-:code:`LevenbergMarquardtMinimizer` (header :code:`cunls/minimizer/minimizer.h`).
-Holds everything the two share: the iteration, the linear system, line
-search, structure reuse and the per-subproblem bookkeeping. Not
-instantiable on its own; use a :code:`Minimizer&` to accept either. Each
-iteration:
+**Purpose:** The interface of every minimizer (header
+:code:`cunls/minimizer/minimizer.h`): :code:`GaussNewtonMinimizer`,
+:code:`LevenbergMarquardtMinimizer`, :code:`AugmentedLagrangianMinimizer`,
+:code:`SequentialQuadraticMinimizer` and the RANSAC minimizers. Use a
+:code:`Minimizer&` to accept any of them. A minimizer is constructed with its
+options (fixed for its lifetime), is bound to no problem and caches the
+structure of the last problem it solved.
+
+Gauss-Newton and Levenberg-Marquardt share one loop (the internal
+:code:`internal::UnconstrainedMinimizer`). Each iteration:
 
 1. builds the normal equations :math:`H \Delta x = -g` at the current states
    (with column scaling),
-2. lets the subclass update them (``UpdateSystem``: Levenberg-Marquardt adds
+2. lets the method update them (Levenberg-Marquardt adds
    :math:`\lambda_p \operatorname{diag}(H)` per subproblem :math:`p`),
 3. solves for the step,
 4. evaluates the cost at the trial states, shortening the step by line search
    if enabled,
-5. lets the subclass classify each subproblem's step (``ClassifySteps``:
-   reject, converged),
+5. lets the method classify each subproblem's step (reject, converged),
 6. takes or rejects each step and stops each subproblem that converged or hit
    the rejection cap.
 
@@ -1056,18 +1113,20 @@ number of running subproblems), plus one per line-search step.
 
 .. cpp:function:: MinimizerSummary Minimizer::Minimize(cudaStream_t stream, Problem& problem)
 
-  Minimizes the problem's cost, starting from its current states.
+  Minimizes the problem from its current states (subject to its constraint
+  batches and bounds for the constrained minimizers).
 
   :param ``stream``: [in] CUDA stream for all device work; synchronized before
-    the call returns.
+    the call returns, except in real time.
   :param ``problem``: [in,out] Problem (factor graph + state batches); its
     states are updated in place, also when the iteration limit is hit.
-  :returns: [out] :cpp:class:`MinimizerSummary` with iteration count and cost statistics.
+  :returns: [out] :cpp:class:`MinimizerSummary`.
 
-  Throws ``std::invalid_argument`` if the problem has constraint factor batches
-  or box-bounded states (solve those with :code:`AugmentedLagrangianMinimizer`)
-  or invalid sizes,
-  connectivity or partition; ``std::runtime_error`` if the linear solver fails.
+  Throws ``std::invalid_argument`` for a problem the method does not solve
+  (Gauss-Newton and Levenberg-Marquardt: constraint factor batches or
+  box-bounded states; solve those with :code:`AugmentedLagrangianMinimizer` or
+  :code:`SequentialQuadraticMinimizer`) or invalid sizes, connectivity or
+  partition; ``std::runtime_error`` if the linear solver fails.
 
   **Note:** A minimizer instance retains working buffers (normal-equation matrix,
   RHS, and internal state snapshots) across calls; when the problem size is
@@ -1082,22 +1141,23 @@ number of running subproblems), plus one per line-search step.
   the same setup itself when the structure is not set up, so this call is
   optional; make it before capturing ``Minimize`` in a CUDA graph (with
   ``real_time`` and ``reuse_structure``), or to keep the setup out of the first
-  solve.  Assembles the system once at the current states and leaves them
-  unchanged; synchronizes *stream*.
-  ``AugmentedLagrangianMinimizer::Initialize`` does the same for the
-  augmented Lagrangian (constraint maps, bounded columns, its inner solver).
+  solve.  Leaves the states unchanged; synchronizes *stream*.  The
+  constrained minimizers also set up their constraint maps and bounded
+  columns; RANSAC validates and sizes its buffers (it has no structure
+  reuse).  Throws ``std::invalid_argument`` if *stream* is being captured or
+  the problem's sizes or device are invalid; ``std::runtime_error`` if the
+  linear solver rejects the system.
 
-  Accepts constraint batches and box-bounded states (the augmented
-  Lagrangian sets its inner solver up with it); ``Minimize`` rejects those for
-  Gauss-Newton and Levenberg-Marquardt.  Throws ``std::invalid_argument`` if
-  *stream* is being captured or the problem's sizes or device are invalid;
-  ``std::runtime_error`` if the linear solver rejects the system.
+.. cpp:function:: const int* Minimizer::SubproblemTerminationReasons() const
 
-.. cpp:function:: const MinimizerOptions& Minimizer::Options() const
+  :returns: [out] Device array of :code:`NumSubproblems()` ints: the
+    :code:`TerminationReason` of every subproblem of the last call
+    (:code:`NotDetermined` for subproblems still iterating after a real-time
+    call).
 
-  :returns: [out] The options the minimizer runs with (for Levenberg-Marquardt
-    the base options, with ``max_consecutive_rejected_steps`` widened by the
-    damping's escalation room).
+.. cpp:function:: size_t Minimizer::NumSubproblems() const
+
+  :returns: [out] The subproblems of the last call (1 for RANSAC).
 
 .. _gauss-newton-minimizer-ctor-label:
 
@@ -1143,6 +1203,39 @@ More robust than Gauss-Newton when the initial guess is far from the solution.
 
   Throws ``std::invalid_argument`` unless ``0 < lambda_min <= lambda_max``.
 
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+:code:`SequentialQuadraticMinimizer`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Purpose:** Sequential quadratic programming over the constraint batches
+(:code:`ConstraintFactorBatchBase`, read through :code:`EvaluateConstraint`)
+and the box bounds of the states: per iteration a batched interior-point QP
+on the problem's own :code:`LinearSystem` (the constraint rows as its
+constraint term, see :ref:`linear-system-working-matrix`; one factorization
+for the predictor and the corrector), an :math:`\ell_1` merit line search and per-subproblem
+control on the device (header
+:code:`cunls/minimizer/constrained/sequential_quadratic_minimizer.h`). See :ref:`sqp`.
+
+.. cpp:function:: explicit SequentialQuadraticMinimizer(const SequentialQuadraticMinimizerOptions& options = SequentialQuadraticMinimizerOptions())
+
+  Throws ``std::invalid_argument`` for options out of range, a
+  ``SchurComplement`` linear system or column scaling.
+
+.. cpp:function:: MinimizerSummary Minimize(cudaStream_t stream, Problem& problem)
+
+  Solves from the problem's states; synchronizes unless
+  ``base_options.real_time``. Throws ``std::invalid_argument`` for a
+  constraint batch with a robust loss or a capture that would synchronize.
+
+.. cpp:function:: void Initialize(cudaStream_t stream, const Problem& problem)
+
+  The structure setup of a first :code:`Minimize` (before a CUDA-graph capture).
+
+.. cpp:function:: const float* SubproblemViolations() const
+
+  Device array: the largest violation of every subproblem in the last call
+  (its outcome: :code:`SubproblemTerminationReasons()`).
+
 .. _ransac-classes-label:
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1150,8 +1243,9 @@ More robust than Gauss-Newton when the initial guess is far from the solution.
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 **Purpose:** RANSAC over an ordinary :cpp:class:`Problem`.
-:code:`RansacMinimizer` is the common base (not instantiable; use a
-:code:`RansacMinimizer&` to accept either); :code:`RansacGaussNewtonMinimizer`
+:code:`RansacMinimizer` is the common base, a :code:`Minimizer` (not
+instantiable; use a :code:`RansacMinimizer&` or :code:`Minimizer&` to accept
+either); :code:`RansacGaussNewtonMinimizer`
 and :code:`RansacLevenbergMarquardtMinimizer` decide how a hypothesis
 iterates. Minimal samples of
 ``kSampled`` factors are turned into hypotheses by a few GN (or LM) iterations
@@ -1180,7 +1274,7 @@ parameter of :cpp:func:`StateBatch::Plus`; all built-in batches do, and
     identical to :code:`RansacGaussNewtonMinimizer`.
   :returns: [out] Constructor has no return value.
 
-.. cpp:function:: RansacSummary RansacMinimizer::Minimize(cudaStream_t stream, Problem& problem)
+.. cpp:function:: MinimizerSummary RansacMinimizer::Minimize(cudaStream_t stream, Problem& problem)
 
   Runs RANSAC and writes the refined estimate into the problem's state batches.
 
@@ -1188,7 +1282,8 @@ parameter of :cpp:func:`StateBatch::Plus`; all built-in batches do, and
     few times (once per round and at the end) to read statistics.
   :param ``problem``: [in,out] The problem; its current state values are the
     initial guess for every hypothesis and receive the result.
-  :returns: [out] :code:`RansacSummary`.
+  :returns: [out] The :code:`MinimizerSummary` of the final refinement; rounds,
+    hypotheses and inliers in :cpp:func:`RansacMinimizer::Statistics`.
 
   Throws ``std::invalid_argument`` (with a message saying what to change) for
   an unsupported configuration: free tangent dimension :math:`D > 64` or
@@ -1219,9 +1314,10 @@ parameter of :cpp:func:`StateBatch::Plus`; all built-in batches do, and
     the factor count the batch had in the last :cpp:func:`Minimize`; ``0``
     whenever ``InlierMask`` returns ``nullptr``.
 
-.. cpp:function:: const RansacMinimizerOptions& RansacMinimizer::Options() const
+.. cpp:function:: const RansacStatistics& RansacMinimizer::Statistics() const
 
-  :returns: [out] The options common to all RANSAC minimizers, as constructed.
+  :returns: [out] Rounds, hypotheses, inliers and score of the last
+    :cpp:func:`Minimize`.
 
 **Example**
 
@@ -1231,7 +1327,8 @@ parameter of :cpp:func:`StateBatch::Plus`; all built-in batches do, and
    // One entry per residual batch, in the order they were added.
    options.base_options.factor_batches = {{cunls::RansacRole::kSampled, 0.01f}};
    cunls::RansacLevenbergMarquardtMinimizer ransac(options);
-   cunls::RansacSummary summary = ransac.Minimize(stream, problem);
+   cunls::MinimizerSummary summary = ransac.Minimize(stream, problem);
+   const cunls::RansacStatistics& stats = ransac.Statistics();  // rounds, inliers
    const uint8_t* inliers = ransac.InlierMask(0);  // device, one byte per factor
 
 .. _problem-add-factor-label:
@@ -1472,14 +1569,14 @@ Hessian assembly
 The normal equations are assembled directly from the per-factor Jacobian blocks
 that each factor batch writes; no global sparse Jacobian is ever materialized.
 
-:code:`HessianStructureBuilder` (``cunls/minimizer/hessian_structure.h``) derives
+:code:`HessianStructureBuilder` (``cunls/minimizer/linear_system/hessian_structure.h``) derives
 the sparsity pattern from factor-graph connectivity on the GPU: it resolves each
 factor's state pointers to global columns, packs every candidate block pair into
 a 64-bit key, then sorts and segments. It also returns, for each
 ``(factor, block_a, block_b)`` slot, the row-relative offset at which that tile
 starts — the map the assembler scatters through.
 
-:code:`BlockHessianAssembler` (``cunls/minimizer/block_hessian_assembler.h``)
+:code:`BlockHessianAssembler` (``cunls/minimizer/linear_system/block_hessian_assembler.h``)
 runs one kernel per residual batch, one warp per factor. Each warp stages
 :math:`J_f` and :math:`r_f` in shared memory, forms
 :math:`H_f = J_f^T J_f` and :math:`b_f = -J_f^T r_f`, and scatter-adds both into
@@ -1494,15 +1591,15 @@ column index per dense tile instead of one per scalar entry. That is bandwidth
 the iterative solver's SpMV no longer has to move.
 
 Both the Hessian and the working left-hand side are owned by
-:code:`NormalEquations` (``cunls/minimizer/normal_equations.h``), which is the
+:code:`NormalEquations` (``cunls/minimizer/linear_system/normal_equations.h``), which is the
 only place either layout is named; the minimizers work in terms of "the Hessian"
 and "the left-hand side" and never branch on storage.
 
 The layout is chosen automatically, with no user-facing switch. Block storage
 requires a tile edge dividing every state's tangent dimension (the gcd of
 the tangent sizes; see :code:`ChooseHessianBlockSize` in
-``cunls/minimizer/bsr_matrix.h``) **and** a solver that reports
-:code:`SparseLinearSolver::SupportsBlockStorage`. When either does not hold —
+``cunls/minimizer/linear_system/bsr_matrix.h``) **and** a solver that reports
+:code:`SparseLinearSolver::AcceptsBlockPattern`. When either does not hold —
 a gcd of one, or a backend such as cuDSS that needs CSR anyway — the minimizer
 falls back to scalar CSR with no behavioural change. No conversion is ever
 performed on the solver path; the fallback is assembled natively in CSR.
