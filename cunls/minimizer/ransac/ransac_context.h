@@ -36,7 +36,8 @@
 namespace cunls {
 
 struct RansacMinimizerOptions;
-struct RansacSummary;
+struct MinimizerSummary;
+struct RansacStatistics;
 
 namespace ransac_internal {
 
@@ -68,10 +69,17 @@ struct RansacContext {
   bool has_run = false;                     ///< A run completed (the inlier masks are valid).
 };
 
-/** @brief One RANSAC minimization (see RansacMinimizer::Minimize). */
-RansacSummary RunRansac(cudaStream_t stream, Problem &problem,
-                        const RansacMinimizerOptions &options, const SolverSettings &settings,
-                        RansacContext &context);
+/**
+ * @brief One RANSAC minimization (see RansacMinimizer::Minimize): the summary of
+ * the call, and its RANSAC statistics into `statistics`.
+ */
+MinimizerSummary RunRansac(cudaStream_t stream, Problem &problem,
+                           const RansacMinimizerOptions &options, const SolverSettings &settings,
+                           RansacContext &context, RansacStatistics &statistics);
+
+/** @brief Step 1 of RunRansac (validation, layout, buffers): RansacMinimizer::Initialize. */
+void Prepare(cudaStream_t stream, const Problem &problem, const RansacMinimizerOptions &options,
+             RansacContext &context);
 
 /** @brief See RansacMinimizer::InlierMask. */
 const uint8_t *InlierMask(const RansacContext &context, size_t residual_batch_index);

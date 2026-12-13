@@ -65,3 +65,8 @@ add_cunls_example(
   ransac_pnp_example
   "${CMAKE_CURRENT_SOURCE_DIR}/ransac_pnp/main.cpp"
 )
+
+add_cunls_example(
+  constrained_trajectory_example
+  "${CMAKE_CURRENT_SOURCE_DIR}/constrained_trajectory/main.cpp"
+)

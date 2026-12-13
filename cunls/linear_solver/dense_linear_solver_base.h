@@ -48,103 +48,70 @@ namespace cunls {
  * Hessian and therefore symmetric, so the two layouts coincide.  Do not reuse
  * this class for a non-symmetric operator without transposing.
  *
- * Subclasses supply two things: workspace sizing and the factorize-and-solve
- * body.  Dimension validation, the dense scatter and the layout dispatch all
- * live here.
+ * Subclasses supply workspace sizing, the factorization (in place, in the
+ * dense matrix) and the solve with those factors. The dense entry map and the
+ * layout dispatch live here.
  */
 class DenseLinearSolverBase : public SparseLinearSolver {
  public:
+  /** @brief `safety_checks`: see SparseLinearSolverConfig::safety_checks. */
+  explicit DenseLinearSolverBase(bool safety_checks) : safety_checks_(safety_checks) {}
+
   /**
-   * @copydoc SparseLinearSolver::SupportsBlockStorage
-   *
-   * Always true: the sparse layout does not survive the scatter into the dense
-   * buffer, so there is nothing for either layout to be better at.
+   * @brief Always true: the sparse layout does not survive the scatter into
+   * the dense matrix, so there is nothing for either layout to be better at.
    */
-  bool SupportsBlockStorage() const final { return true; }
+  bool AcceptsBlockPattern() const final { return true; }
 
-  /** @copydoc SparseLinearSolver::Initialize */
-  bool Initialize(cudaStream_t stream, const Problem &problem, const CSRSparseMatrix &spd_matrix,
-                  const dvector<float> &rhs, dvector<float> &result) final;
-
-  /** @copydoc SparseLinearSolver::Initialize */
-  bool Initialize(cudaStream_t stream, const Problem &problem, const BSRSparseMatrix &spd_matrix,
-                  const dvector<float> &rhs, dvector<float> &result) final;
-
-  /** @copydoc SparseLinearSolver::DisableSafetyChecks */
-  void DisableSafetyChecks() final { safety_checks_enabled_ = false; }
+  /** @brief The dense entry map of the pattern (CSR or BSR) and the buffers for n rows. */
+  bool Analyze(cudaStream_t stream, const Problem &problem, const SparsityPattern &pattern) final;
 
   /**
-   * @brief The dense row-major n x n matrix; the entry map sends value
+   * @brief The dense row-major n x n matrix, zeroed; the entry map sends value
    * (row, col) of the pattern to element row * n + col (64-bit beyond 2^31
    * elements).
    */
-  SolverMatrixStorage MatrixStorage() final;
+  SolverMatrixStorage MatrixStorage(cudaStream_t stream) final;
 
-  /** @brief Zeroes the dense matrix (the entries outside the pattern stay 0). */
-  void ClearMatrixStorage(cudaStream_t stream) final;
+  /** @brief Factors the dense matrix in place (Factor()). `row_active` is not used. */
+  bool Factorize(cudaStream_t stream, const int *row_active) final;
 
-  /** @brief Factorizes the dense matrix in MatrixStorage() and solves against it. */
-  bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                         dvector<float> &result) final;
+  /** @brief SolveWithFactors() with the factors of the last Factorize(). */
+  bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) final;
 
  protected:
   /**
    * @brief Allocates the backend's working buffers for an `n x n` system.
-   *
-   * Called from Initialize.  Implementations should resize only when the
-   * requested size differs, so repeated calls at a fixed `n` are free.
-   * @ref dense_matrix_ is sized by this class before the call, so subclasses
-   * only need their own buffers.
-   *
-   * @param stream CUDA stream, for backends that query a library workspace size.
-   * @param n Number of rows (and columns) of the dense system.
+   * Called from Analyze(); resize only when `n` changes. @ref dense_matrix_ is
+   * sized by this class.
    */
   virtual void EnsureBuffersSize(cudaStream_t stream, size_t n) = 0;
 
   /**
-   * @brief Factorizes @ref dense_matrix_ and solves against it.
-   *
-   * Called with @ref dense_matrix_ already populated with the full symmetric
-   * matrix in row-major order and all buffers sized for `n`.
-   *
-   * @param stream CUDA stream for asynchronous GPU operations.
-   * @param n Matrix dimension; guaranteed positive.
-   * @param rhs Right-hand side `b`.
-   * @param result Output vector `x`, caller-allocated.
-   * @return true on success, false on a detected numerical failure.
+   * @brief Factors @ref dense_matrix_ (the full symmetric matrix, row-major,
+   * n >= 1) in place.
+   * @return false on a detected numerical failure (with safety checks).
    */
-  virtual bool FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
-                                 dvector<float> &result) = 0;
+  virtual bool Factor(cudaStream_t stream, int n) = 0;
 
-  /**
-   * @brief Dense row-major copy of the coefficient matrix; `n * n` floats.
-   * FactorizeAndSolve may overwrite it with the factors (it is rewritten before
-   * every solve).
-   */
+  /** @brief x = A⁻¹ b with the factors Factor() left in @ref dense_matrix_. */
+  virtual bool SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                                dvector<float> &x) = 0;
+
+  /** @brief Dense row-major matrix, `n * n` floats; Factor() overwrites it with the factors. */
   dvector<float> dense_matrix_;
-
-  /** @brief Whether to run post-factorization numerical checks. */
-  bool safety_checks_enabled_ = true;
-
-  /** @brief Per pattern value: its element of dense_matrix_ (Initialize()). */
+  /** @brief See SparseLinearSolverConfig::safety_checks. */
+  bool safety_checks_ = true;
+  /** @brief Rows of the system (Analyze()). */
+  size_t num_rows_ = 0;
+  /// The last Factorize() detected a failure (safety checks): Solve() writes NaN and fails.
+  bool factor_failed_ = false;
+  /** @brief Per pattern value: its element of dense_matrix_ (Analyze()). */
   dvector<int> entry_slot_;
   /** @brief The same as 64-bit indices, when n * n exceeds 2^31 (wide_slots_). */
   dvector<int64_t> entry_slot64_;
   /** @brief entry_slot64_ (not entry_slot_) is in use. */
   bool wide_slots_ = false;
-
- private:
-  /**
-   * @brief Common Initialize body: validate, size buffers.
-   *
-   * @param stream CUDA stream for asynchronous GPU operations.
-   * @param num_rows Scalar row count of the coefficient matrix.
-   * @param rhs Right-hand side, checked against @p num_rows.
-   * @param result Output vector, checked against @p num_rows.
-   * @return true on success, false on dimension mismatch.
-   */
-  bool InitializeCommon(cudaStream_t stream, size_t num_rows, const dvector<float> &rhs,
-                        const dvector<float> &result);
 };
 
 }  // namespace cunls

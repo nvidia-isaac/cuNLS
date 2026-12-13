@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "cunls/common/types.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 namespace cunls {
 

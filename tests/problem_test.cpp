@@ -20,7 +20,7 @@
  * configurations.
  */
 
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
 
 #include <gtest/gtest.h>
 

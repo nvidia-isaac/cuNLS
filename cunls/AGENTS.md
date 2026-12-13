@@ -28,5 +28,5 @@ This directory contains all core library modules and the public umbrella header
 
 `factor/state` -> `minimizer` -> `linear_solver`/`math` + `common`. Two exceptions:
 `SparseLinearSolver::Initialize` takes the `Problem` (to derive the block layout or
-the stages), so `linear_solver` includes `minimizer/problem.h`; the PCG solver multiplies
-with the minimizer's BSR product (`minimizer/bsr_matrix.h`, one implementation for both).
+the stages), so `linear_solver` includes `minimizer/problem/problem.h`; the PCG solver multiplies
+with the minimizer's BSR product (`minimizer/linear_system/bsr_matrix.h`, one implementation for both).

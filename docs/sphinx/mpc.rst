@@ -6,7 +6,11 @@ Model Predictive Control
 the dynamics factors (:doc:`dynamics`), the existing cost factors and the
 constraints (:doc:`constraints`), and runs them in closed loop. It is a thin
 builder: everything it creates is an ordinary ``pycunls.Problem`` solved
-by ``pycunls.AugmentedLagrangianMinimizer``, so any factor can be added
+by ``pycunls.AugmentedLagrangianMinimizer`` (``Horizon.build(method="al")``,
+the default) or ``pycunls.SequentialQuadraticMinimizer``
+(``Horizon.build(method="sqp")``: the dynamics and limits hold to the
+constraint tolerance without a penalty cap; ``real_time=(iterations,
+qp_iterations)`` then sets its per-step budget), so any factor can be added
 to it.
 
 ===============================================================================
@@ -76,13 +80,14 @@ Constraints
    ``disk_obstacles(obstacles, margin)`` (inequality; disks for SE(2) models,
    spheres for SE(3)) go through the augmented Lagrangian loop.
 
-``build(options=None, real_time=None)``
+``build(options=None, real_time=None, method="al")``
 assembles the problem. It declares the stages of the states (x_k and u_k in
 stage k, ``pycunls.Problem.set_state_stages``), so the default options select
-the block-tridiagonal linear solver for the inner Levenberg-Marquardt solves
-(``SparseLinearSolverType.BlockTridiagonal``: the Riccati recursion, one warp
-per trajectory). They also enable the warm start and the reuse of the problem
-structure across steps and cap the penalty at ``mpc.MAX_PENALTY``.
+the block-tridiagonal linear solver (``SparseLinearSolverType.BlockTridiagonal``:
+the Riccati recursion, one warp per trajectory) for the inner
+Levenberg-Marquardt solves (``"al"``) or the QPs (``"sqp"``). They also reuse
+the problem structure across steps; with ``"al"`` they enable the warm start
+and cap the penalty at ``mpc.MAX_PENALTY``.
 
 ===============================================================================
 Real-time mode
@@ -103,21 +108,28 @@ horizon, 0.6 ms for a quadrotor (40 steps) and 2.3 ms for 1024 quadrupeds
 (20 steps); the closed-loop tests track as well as with converged steps.
 
 The underlying options are ``base_options.real_time`` and
-``base_options.reuse_structure`` of ``pycunls.AugmentedLagrangianMinimizerOptions``,
-and the solver's ``options`` property (assigning keeps the warm-start state).
+``base_options.reuse_structure`` of ``pycunls.AugmentedLagrangianMinimizerOptions``.
+``build`` creates the real-time minimizer at once (an invalid budget fails
+there); after the first solve it is initialized and takes over, adopting the
+multipliers, penalties and violation history the constraint batches hold
+(``warm_start``). With ``method="sqp"``, ``real_time=(iterations,
+qp_iterations)`` fixes the SQP and interior-point iterations of every later
+step (``base_options.real_time`` of
+``pycunls.SequentialQuadraticMinimizerOptions``); the solution carries forward. A first solve that does not converge raises a warning. The
+controller keeps its own copy of the options.
 
 ===============================================================================
 Controller
 ===============================================================================
 
 ``Controller.step(stream, pose=..., **vectors)`` shifts the previous solution
-one step (states, controls and the constraint multipliers; the last step
-repeats), writes the measured state into the first state of every trajectory,
+one step (states, controls and the constraint multipliers, penalties and
+violation history; the last step repeats), writes the measured state into the first state of every trajectory,
 solves, and returns the first controls ``[B, nu]`` (a ``wp.array``;
 ``.numpy()`` reads it). The first call fills the
 whole horizon with the measured state ("stay where you are"). ``solve``,
 ``shift`` and ``set_initial_state`` are the individual parts; ``summary`` is
-the last ``AugmentedLagrangianMinimizerSummary``. ``solve`` orders itself
+the last ``MinimizerSummary``. ``solve`` orders itself
 with Warp's current stream both ways (after the writes queued there, and
 before the work queued there later), so the parts can be called in any order
 and on any streams without synchronizing.

@@ -20,8 +20,8 @@
 #include <algorithm>
 
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/ransac_minimizer.h"
-#include "cunls/minimizer/residual_batch.h"
+#include "cunls/minimizer/problem/residual_batch.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 
 namespace cunls {
 namespace ransac_internal {

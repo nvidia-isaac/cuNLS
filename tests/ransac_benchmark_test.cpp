@@ -48,10 +48,10 @@
 #include "cunls/common/helper.h"
 #include "cunls/factor/between/se3_between_factor_batch.h"
 #include "cunls/factor/pnp_factor_batch.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/robustifier/cauchy_loss_function_batch.h"
 #include "cunls/robustifier/huber_loss_function_batch.h"
 #include "cunls/state/se3_state_batch.h"
@@ -231,7 +231,7 @@ struct Runner {
   Method method;
   std::unique_ptr<Minimizer> regular;
   std::unique_ptr<RansacMinimizer> ransac;
-  RansacSummary last;
+  RansacStatistics last;  ///< Of the last RANSAC run.
 
   Runner(Method m, int cameras, size_t hypotheses = 256, size_t max_rounds = 8,
          SparseLinearSolverType solver = SparseLinearSolverType::DenseLDLT)
@@ -259,7 +259,8 @@ struct Runner {
 
   void Run(cudaStream_t stream, Problem &problem) {
     if (ransac) {
-      last = ransac->Minimize(stream, problem);
+      ransac->Minimize(stream, problem);
+      last = ransac->Statistics();
     } else {
       regular->Minimize(stream, problem);
     }

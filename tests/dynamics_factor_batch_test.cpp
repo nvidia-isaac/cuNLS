@@ -41,9 +41,9 @@
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/factor/prior/se2_prior_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
-#include "cunls/minimizer/gauss_newton_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/gauss_newton_minimizer.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 #include "evaluate_items_check.h"
@@ -328,7 +328,7 @@ TEST(SE2DifferentialDriveFactorBatch, ReachesGoalWithAugmentedLagrangianMinimize
   al.base_options.sparse_linear_solver_type = SparseLinearSolverType::DenseLDLT;
   al.base_options.max_num_iterations = 100;
   const auto summary = AugmentedLagrangianMinimizer(al).Minimize(stream.GetStream(), problem);
-  EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
+  EXPECT_TRUE(summary.Converged());
   EXPECT_LE(summary.max_violation, 1e-4f);
 
   // Rolling the solved wheel speeds out through the reference model reaches the goal.

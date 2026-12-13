@@ -1,29 +1,32 @@
 add_library(cunls_minimizer OBJECT
-  block_hessian_assembler.cu
-  bsr_matrix.cu
-  augmented_lagrangian_minimizer.cu
-  hessian_structure.cu
+  constrained/augmented_lagrangian_minimizer.cu
+  constrained/constraint_rows.cu
+  constrained/interior_point_qp.cu
+  constrained/sequential_quadratic_minimizer.cu
   device_reduction.cu
-  gauss_newton_minimizer.cu
-  levenberg_marquardt_minimizer.cu
-  linear_system.cu
+  linear_system/block_hessian_assembler.cu
+  linear_system/bsr_matrix.cu
+  linear_system/hessian_structure.cu
+  linear_system/linear_system.cu
+  linear_system/normal_equations.cu
+  linear_system/schur_system.cu
+  linear_system/sparse_matrix.cu
   minimizer.cu
-  minimizer_state.cu
-  normal_equations.cu
+  problem/minimizer_state.cu
+  problem/numeric_diff_jacobian.cu
+  problem/problem.cpp
+  problem/problem_kernels.cu
+  problem/residual_batch.cu
   problem_partition.cu
-  numeric_diff_jacobian.cu
-  problem.cpp
-  problem_kernels.cu
-  ransac_minimizer.cpp
   ransac/dense_solve_kernels.cu
   ransac/hypothesis_scorer.cpp
   ransac/normal_equations_kernels.cu
   ransac/ransac_context.cpp
   ransac/ransac_layout.cpp
+  ransac/ransac_minimizer.cpp
   ransac/scoring_kernels.cu
   ransac/slot_kernels.cu
   ransac/slot_set.cpp
-  residual_batch.cu
-  schur_system.cu
-  sparse_matrix.cu
+  unconstrained/gauss_newton_minimizer.cu
+  unconstrained/levenberg_marquardt_minimizer.cu
 )

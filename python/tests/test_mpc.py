@@ -252,3 +252,47 @@ def test_horizon_layout_and_shift(stream):
     np.testing.assert_array_equal(h.controls.numpy()[0, :, 0], [1, 2, 3, 4, 4])
     with pytest.raises(ValueError):
         mpc.Horizon(mpc.Carter(), steps=0, dt=0.1)
+
+
+@pytest.mark.parametrize("method", ["al", "sqp"])
+def test_real_time_budget_is_checked_at_build(method):
+    # A zero budget fails when the controller is built, not after the first solve; the
+    # caller's options stay as they were.
+    h = mpc.Horizon(mpc.Carter(), steps=5, dt=0.1).control_bounds(-1.0, 1.0)
+    o = (pycunls.SequentialQuadraticMinimizerOptions() if method == "sqp" else
+         pycunls.AugmentedLagrangianMinimizerOptions())
+    o.base_options.sparse_linear_solver_type = pycunls.SparseLinearSolverType.BlockTridiagonal
+    with pytest.raises(ValueError, match="positive|> 0"):
+        h.build(options=o, real_time=(0, 2), method=method)
+    ctrl = h.build(options=o, real_time=(1, 2), method=method)
+    assert not o.base_options.real_time
+    o.base_options.max_num_iterations = 1  # the controller holds its own copy
+    assert ctrl._options.base_options.max_num_iterations != 1
+
+
+def test_real_time_options_and_budget_conflict():
+    # Options that are already real time and a real_time budget: which one wins is not guessed.
+    h = mpc.Horizon(mpc.Carter(), steps=5, dt=0.1).control_bounds(-1.0, 1.0)
+    o = pycunls.AugmentedLagrangianMinimizerOptions()
+    o.base_options.real_time = True
+    with pytest.raises(ValueError, match="already real time"):
+        h.build(options=o, real_time=(1, 2))
+    h.build(options=o)  # the given options alone: every step runs their budget
+
+
+def test_first_solve_warning_after_the_switch(stream):
+    # A first solve that does not converge warns only once the real-time solver took over, so a
+    # warning raised as an error leaves a working controller.
+    h = mpc.Horizon(mpc.Carter(), steps=5, dt=0.1).control_bounds(-1.0, 1.0)
+    h.track_pose(np.broadcast_to(se2(1.0, 0.5, 0.3), (1, 6, 3, 3)).astype(np.float32))
+    o = pycunls.AugmentedLagrangianMinimizerOptions()
+    o.base_options.sparse_linear_solver_type = pycunls.SparseLinearSolverType.BlockTridiagonal
+    o.base_options.reuse_structure = True
+    o.max_outer_iterations = 1
+    o.base_options.max_num_iterations = 1
+    ctrl = h.build(options=o, real_time=(1, 2))
+    first = ctrl.solver
+    with pytest.warns(UserWarning, match="did not converge"):
+        ctrl.solve(stream)
+    assert ctrl.solver is not first
+    assert ctrl.solve(stream) is not None  # the real-time solver runs

@@ -469,7 +469,9 @@ void bind_factor(nb::module_ &m) {
       m, "ConstraintFactorBatchBase",
       "A factor batch whose rows are constraints. Evaluates the augmented Lagrangian "
       "residuals of its multipliers (one per row) and penalties (one per factor); "
-      "AugmentedLagrangianMinimizer updates both.")
+      "AugmentedLagrangianMinimizer updates both. SequentialQuadraticMinimizer reads only the "
+      "constraint values and writes its final QP multipliers (KKT multipliers of the scaled "
+      "rows: >= 0 for inequalities).")
       .def_prop_ro("kind", &cunls::ConstraintFactorBatchBase::Kind,
                    "ConstraintKind of the rows: Equality (r = 0) or Inequality (r <= 0).")
       .def_prop_ro("scale", &cunls::ConstraintFactorBatchBase::Scale,
@@ -480,19 +482,29 @@ void bind_factor(nb::module_ &m) {
             return reinterpret_cast<uintptr_t>(self.Multipliers());
           },
           "Device pointer to capacity * residuals_size float multipliers (row r of factor f "
-          "at f * residuals_size + r).")
+          "at f * residuals_size + r): the augmented Lagrangian's, or the KKT multipliers "
+          "SequentialQuadraticMinimizer wrote at the end of its last call.")
       .def_prop_ro(
           "penalties_ptr",
           [](cunls::ConstraintFactorBatchBase &self) {
             return reinterpret_cast<uintptr_t>(self.Penalties());
           },
           "Device pointer to capacity float penalties, one per factor.")
+      .def_prop_ro(
+          "previous_violations_ptr",
+          [](cunls::ConstraintFactorBatchBase &self) {
+            return reinterpret_cast<uintptr_t>(self.PreviousViolations());
+          },
+          "Device pointer to capacity float violations, one per factor: the violation of the "
+          "batch in the factor's subproblem at the last outer iteration of an "
+          "AugmentedLagrangianMinimizer (+inf before any). A warm-started augmented Lagrangian "
+          "judges its first violation decrease against it.")
       .def(
           "reset_multipliers",
           [](cunls::ConstraintFactorBatchBase &self, cunls::CudaStream &stream) {
             self.ResetMultipliers(stream.GetStream());
           },
-          nb::arg("stream"), "Sets every multiplier to 0.")
+          nb::arg("stream"), "Sets every multiplier to 0 and every previous violation to +inf.")
       .def(
           "set_penalty",
           [](cunls::ConstraintFactorBatchBase &self, float penalty, cunls::CudaStream &stream) {

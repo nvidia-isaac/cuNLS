@@ -42,17 +42,17 @@ SparseLinearSolverPtr CreateSparseLinearSolver(SparseLinearSolverType type,
           "another solver type.");
 #endif
     case SparseLinearSolverType::DenseLDLT:
-      return std::make_unique<DenseLDLTSolver>();
+      return std::make_unique<DenseLDLTSolver>(config.safety_checks);
     case SparseLinearSolverType::DenseCholesky:
-      return std::make_unique<DenseCholeskySolver>();
+      return std::make_unique<DenseCholeskySolver>(config.safety_checks);
     case SparseLinearSolverType::DenseQR:
-      return std::make_unique<DenseQRSolver>();
+      return std::make_unique<DenseQRSolver>(config.safety_checks);
     case SparseLinearSolverType::BlockSparsePCG:
       return std::make_unique<BlockSparsePCGSolver>(config.block_sparse_pcg_options);
     case SparseLinearSolverType::BlockTridiagonal:
-      return std::make_unique<BlockTridiagonalSolver>();
+      return std::make_unique<BlockTridiagonalSolver>(config.safety_checks);
     case SparseLinearSolverType::BlockSparseCholesky:
-      return std::make_unique<BlockSparseCholeskySolver>();
+      return std::make_unique<BlockSparseCholeskySolver>(config.safety_checks);
     default:
       throw std::invalid_argument("Invalid sparse linear solver type " +
                                   std::to_string(static_cast<int>(type)));

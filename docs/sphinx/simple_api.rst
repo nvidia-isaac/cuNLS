@@ -154,10 +154,14 @@ Graph problems: ``pycunls.ProblemBuilder``
   here, with the fix in the message.
 - ``solve(method="lm", validate=True, **options)`` — runs ``pycunls.diagnose``
   before the first solve (errors raise ``ValueError``, warnings such as a gauge
-  freedom warn), then solves. Options go by name (fields of
-  ``MinimizerOptions``, ``LevenbergMarquardtMinimizerOptions`` and
-  ``AugmentedLagrangianMinimizerOptions``); an unknown name raises with the
-  valid ones.
+  freedom warn), then solves. ``method``: ``"lm"``, ``"gn"``, ``"al"``
+  (``AugmentedLagrangianMinimizer``; what ``"lm"`` uses for a problem with
+  bounds or constraint factors) or ``"sqp"``
+  (``SequentialQuadraticMinimizer``, :ref:`sqp`). Options go by name (fields of
+  ``MinimizerOptions``, ``LevenbergMarquardtMinimizerOptions``,
+  ``AugmentedLagrangianMinimizerOptions`` and
+  ``SequentialQuadraticMinimizerOptions``); an unknown name raises with the
+  valid ones, an option of another method with the method it belongs to.
 - Repeated solves: ``handle.set(values)``, ``factor_handle.set_measurements(...)``,
   then ``solve()`` again. The builder keeps its minimizer while the method,
   the options and the structure stay the same, and then skips the structure

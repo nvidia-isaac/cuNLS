@@ -29,12 +29,13 @@ namespace cunls {
  * @brief Supernodal sparse Cholesky factorization on the GPU, without
  * external dependencies (no cuDSS).
  *
- * Initialize() finds the supervariables and their graph on the device, then
+ * Analyze() finds the supervariables and their graph on the device, then
  * analyzes the graph on the host (internal::AnalyzeCholesky): a fill-reducing
  * ordering, supernodes cut into panels of at most 64 columns, and a level
  * schedule; the map of A's nonzeros into the factor is built on the device.
- * Every Solve() then factors A = L Lᵀ and solves with it, all on the device,
- * without host synchronization unless safety checks are on:
+ * The first Solve() after Factorize() factors A = L Lᵀ and solves with it,
+ * all on the device, without host synchronization unless safety checks are
+ * on (later solves reuse the stored factors):
  *   - assembly: the lower triangle of A scattered into the panels;
  *   - per level, one kernel factors every panel of the level, one CTA per
  *     64 rows below its diagonal block (blocked by 16 columns in shared
@@ -66,57 +67,73 @@ namespace cunls {
  * checks (the default) Solve() reads it back and returns false. Without them
  * the failure shows up as non-finite values in the result.
  *
- * With SetRowActivity() (the minimizers declare the rows of the subproblems
- * still iterating in a partitioned problem), panels whose rows are all idle
- * are skipped, so a batch costs in proportion to its active subproblems.
+ * With Factorize()'s row activity (the minimizers declare the rows of the
+ * subproblems still iterating in a partitioned problem), panels whose rows are
+ * all idle are skipped, so a batch costs in proportion to its active
+ * subproblems.
  */
 class BlockSparseCholeskySolver : public SparseLinearSolver {
  public:
-  BlockSparseCholeskySolver();
-
-  using SparseLinearSolver::Initialize;  // the BSR overloads: block storage is not supported
-
-  /** @brief Analyzes the pattern of @p spd_matrix (host) and allocates the factor. */
-  bool Initialize(cudaStream_t stream, const Problem &problem, const CSRSparseMatrix &spd_matrix,
-                  const dvector<float> &rhs, dvector<float> &result) override;
-
-  /** @brief Skips reading back the pivot-failure flag after each factorization. */
-  void DisableSafetyChecks() override { safety_checks_ = false; }
+  /** @brief `safety_checks`: read the pivot-failure flag back after each factorization. */
+  explicit BlockSparseCholeskySolver(bool safety_checks = true);
 
   /**
-   * @brief Rows the next Solve() calls need (see
-   * SparseLinearSolver::SetRowActivity), or nullptr for all.
+   * @brief Analyzes the CSR pattern (host: ordering, panels, the program) and
+   * allocates the factor; a BSR pattern is rejected.
+   */
+  bool Analyze(cudaStream_t stream, const Problem &problem,
+               const SparsityPattern &pattern) override;
+
+  /**
+   * @brief The panels of L (column-major), zeroed (fill-in starts at 0); the
+   * factorization overwrites them. The entry map is the assembly map: each
+   * lower-triangle entry of A to its position in the panels of PAPᵀ, -1 for
+   * the upper triangle (64-bit for a factor of more than 2^31 entries).
+   */
+  SolverMatrixStorage MatrixStorage(cudaStream_t stream) override;
+
+  /**
+   * @brief Marks the panels for factorization: the next Solve() factors them
+   * fused with its forward substitution (the plan's program).
    *
-   * A panel whose columns are all idle is skipped: not factored, no updates
-   * from it, and a zero solution. Exact because a panel never mixes connected
-   * components of the matrix (supernodes merge only along the elimination
-   * tree), and the idle rows of a partitioned problem are whole subproblems,
-   * i.e. whole components.
+   * @param row_active Rows the following solves need, or nullptr for all: a
+   *        panel whose columns are all idle is skipped (not factored, no
+   *        updates from it, a zero solution). Exact because a panel never
+   *        mixes connected components of the matrix (supernodes merge only
+   *        along the elimination tree), and the idle rows of a partitioned
+   *        problem are whole subproblems, i.e. whole components.
    */
-  void SetRowActivity(const int *row_active) override { row_active_ = row_active; }
+  bool Factorize(cudaStream_t stream, const int *row_active) override;
 
   /**
-   * @brief The panels of L (column-major), which the factorization overwrites;
-   * the entry map is the assembly map: each lower-triangle entry of A to its
-   * position in the panels of PAPᵀ, -1 for the upper triangle (64-bit for a
-   * factor of more than 2^31 entries).
+   * @brief The first call after Factorize() factors and solves in one program
+   * (with safety checks, then reads the pivot-failure flag back); later calls
+   * replay the program without its updates: the factor launches substitute
+   * forward with the stored panels (a root, which keeps no factor, factors
+   * again from its storage), then the backward launches.
+   * A failed factorization (safety checks) returns false from every later
+   * call too, until the next Factorize(); the failed subproblems' entries of
+   * `x` are non-finite, the others valid.
    */
-  SolverMatrixStorage MatrixStorage() override;
+  bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) override;
 
-  /** @brief Zeroes the panels (fill-in starts at 0). */
-  void ClearMatrixStorage(cudaStream_t stream) override;
-
-  /** @brief Factors the panels in MatrixStorage() and solves (see the class comment). */
-  bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                         dvector<float> &result) override;
-
-  /** @brief The analysis of the last Initialize() (host side). */
+  /** @brief The analysis of the last Analyze() (host side). */
   const internal::CholeskyPlan &Plan() const { return plan_; }
 
  private:
+  /** @brief The plan's program: factorization with the forward substitution, then backward. */
+  bool FactorAndSolve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &result);
+
+  /** @brief Both substitutions with the stored factors. */
+  bool SubstituteOnly(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &result);
+
   internal::CholeskyPlan plan_;      ///< Host analysis.
-  bool safety_checks_ = true;        ///< Read back the failure flag after each Solve().
-  const int *row_active_ = nullptr;  ///< SetRowActivity(): needed rows, or nullptr for all.
+  bool safety_checks_ = true;        ///< Read back the failure flag after each factorization.
+  const int *row_active_ = nullptr;  ///< Factorize(): needed rows, or nullptr for all.
+  bool factored_ = false;            ///< The panels hold the factors of the stored matrix.
+  /// The factoring Solve() found a failed pivot (safety checks): later solves fail too,
+  /// until the next Factorize().
+  bool factor_failed_ = false;
 
   // Device copies of the plan.
   dvector<int> perm_;                              ///< Permuted column -> original column.
@@ -134,7 +151,7 @@ class BlockSparseCholeskySolver : public SparseLinearSolver {
 
   // Numeric storage.
   dvector<float> factor_;    ///< Panels of L (column-major).
-  dvector<float> diagonal_;  ///< Per panel with rows below: L_D, column-major.
+  dvector<float> diagonal_;  ///< Per panel: L_D, column-major (reciprocals on the diagonal).
   dvector<float> original_;  ///< Per column of an updated panel: the diagonal entry of A.
   dvector<float> work_;      ///< Permuted right-hand side, reduced by the forward substitution.
   dvector<float> solution_;  ///< Permuted L^{-1} b, then the solution.

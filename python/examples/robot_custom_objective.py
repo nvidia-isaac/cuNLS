@@ -218,9 +218,8 @@ def main():
 
     print(f"Wrist camera aims at {n} points (custom Warp factor, SE(3) clearance and a table "
           "halfspace on links)")
-    print(f"  Outcome      : {summary.status.name}, {summary.num_converged} / {n} subproblems "
-          f"converged, {summary.outer_iterations} outer / {summary.inner_iterations} inner "
-          "iterations")
+    print(f"  Outcome      : {summary.termination_reason.name}, "
+          f"{summary.num_iterations} outer / {summary.num_inner_iterations} inner iterations")
     print(f"  Solved       : {int(solved.sum())} / {n} (view < 0.5 deg, standoff +-2 mm, "
           "clear elbow, above the table)")
     print(f"  View error   : median {np.median(view_error):.3f} deg, max {view_error.max():.3f} deg")

@@ -16,6 +16,7 @@ renders of large problems ([gallery](#gallery-large-problems-one-iteration-per-f
 | [`custom_warp_factor.py`](#custom-factor-in-warp-custom_warp_factorpy) | A factor written as a Warp kernel, with an analytic or a numeric Jacobian | - |
 | [`custom_warp_state.py`](#custom-state-in-warp-custom_warp_statepy) | A state type written in Warp: positive scalars with a multiplicative retraction | - |
 | [`robot_custom_objective.py`](#custom-kinematic-objectives-robot_custom_objectivepy) | A Warp look-at factor, SE(3) clearance and a table halfspace on a robot arm's links (`LinkFrameFactorBatch` views), 512 problems with joint limits | - |
+| [`constrained_ik.py`](#constrained-inverse-kinematics-constrained_ikpy) | `SequentialQuadraticMinimizer` on 1024 IK targets: exact reach (equality), elbow obstacle, a Warp workspace constraint, joint limits; two starts; vs the augmented Lagrangian; a real-time solve in a CUDA graph | - |
 | [`tartan_vio.py`](#visual-inertial-odometry-with-ransac-on-tartanground) | RGB-D inertial odometry on TartanGround with injected outliers: IMU factor + RANSAC | data, OpenCV, Rerun |
 | [`supermarket_drones.py`](#a-drone-fleet-in-a-supermarket-batched-mpc) | A fleet of quadrotors in a real store with walking shoppers: batched MPC | data, SciPy, Rerun |
 | [`scientific_agents/`](#scientific-agent-harnesses-scientific_agents) | LLM + `pycunls` scientific discovery harnesses ([Stargazer exoplanet RV](scientific_agents/stargazer/README.md)) | task data, OpenAI endpoint |
@@ -232,16 +233,47 @@ python robot_custom_objective.py
 
 ```text
 Wrist camera aims at 512 points (custom Warp factor, SE(3) clearance and a table halfspace on links)
-  Outcome      : Converged, 512 / 512 subproblems converged, 4 outer / 214 inner iterations
+  Outcome      : RelativeReductionTolerance, 4 outer / 214 inner iterations
   Solved       : 512 / 512 (view < 0.5 deg, standoff +-2 mm, clear elbow, above the table)
-  View error   : median 0.020 deg, max 0.066 deg
-  Standoff     : max |dist - 0.35| = 0.32 mm
+  View error   : median 0.020 deg, max 0.063 deg
+  Standoff     : max |dist - 0.35| = 0.43 mm
   Elbow gap    : min -0.00 mm (>= 0 is clear)
-  Table gap    : min -0.09 mm, 2 cameras on the plane
+  Table gap    : min -0.08 mm, 3 cameras on the plane
   In limits    : 512 / 512
 ```
 
 Guide: [Articulations](../../docs/sphinx/articulations.rst) (Custom kinematic objectives).
+
+## Constrained inverse kinematics (`constrained_ik.py`)
+
+Hard constraints with `SequentialQuadraticMinimizer`. A 7-DOF arm must put its tool exactly on
+each of 1024 targets (an equality: a `PriorVectorFactorBatch3` on the tool position through
+`LinkFrameFactorBatch`), keep its elbow 0.15 m from a sphere (`SE3SphereClearanceFactorBatch`,
+an inequality), keep its wrist inside a cylindrical workspace (a Warp function
+`outside_workspace` in a `WarpFunctionFactorBatch`, an inequality with an autodiff Jacobian) and
+stay within its joint limits, while matching a target orientation as well as possible. Every
+target is solved from two starts in one batch (2048 subproblems) and the better feasible one
+wins. The same problem then runs with `AugmentedLagrangianMinimizer`, and finally as a
+real-time SQP solve (fixed budget, no host synchronization) captured once in a CUDA graph and
+replayed for new targets. Solutions are checked in NumPy from the link transforms.
+
+```bash
+python constrained_ik.py
+```
+
+```text
+Constrained IK: 1024 targets x 2 starts, 7-DOF arm (exact position, elbow obstacle, Warp workspace constraint, joint limits)
+  SQP : 1743 / 2048 subproblems converged, 1007 / 1024 targets solved (927 / 927 of the known feasible), median orientation error 0.00 deg, max position error 0.117 mm, 117.9 ms
+  AL  : 1940 / 2048 subproblems converged, 1003 / 1024 targets solved (924 / 927 of the known feasible), median orientation error 0.00 deg, max position error 0.142 mm, 322.9 ms
+  real-time SQP graph (12 SQP x 10 interior-point iterations): 32.2 ms, 1005 / 1024 solved
+  real-time SQP graph (12 SQP x 10 interior-point iterations): 12.8 ms, 1002 / 1024 solved
+  real-time SQP graph (12 SQP x 10 interior-point iterations): 12.8 ms, 1008 / 1024 solved
+```
+
+The subproblems that did not converge are mostly `Infeasible` (starts of targets the arm cannot
+reach under all constraints, or that stopped without a feasible point;
+`subproblem_termination_reasons()` names them); the other start of the target usually solves it. Guide: [Constraints](../../docs/sphinx/constraints.rst)
+(Sequential quadratic programming).
 
 ## Visual-inertial odometry with RANSAC on TartanGround
 

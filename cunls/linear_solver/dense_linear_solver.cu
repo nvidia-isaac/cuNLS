@@ -387,25 +387,29 @@ void SolveFromPivotedLDLT(cudaStream_t stream, const float *ldlt_factor, const i
 // DenseLDLTSolver public API
 // ---------------------------------------------------------------------------
 
-bool DenseLDLTSolver::FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
-                                        dvector<float> &result) {
+bool DenseLDLTSolver::Factor(cudaStream_t stream, int n) {
   FactorizeSymmetricPivotedLDLT(stream, dense_matrix_.data(), n, permutation_.data(),
-                                status_.data(), safety_checks_enabled_);
-
-  SolveFromPivotedLDLT(stream, dense_matrix_.data(), permutation_.data(), rhs.data(), n,
-                       intermediate_solution_.data(), result.data(), status_.data() + 1,
-                       safety_checks_enabled_);
-
-  if (safety_checks_enabled_) {
-    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(status_pinned_.data(), status_.data(),
-                                        kNumStatuses * sizeof(int), cudaMemcpyDeviceToHost,
-                                        stream));
+                                status_.data(), safety_checks_);
+  if (safety_checks_) {
+    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(status_pinned_.data(), status_.data(), sizeof(int),
+                                        cudaMemcpyDeviceToHost, stream));
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-
     if (status_pinned_[0] == 0) {
       LogError("LDLT factorization failed (singular or near-singular pivot)");
       return false;
     }
+  }
+  return true;
+}
+
+bool DenseLDLTSolver::SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                                       dvector<float> &x) {
+  SolveFromPivotedLDLT(stream, dense_matrix_.data(), permutation_.data(), rhs.data(), n,
+                       intermediate_solution_.data(), x.data(), status_.data() + 1, safety_checks_);
+  if (safety_checks_) {
+    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(status_pinned_.data() + 1, status_.data() + 1, sizeof(int),
+                                        cudaMemcpyDeviceToHost, stream));
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
     if (status_pinned_[1] == 0) {
       LogError("LDLT solve failed (zero diagonal encountered)");
       return false;

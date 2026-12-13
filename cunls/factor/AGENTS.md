@@ -38,7 +38,9 @@ poses, `BetweenFactorBatch<Manifold>`), `prior/` (`PriorFactorBatch<Manifold>`),
 - `imu_factor_batch.h`: keyframe pair (T, v, bias each), raw samples in a ragged CSR device
   array; the Euler chain is marginalized every evaluation (covariance-form Riccati sweep, split
   over 1-32 lanes); 15 rows (whitened defect 9 + bias walk 6). Guide: `docs/sphinx/imu.rst`.
-- Constraints (solved by `AugmentedLagrangianMinimizer`): `constraint_factor_batch.h`
+- Constraints (solved by `AugmentedLagrangianMinimizer`, which evaluates their AL rows through
+  `Evaluate()`, or `SequentialQuadraticMinimizer`, which reads `EvaluateConstraint()`):
+  `constraint_factor_batch.h`
   (`ConstraintFactorBatchBase` holds multipliers and penalties; `ConstraintFactorBatch` wraps any
   batch's rows as `s r = 0` / `s r <= 0`), `bound_factor_batch.h`, `halfspace_factor_batch.h`. A
   constraint must be the outermost wrapper: the AL finds constraints by type, so one wrapped

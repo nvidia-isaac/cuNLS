@@ -36,9 +36,9 @@
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
 #include "cunls/factor/prior/se2_prior_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
-#include "cunls/minimizer/augmented_lagrangian_minimizer.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/se2_state_batch.h"
 #include "cunls/state/vector_state_batch.h"
 
@@ -135,7 +135,7 @@ struct Mpc {
     options.warm_start = true;
     options.max_penalty = 1e4f;
     solver = std::make_unique<AugmentedLagrangianMinimizer>(options);
-    // After the first (converged) call: the real-time budget.
+    // After the first (converged) call: the real-time budget, of a second minimizer.
     options.base_options.real_time = true;
     options.base_options.max_num_iterations = 2;
     options.base_options.max_line_search_steps = 2;
@@ -171,10 +171,12 @@ TEST(RealTime, WarmStartedCallsStayFeasibleAndFollowNewBounds) {
     m.Measure(call);
     const auto summary = m.solver->Minimize(stream.GetStream(), m.problem);
     if (call == 0) {
-      EXPECT_EQ(summary.status, AugmentedLagrangianMinimizerStatus::kConverged);
-      m.solver->SetOptions(m.real_time_options);
+      EXPECT_TRUE(summary.Converged());
+      // The real-time budget: a second minimizer, warm-started from the multipliers and
+      // penalties the first left in the constraint batches.
+      m.solver = std::make_unique<AugmentedLagrangianMinimizer>(m.real_time_options);
     } else {
-      EXPECT_EQ(summary.outer_iterations, 2u) << "call " << call;
+      EXPECT_EQ(summary.num_iterations, 2u) << "call " << call;
       EXPECT_LE(summary.max_violation, 5e-2f) << "call " << call;
     }
   }

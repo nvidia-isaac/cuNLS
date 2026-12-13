@@ -22,7 +22,7 @@
  * SO(3), and SE(3) manifolds.
  */
 
-#include "cunls/minimizer/numeric_diff_jacobian.h"
+#include "cunls/minimizer/problem/numeric_diff_jacobian.h"
 
 #include <gtest/gtest.h>
 
@@ -39,9 +39,9 @@
 #include "cunls/factor/between/so3_between_factor_batch.h"
 #include "cunls/factor/between/vector_between_factor_batch.h"
 #include "cunls/math/so_se_lie_math.h"
-#include "cunls/minimizer/jacobian_mode.h"
-#include "cunls/minimizer/minimizer_state.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
+#include "cunls/minimizer/problem/minimizer_state.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/state/se3_state_batch.h"
 #include "cunls/state/so3_state_batch.h"
 #include "cunls/state/vector_state_batch.h"

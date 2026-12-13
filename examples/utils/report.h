@@ -26,7 +26,7 @@
 
 #include "cunls/common/types.h"
 #include "cunls/minimizer/minimizer.h"
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 #include "utils/validation.h"
 
 namespace examples {
@@ -69,10 +69,11 @@ inline void PrintPoseError(const std::string &label, const SE3Transform &pose,
 }
 
 // Rounds / hypotheses / inliers of a RANSAC run, and its mask against the truth.
-inline void PrintRansacResult(const cunls::RansacSummary &summary, const InlierMaskStats &mask) {
+inline void PrintRansacResult(const cunls::RansacStatistics &statistics,
+                              const InlierMaskStats &mask) {
   PrintValue("RANSAC",
-             Str(summary.num_rounds, " round(s), ", summary.num_hypotheses, " hypotheses, ",
-                 summary.num_inliers, " inliers (", 100.f * summary.inlier_ratio, "%)"));
+             Str(statistics.num_rounds, " round(s), ", statistics.num_hypotheses, " hypotheses, ",
+                 statistics.num_inliers, " inliers (", 100.f * statistics.inlier_ratio, "%)"));
   PrintValue("Inlier mask",
              Str(mask.kept_inliers, " of ", mask.true_inliers, " true inliers kept, ",
                  mask.accepted_outliers, " outliers accepted"));

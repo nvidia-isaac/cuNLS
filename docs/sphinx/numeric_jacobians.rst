@@ -18,7 +18,7 @@ Enabling numeric Jacobians
 ===============================================================================
 
 The switch is ``pycunls.JacobianMode`` (C++ :cpp:enum:`JacobianMode` in
-``cunls/minimizer/jacobian_mode.h``), with two values: ``analytic`` (default)
+``cunls/minimizer/problem/jacobian_mode.h``), with two values: ``analytic`` (default)
 and ``numeric`` (C++ ``kAnalytic`` / ``kNumeric``). It can be set two ways:
 
 - **Globally**, via ``MinimizerOptions.jacobian_mode`` (C++

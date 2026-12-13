@@ -32,7 +32,8 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/types.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "tests/solver_matrix.h"
 #include "tests/utils.h"
 
 namespace cunls {
@@ -109,8 +110,8 @@ class DenseSolverTest : public ::testing::TestWithParam<SparseLinearSolverType> 
     test_utils::CreateCSRSparseMatrix(row_ptr, col_idx, values, matrix);
     dvector<float> rhs(rhs_host);
     dvector<float> result(n);
-    EXPECT_TRUE(solver_->Initialize(stream_.GetStream(), Problem(), matrix, rhs, result));
-    const bool ok = solver_->Solve(stream_.GetStream(), matrix, rhs, result);
+    EXPECT_TRUE(test_utils::Analyze(stream_.GetStream(), *solver_, Problem(), matrix));
+    const bool ok = test_utils::SolveMatrix(stream_.GetStream(), *solver_, matrix, rhs, result);
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream_.GetStream()));
     if (ok && solution != nullptr) {
       solution->assign(n, 0.0f);

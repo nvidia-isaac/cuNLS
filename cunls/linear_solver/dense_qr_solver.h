@@ -40,32 +40,29 @@ namespace cunls {
  * required for the column-major cuSOLVER/cuBLAS APIs.
  *
  * QR factorization works for any non-singular square matrix (not limited
- * to SPD). Returns false from Solve() if the factorization reports an error
- * via devInfo.
+ * to SPD). With safety checks on, Factorize() returns false if the
+ * factorization reports an error via devInfo; Solve() then returns false with
+ * NaN results.
  */
 class DenseQRSolver : public DenseLinearSolverBase {
+ public:
+  /** @brief `safety_checks`: check R's diagonal for rank deficiency after each factorization. */
+  explicit DenseQRSolver(bool safety_checks = true) : DenseLinearSolverBase(safety_checks) {}
+
  protected:
   /** @copydoc DenseLinearSolverBase::EnsureBuffersSize */
   void EnsureBuffersSize(cudaStream_t stream, size_t n) final;
 
   /**
-   * @brief Factorizes the dense matrix via QR and solves.
-   *
-   * The pipeline is:
-   *   1. cusolverDnSgeqrf  (in-place QR factorization).
-   *   2. Rank-deficiency check on R's diagonal (if safety checks enabled).
-   *   3. Copy rhs into result.
-   *   4. cusolverDnSormqr   (Q^T * b in place).
-   *   5. cublasStrsm        (R x = Q^T b upper-triangular solve, in place).
-   *
-   * @param stream CUDA stream for asynchronous GPU operations.
-   * @param n Matrix dimension.
-   * @param rhs The right-hand side vector b.
-   * @param result Output vector x.
-   * @return true on success, false on a singular or rank-deficient matrix.
+   * @brief cusolverDnSgeqrf in place (R in the upper triangle, the reflectors
+   * below it, their scalars in tau); with safety checks, R's diagonal is
+   * checked for rank deficiency (false: rank deficient).
    */
-  bool FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
-                         dvector<float> &result) final;
+  bool Factor(cudaStream_t stream, int n) final;
+
+  /** @brief x = R⁻¹ Qᵀ b (cusolverDnSormqr, then cublasStrsm) with the factors. */
+  bool SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                        dvector<float> &x) final;
 
  private:
   cuSolverHandle cusolver_handle_;

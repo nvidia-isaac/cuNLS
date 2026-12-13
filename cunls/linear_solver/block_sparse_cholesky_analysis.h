@@ -86,8 +86,9 @@ struct CholeskyPlan {
     bool leaf;
     int64_t offset;  ///< Offset of its column-major values in the factor storage.
     /// Offset of its factored diagonal block L_D (width x width, column-major, the reciprocals
-    /// of its diagonal on the diagonal), for the backward substitution; -1 for a root (no rows
-    /// below), which its factor task solves backward.
+    /// of its diagonal on the diagonal), for the substitutions; -1 for a root (no rows below),
+    /// which its factor task solves backward (and a substitution-only solve factors again: its
+    /// storage keeps A with the updates of the panels below).
     int64_t diagonal_offset;
   };
 

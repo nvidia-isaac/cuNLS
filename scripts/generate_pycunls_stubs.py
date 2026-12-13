@@ -72,7 +72,7 @@ def generate(stubgen) -> str:
         text = out.read_text()
     # The Python-side summary methods appear as an import; declare them as methods instead.
     text = re.sub(r"^from pycunls\._summary import .*\n", "", text, flags=re.M)
-    for cls in ("MinimizerSummary", "AugmentedLagrangianMinimizerSummary"):
+    for cls in ("MinimizerSummary",):
         text, found = re.subn(rf'(class {cls}:\n    """(?:.|\n)*?"""\n)', lambda m: m.group(1) +
                               SUMMARY_METHODS, text, count=1)
         if found != 1:

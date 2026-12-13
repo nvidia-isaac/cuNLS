@@ -24,15 +24,14 @@
 
 namespace cunls {
 
-bool DenseCholeskySolver::FactorizeAndSolve(cudaStream_t stream, int n, const dvector<float> &rhs,
-                                            dvector<float> &result) {
+bool DenseCholeskySolver::Factor(cudaStream_t stream, int n) {
   auto handle = static_cast<cusolverDnHandle_t>(cusolver_handle_.GetHandle(stream));
 
   THROW_ON_CUSOLVER_ERROR(cusolverDnSpotrf(handle, CUBLAS_FILL_MODE_LOWER, n, dense_matrix_.data(),
                                            n, workspace_.data(),
                                            static_cast<int>(workspace_.size()), dev_info_.data()));
 
-  if (safety_checks_enabled_) {
+  if (safety_checks_) {
     // Check devInfo from potrf before proceeding to potrs, since potrs would
     // overwrite it.  devInfo > 0 means the leading minor of order devInfo is
     // not positive-definite; devInfo < 0 means the devInfo-th parameter was
@@ -50,6 +49,12 @@ bool DenseCholeskySolver::FactorizeAndSolve(cudaStream_t stream, int n, const dv
     }
   }
 
+  return true;
+}
+
+bool DenseCholeskySolver::SolveWithFactors(cudaStream_t stream, int n, const dvector<float> &rhs,
+                                           dvector<float> &result) {
+  auto handle = static_cast<cusolverDnHandle_t>(cusolver_handle_.GetHandle(stream));
   // potrs solves in-place on the RHS buffer, so copy rhs -> result first.
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(result.data(), rhs.data(), n * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream));

@@ -22,9 +22,12 @@
 #include <vector>
 
 #include "cunls/common/helper.h"
+#include "cunls/common/log.h"
+#include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/minimizer/device_reduction.h"
 #include "cunls/minimizer/minimizer.h"
 #include "cunls/minimizer/problem_partition.h"
+#include "cunls/robustifier/trivial_loss_function_batch.h"
 #include "cunls/state/state_batch_ops.h"
 
 namespace cunls {
@@ -640,5 +643,48 @@ void ProblemPartition::ActiveRows(cudaStream_t stream, int *row_active) const {
                                                                  active_.data(), row_active);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 }
+
+namespace internal {
+
+std::vector<ConstraintBatchState> FindConstraintBatches(cudaStream_t stream, const Problem &problem,
+                                                        bool subproblems) {
+  const auto &residual_batches = problem.GetResidualBatches();
+  std::vector<ConstraintBatchState> constraints;
+  for (size_t i = 0; i < residual_batches.size(); ++i) {
+    auto *batch = dynamic_cast<ConstraintFactorBatchBase *>(residual_batches[i].GetFactorBatch());
+    if (batch == nullptr) {
+      continue;
+    }
+    constraints.emplace_back();
+    ConstraintBatchState &con = constraints.back();
+    con.residual_batch = i;
+    con.batch = batch;
+    con.num_factors = batch->NumActiveFactors();
+    if (subproblems && con.num_factors > 0) {
+      con.factor_problem.resize(con.num_factors);
+      ComputeFactorProblemIds(stream, problem, i, con.factor_problem.data());
+    }
+  }
+  return constraints;
+}
+
+void RejectConstraintLosses(const Problem &problem, const std::string &caller) {
+  const auto &residual_batches = problem.GetResidualBatches();
+  for (size_t i = 0; i < residual_batches.size(); ++i) {
+    const LossFunctionBatch *loss = residual_batches[i].GetLossFunction();
+    if (loss != nullptr && dynamic_cast<const TrivialLossFunctionBatch *>(loss) == nullptr &&
+        dynamic_cast<const ConstraintFactorBatchBase *>(residual_batches[i].GetFactorBatch()) !=
+            nullptr) {
+      const std::string msg =
+          caller + ": constraint batch (residual batch " + std::to_string(i) +
+          ") has a robust loss (got a loss, expected none: constraints are hard and take no "
+          "loss). Fix: add it without a loss (robust losses belong on objective factors).";
+      LogError(msg);
+      throw std::invalid_argument(msg);
+    }
+  }
+}
+
+}  // namespace internal
 
 }  // namespace cunls

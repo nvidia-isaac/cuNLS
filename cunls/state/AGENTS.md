@@ -30,8 +30,8 @@ Batched optimization variables and their `Plus` (tangent update).
   (RANSAC: one per hypothesis); `out` does not overlap the inputs.
 - Box bounds (`DynamicVectorStateBatch::SetBounds`, device arrays, ±inf allowed, not owned) are read
   through `BoxBoundedStates`; the bounded `Plus` clamps every moved component. Bounds are a
-  constraint: only `AugmentedLagrangianMinimizer` solves bounded problems. Numeric differentiation
-  perturbs through `PlusIgnoringBounds`; `BoundedComponentOffsets` (nullptr = identity) maps each
+  constraint: only `AugmentedLagrangianMinimizer` and `SequentialQuadraticMinimizer` solve
+  bounded problems. Numeric differentiation perturbs through `PlusIgnoringBounds`; `BoundedComponentOffsets` (nullptr = identity) maps each
   bounded value (an articulation's scalar DOFs to coordinates).
 - `DerivedStateData`: the minimizers call `RefreshDerivedStateData` on every batch at the start of
   each (inner) solve, and the Python diagnostics before evaluating.

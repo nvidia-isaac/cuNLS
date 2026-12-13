@@ -26,9 +26,9 @@
 #include "cunls/common/types.h"
 #include "cunls/factor/prior/prior_factor_batch.h"
 #include "cunls/factor/sized_factor_batch.h"
-#include "cunls/minimizer/jacobian_mode.h"
-#include "cunls/minimizer/levenberg_marquardt_minimizer.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/unconstrained/levenberg_marquardt_minimizer.h"
 #include "cunls/state/vector_state_batch.h"
 #include "utils/datasets.h"
 #include "utils/report.h"
@@ -125,7 +125,7 @@ class ScalarDifferenceFactorBatch : public cunls::SizedFactorBatch<1, 1, 1> {
 // prototyping, or for factors whose residual is awkward to differentiate,
 // cuNLS can compute the Jacobian for you via finite differences on the
 // manifold tangent space of each referenced state (see
-// `cunls/minimizer/jacobian_mode.h`). All a factor has to do is support
+// `cunls/minimizer/problem/jacobian_mode.h`). All a factor has to do is support
 // residual-only evaluation (`jacobians == nullptr`), which every FactorBatch
 // must already do for cost-only evaluation.
 //

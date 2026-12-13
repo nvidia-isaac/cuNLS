@@ -16,8 +16,8 @@
  */
 
 // Bindings for the RANSAC minimizers (the RansacMinimizer base with
-// RansacGaussNewtonMinimizer and RansacLevenbergMarquardtMinimizer), their
-// options and summary.
+// RansacGaussNewtonMinimizer and RansacLevenbergMarquardtMinimizer, on the
+// Minimizer interface), their options and statistics.
 //
 // Usage mirrors the regular minimizers: build an ordinary Problem, construct a
 // minimizer from its options, call minimize(stream, problem). The estimate is
@@ -35,8 +35,8 @@
 #include "bindings.h"
 #include "cunls/common/cuda_stream.h"
 #include "cunls/common/helper.h"
-#include "cunls/minimizer/problem.h"
-#include "cunls/minimizer/ransac_minimizer.h"
+#include "cunls/minimizer/problem/problem.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 
 namespace {
 
@@ -46,7 +46,7 @@ using cunls::RansacGaussNewtonMinimizer;
 using cunls::RansacLevenbergMarquardtMinimizerOptions;
 using cunls::RansacMinimizer;
 using cunls::RansacMinimizerOptions;
-using cunls::RansacSummary;
+using cunls::RansacStatistics;
 
 using MaskArray = nb::ndarray<nb::numpy, uint8_t, nb::ndim<1>>;
 
@@ -62,12 +62,6 @@ MaskArray InlierMask(const RansacMinimizer &self, size_t index) {
         " (index out of range, an always_on batch, or minimize() has not run)");
   }
   return device_to_numpy(device, self.InlierMaskSize(index));
-}
-
-RansacSummary Minimize(RansacMinimizer &self, cunls::CudaStream &stream, cunls::Problem &problem) {
-  nb::gil_scoped_release release;  // custom Python factors re-acquire it
-  DeviceScope scope(problem.Device());
-  return self.Minimize(stream.GetStream(), problem);
 }
 
 void BindOptions(nb::module_ &m) {
@@ -182,27 +176,28 @@ void BindOptions(nb::module_ &m) {
               &RansacLevenbergMarquardtMinimizerOptions::lambda_downscale_threshold,
               "Decrease damping if actual / predicted reduction > this. Default: 0.75.");
 
-  nb::class_<RansacSummary, cunls::MinimizerSummary>(m, "RansacSummary",
-                                                     "Result of a RANSAC minimization.")
-      .def_ro("num_rounds", &RansacSummary::num_rounds, "Rounds executed.")
-      .def_ro("num_hypotheses", &RansacSummary::num_hypotheses,
+  nb::class_<RansacStatistics>(m, "RansacStatistics",
+                               "Rounds, hypotheses, inliers and score of a RANSAC minimization "
+                               "(RansacMinimizer.statistics()); minimize() returns the "
+                               "refinement's MinimizerSummary.")
+      .def_ro("num_rounds", &RansacStatistics::num_rounds, "Rounds executed.")
+      .def_ro("num_hypotheses", &RansacStatistics::num_hypotheses,
               "Hypotheses generated across all rounds.")
-      .def_ro("num_valid_hypotheses", &RansacSummary::num_valid_hypotheses,
+      .def_ro("num_valid_hypotheses", &RansacStatistics::num_valid_hypotheses,
               "Hypotheses whose first linear solve succeeded.")
-      .def_ro("num_inliers", &RansacSummary::num_inliers,
+      .def_ro("num_inliers", &RansacStatistics::num_inliers,
               "Inliers of the final estimate, over all sampled factors.")
-      .def_ro("inlier_ratio", &RansacSummary::inlier_ratio,
+      .def_ro("inlier_ratio", &RansacStatistics::inlier_ratio,
               "num_inliers / number of sampled factors.")
-      .def_ro("best_score", &RansacSummary::best_score,
+      .def_ro("best_score", &RansacStatistics::best_score,
               "Score (lower is better) of the final estimate.")
-      .def_ro("refinement_reverted", &RansacSummary::refinement_reverted,
+      .def_ro("refinement_reverted", &RansacStatistics::refinement_reverted,
               "True if the final refinement worsened the score and the best hypothesis was "
               "returned instead.")
-      .def("__repr__", [](const RansacSummary &s) {
-        return "RansacSummary(rounds=" + std::to_string(s.num_rounds) +
+      .def("__repr__", [](const RansacStatistics &s) {
+        return "RansacStatistics(rounds=" + std::to_string(s.num_rounds) +
                ", inliers=" + std::to_string(s.num_inliers) +
-               ", inlier_ratio=" + std::to_string(s.inlier_ratio) +
-               ", final_cost=" + std::to_string(s.final_cost) + ")";
+               ", inlier_ratio=" + std::to_string(s.inlier_ratio) + ")";
       });
 }
 
@@ -211,21 +206,21 @@ void BindOptions(nb::module_ &m) {
 void bind_ransac(nb::module_ &m) {
   BindOptions(m);
 
-  nb::class_<RansacMinimizer>(
+  nb::class_<RansacMinimizer, cunls::Minimizer>(
       m, "RansacMinimizer",
       "Common base of RansacGaussNewtonMinimizer and RansacLevenbergMarquardtMinimizer: "
-      "RANSAC over an ordinary Problem. Not constructible; accepts either. The total free "
-      "tangent dimension must be <= 64.")
-      .def("minimize", &Minimize, nb::arg("stream"), nb::arg("problem"),
-           "Run RANSAC; the estimate is written into the problem's state batches. "
-           "Returns a RansacSummary.")
+      "RANSAC over an ordinary Problem, on the Minimizer interface (minimize() writes the "
+      "estimate into the problem's state batches and returns the refinement's "
+      "MinimizerSummary). Not constructible; accepts either. The total free tangent dimension "
+      "must be <= 64.")
+      .def(
+          "statistics", [](const RansacMinimizer &self) { return self.Statistics(); },
+          "RansacStatistics of the last minimize() call (rounds, hypotheses, inliers, score; "
+          "a copy).")
       .def("inlier_mask", &InlierMask, nb::arg("residual_batch_index"),
            "Inlier mask (numpy uint8, 1 = inlier) of a sampled residual batch, for the "
            "problem of the last minimize(). Raises RuntimeError for an out-of-range index, "
-           "an always_on batch, or before any run.")
-      .def_prop_ro(
-          "options", [](const RansacMinimizer &self) { return self.Options(); },
-          "Options common to all RANSAC minimizers, as constructed (a copy).");
+           "an always_on batch, or before any run.");
 
   nb::class_<RansacGaussNewtonMinimizer, RansacMinimizer>(
       m, "RansacGaussNewtonMinimizer",

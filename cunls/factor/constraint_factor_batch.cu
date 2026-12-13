@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -137,12 +138,20 @@ void ConstraintFactorBatchBase::AllocateMultipliers() {
   const size_t capacity = Capacity();
   multipliers_ = dvector<float>(0.f, capacity * ResidualsSize());
   penalties_ = dvector<float>(kDefaultPenalty, capacity);
+  previous_violations_ = dvector<float>(std::numeric_limits<float>::infinity(), capacity);
 }
 
 void ConstraintFactorBatchBase::ResetMultipliers(cudaStream_t stream) {
-  if (multipliers_.size() == 0) return;
-  THROW_ON_CUDA_ERROR(
-      cudaMemsetAsync(multipliers_.data(), 0, multipliers_.size() * sizeof(float), stream));
+  if (multipliers_.size() > 0) {
+    THROW_ON_CUDA_ERROR(
+        cudaMemsetAsync(multipliers_.data(), 0, multipliers_.size() * sizeof(float), stream));
+  }
+  if (previous_violations_.size() > 0) {
+    FillKernel<<<Blocks(previous_violations_.size()), kBlockSize, 0, stream>>>(
+        std::numeric_limits<float>::infinity(), previous_violations_.data(),
+        previous_violations_.size());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
 }
 
 void ConstraintFactorBatchBase::SetPenalty(float penalty, cudaStream_t stream) {

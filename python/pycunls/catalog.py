@@ -136,13 +136,15 @@ def _vector_entries(dim: Optional[int]) -> List[Union[StateInfo, FactorInfo]]:
         FactorInfo(f"BoundFactorBatch{sfx}", [state], 2 * size,
                    "box constraint lower <= x <= upper",
                    {"lower": f"{d} floats per factor", "upper": f"{d} floats per factor"}, False,
-                   "Box bounds on a vector state; needs AugmentedLagrangianMinimizer.",
+                   "Box bounds on a vector state; needs AugmentedLagrangianMinimizer or "
+                   "SequentialQuadraticMinimizer.",
                    "For plain parameter bounds prefer VectorStateBatch.set_bounds (projected)." +
                    sized),
         FactorInfo(f"HalfspaceFactorBatch{sfx}", [state], 1, "a^T x - b",
                    {"normals": f"{d} floats per factor (a)", "offsets": "1 float per factor (b)"},
                    False, "Linear inequality a^T x <= b: wrap in ConstraintFactorBatch(..., "
-                   "ConstraintKind.Inequality) and solve with AugmentedLagrangianMinimizer.",
+                   "ConstraintKind.Inequality) and solve with AugmentedLagrangianMinimizer or "
+                   "SequentialQuadraticMinimizer.",
                    sized.strip()),
     ]
 
@@ -276,7 +278,7 @@ def _build() -> Dict[str, Union[StateInfo, FactorInfo]]:
                    "Inherits the wrapped factor's states."),
         FactorInfo("ConstraintFactorBatch", [], 0, "scale * r_inner = 0 or <= 0", {}, False,
                    "Turn any factor into hard equality / inequality constraints "
-                   "(AugmentedLagrangianMinimizer)."),
+                   "(AugmentedLagrangianMinimizer or SequentialQuadraticMinimizer)."),
     ]
     # Articulations: sizes depend on the ArticulationTopology (0 = per topology).
     entries.append(StateInfo(
@@ -294,7 +296,8 @@ def _build() -> Dict[str, Union[StateInfo, FactorInfo]]:
     art = ["ArticulationStateBatch"]
     articulation_note = ("Build ArticulationTopology from the robot's joint arrays or a URDF, "
                          "then ArticulationStateBatch(topology, n); write joint_q with set_joint_q. "
-                         "Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer.")
+                         "Joint limits are hard bounds: solve with AugmentedLagrangianMinimizer "
+                         "or SequentialQuadraticMinimizer.")
     entries += [
         FactorInfo("LinkPositionFactorBatch", art, 3, "W (X_L(q) c - p*)",
                    {"topology": "ArticulationTopology", "links": "int32 link per factor",

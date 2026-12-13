@@ -44,8 +44,8 @@
 #include "bindings.h"
 #include "cunls/common/cuda_stream.h"
 #include "cunls/common/device_vector.h"
-#include "cunls/minimizer/jacobian_mode.h"
-#include "cunls/minimizer/problem.h"
+#include "cunls/minimizer/problem/jacobian_mode.h"
+#include "cunls/minimizer/problem/problem.h"
 #include "cunls/robustifier/loss_function_batch.h"
 
 // cunls::Problem contains DeviceVector members which are move-only, but the

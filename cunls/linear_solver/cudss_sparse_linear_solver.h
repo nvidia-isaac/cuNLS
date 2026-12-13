@@ -45,13 +45,6 @@ struct cuDSSLinearSolverOptions {
  */
 class cuDSSLinearSolver : public SparseLinearSolver {
  public:
-  // This backend consumes CSR only; SupportsBlockStorage() stays false, so the
-  // base class's block-storage overloads are never called on it.  The
-  // using-declarations keep them visible rather than hidden by the CSR
-  // overrides below.
-  using SparseLinearSolver::Initialize;
-  using SparseLinearSolver::Solve;
-
   /**
    * @brief Constructs a cuDSS linear solver.
    *
@@ -60,62 +53,23 @@ class cuDSSLinearSolver : public SparseLinearSolver {
   cuDSSLinearSolver(cuDSSLinearSolverOptions options = cuDSSLinearSolverOptions());
 
   /**
-   * @brief Performs setup for the sparse linear system.
-   *
-   * Runs the cuDSS symbolic analysis phase (reordering) of the pattern of
-   * @p spd_matrix; each Solve() factorizes the current values.
-   *
-   * Both @p rhs and @p result must be pre-allocated with the same number of
-   * elements as the number of rows in @p spd_matrix; the solver does not
-   * resize them.
-   *
-   * @param stream CUDA stream for asynchronous GPU operations. Also used to
-   *               lazily initialize the internal cuDSS handle on first call.
-   * @param spd_matrix The coefficient matrix A in CSR format (must be symmetric
-   *                   positive definite).
-   * @param rhs The right-hand side vector b (size must equal matrix rows).
-   * @param result Output vector x (size must equal matrix rows).
-   * @return true on success, false if a dimension mismatch is detected.
+   * @brief cuDSS's symbolic analysis (reordering) of the CSR pattern (a BSR
+   * pattern is rejected). The cuDSS handle is bound to `stream` on first use.
    */
-  bool Initialize(cudaStream_t stream, const Problem &problem, const CSRSparseMatrix &spd_matrix,
-                  const dvector<float> &rhs, dvector<float> &result) final;
+  bool Analyze(cudaStream_t stream, const Problem &problem, const SparsityPattern &pattern) final;
 
-  /**
-   * @brief Solves a sparse SPD linear system Ax = b.
-   *
-   * Factorizes the current values (reusing the symbolic analysis of
-   * Initialize()), then runs the solve phase.
-   *
-   * @p rhs and @p result must already be allocated with the same number of
-   * elements as the number of rows in @p spd_matrix. The solver does not
-   * resize them; a dimension mismatch causes the function to return false.
-   *
-   * @param stream CUDA stream for asynchronous GPU operations. Also used to
-   *               lazily initialize the internal cuDSS handle if needed.
-   * @param spd_matrix The coefficient matrix A in CSR format (must be symmetric
-   *                   positive definite).
-   * @param rhs The right-hand side vector b (size must equal matrix rows).
-   * @param result Output vector x where the solution will be stored
-   *               (size must equal matrix rows).
-   * @return true on success, false if any dimension mismatch is detected.
-   */
-  bool Solve(cudaStream_t stream, const CSRSparseMatrix &spd_matrix, const dvector<float> &rhs,
-             dvector<float> &result) final;
+  /** @brief The values of the pattern, in its layout (the identity map; nothing to zero). */
+  SolverMatrixStorage MatrixStorage(cudaStream_t stream) final;
 
-  /** @brief The values of the pattern of Initialize(), in its layout (the identity map). */
-  SolverMatrixStorage MatrixStorage() final;
+  /** @brief cuDSS's factorization phase on the stored values. `row_active` is not used. */
+  bool Factorize(cudaStream_t stream, const int *row_active) final;
 
-  /** @brief Every slot is a pattern value: nothing to clear. */
-  void ClearMatrixStorage(cudaStream_t) final {}
-
-  /** @brief Solve() with the pattern of Initialize() and the values in MatrixStorage(). */
-  bool SolveStoredMatrix(cudaStream_t stream, const dvector<float> &rhs,
-                         dvector<float> &result) final;
+  /** @brief cuDSS's solve phase with the factors of the last Factorize(). */
+  bool Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<float> &x) final;
 
  private:
-  /** @brief The factorization and solve phases for @p spd_matrix's structure and @p values. */
-  bool SolveWithValues(cudaStream_t stream, const CSRSparseMatrix &spd_matrix, const float *values,
-                       const dvector<float> &rhs, dvector<float> &result);
+  /** @brief Runs cuDSS phase `phase` on the stored values with `rhs` and `x` as the vectors. */
+  void Execute(cudaStream_t stream, int phase, const dvector<float> &rhs, dvector<float> &x);
 
   /**
    * @brief The cuDSS handle, bound to @p stream; the first call also attaches
@@ -123,8 +77,10 @@ class cuDSSLinearSolver : public SparseLinearSolver {
    */
   void *Handle(cudaStream_t stream);
 
-  const CSRSparseMatrix *pattern_ = nullptr;  ///< The pattern of Initialize() (not owned).
+  const CSRSparseMatrix *pattern_ = nullptr;  ///< The pattern of Analyze() (not owned).
   dvector<float> values_;                     ///< MatrixStorage(): its values.
+  dvector<float>
+      scratch_;  ///< A vector of the system's size: the analysis and factorization's b, x.
 
   cuDSSLinearSolverOptions options_;  ///< Solver configuration.
 

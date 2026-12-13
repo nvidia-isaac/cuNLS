@@ -26,13 +26,16 @@
 #include "cunls/common/helper.h"
 #include "cunls/common/log.h"
 #include "cunls/minimizer/device_reduction.h"
-#include "cunls/minimizer/ransac_minimizer.h"
-#include "cunls/minimizer/residual_batch.h"
+#include "cunls/minimizer/problem/residual_batch.h"
+#include "cunls/minimizer/ransac/ransac_minimizer.h"
 
 namespace cunls {
 namespace ransac_internal {
 
 namespace {
+
+/** The summary of a run with its RANSAC statistics, filled step by step. */
+struct RunResult : MinimizerSummary, RansacStatistics {};
 
 void ValidateOptions(const RansacMinimizerOptions &o) {
   if (o.hypotheses_per_round == 0) {
@@ -57,29 +60,6 @@ T CopyScalarToHost(cudaStream_t stream, const T *device) {
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(&value, device, sizeof(T), cudaMemcpyDeviceToHost, stream));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   return value;
-}
-
-void Prepare(cudaStream_t stream, const Problem &problem, const RansacMinimizerOptions &options,
-             RansacContext &c) {
-  problem.CheckSizes();  // cheap host-only guard; see Problem::CheckSizes
-  ValidateOptions(options);
-  // The structure check on this stream (Problem::Validate), with its fix.
-  const std::string structure_error = problem.FindStructureError(stream);
-  if (!structure_error.empty()) {
-    FailConfiguration("RANSAC: " + structure_error);
-  }
-  c.has_run = false;
-  c.layout.Build(problem, options);
-  const int k = static_cast<int>(options.hypotheses_per_round);
-  c.hypotheses.Allocate(stream, c.layout, options, SlotRows::kMinimalSamples, k);
-  c.refinement.Allocate(stream, c.layout, options, SlotRows::kAllMasked, 1);
-  c.best.Allocate(stream, c.layout, options, SlotRows::kNone, 1);
-  // Fallback when no hypothesis is ever selected (e.g. every sample degenerate):
-  // the refinement then starts from the initial guess.
-  c.best.LoadInitialGuess(stream, c.layout);
-  c.scorer.Allocate(c.layout, options, k);
-  c.selected.resize(1);
-  c.cost_history.resize(std::max<size_t>(options.final_iterations, 1));
 }
 
 /** Total cost at the problem's states (the initial guess), read back. */
@@ -143,7 +123,7 @@ bool EnoughHypotheses(size_t drawn, const RansacMinimizerOptions &options, const
 }
 
 void RunRounds(cudaStream_t stream, const RansacMinimizerOptions &options,
-               const SolverSettings &settings, RansacContext &c, RansacSummary &summary) {
+               const SolverSettings &settings, RansacContext &c, RunResult &summary) {
   LaunchInitStats(stream, c.stats.data());
   size_t drawn = 0;
   for (size_t round = 0; round < options.max_rounds; ++round) {
@@ -159,7 +139,7 @@ void RunRounds(cudaStream_t stream, const RansacMinimizerOptions &options,
   summary.num_hypotheses = drawn;
 }
 
-void RevertRefinementIfWorse(cudaStream_t stream, RansacContext &c, RansacSummary &summary) {
+void RevertRefinementIfWorse(cudaStream_t stream, RansacContext &c, RunResult &summary) {
   const float refined = CopyScalarToHost(stream, c.refinement.score());
   ReadStats(stream, c);
   const float best = c.host_stats.data()->best_score;
@@ -175,7 +155,7 @@ void RevertRefinementIfWorse(cudaStream_t stream, RansacContext &c, RansacSummar
 }
 
 void ReadRefinement(cudaStream_t stream, const RansacMinimizerOptions &options, RansacContext &c,
-                    RansacSummary &summary) {
+                    RunResult &summary) {
   const int iterations = CopyScalarToHost(stream, c.refinement.iterations());
   const int inliers = CopyScalarToHost(stream, c.refinement.inliers());
   summary.final_cost = CopyScalarToHost(stream, c.refinement.cost());
@@ -192,7 +172,7 @@ void ReadRefinement(cudaStream_t stream, const RansacMinimizerOptions &options, 
 }
 
 void Refine(cudaStream_t stream, const RansacMinimizerOptions &options,
-            const SolverSettings &settings, RansacContext &c, RansacSummary &summary) {
+            const SolverSettings &settings, RansacContext &c, RunResult &summary) {
   c.refinement.CopyFrom(stream, c.layout, c.best);
   c.refinement.Classify(stream, c.layout);
   c.refinement.ResetSolver(stream, settings.initial_lambda);
@@ -216,7 +196,7 @@ void Refine(cudaStream_t stream, const RansacMinimizerOptions &options,
  * Whether the refinement's cost stopped changing over its last iterations (it
  * can run to final_iterations at the minimum while its damping grows).
  */
-bool Stalled(const RansacSummary &summary) {
+bool Stalled(const RunResult &summary) {
   const auto &costs = summary.iteration_costs;
   if (costs.size() < 2) return false;
   const float before = costs[costs.size() - 2], after = costs.back();
@@ -224,8 +204,8 @@ bool Stalled(const RansacSummary &summary) {
          before - after <= 1e-6f * std::max(std::fabs(before), 1e-30f);
 }
 
-/** RansacSummary::termination_reason and message (see RansacSummary). */
-void Describe(const RansacMinimizerOptions &options, size_t total_sampled, RansacSummary &summary) {
+/** The termination_reason and message of a run (see RansacMinimizer::Minimize). */
+void Describe(const RansacMinimizerOptions &options, size_t total_sampled, RunResult &summary) {
   if (summary.num_valid_hypotheses == 0) {
     summary.termination_reason = TerminationReason::NonFiniteStep;
   } else if (!std::isfinite(summary.final_cost)) {
@@ -262,13 +242,36 @@ void Describe(const RansacMinimizerOptions &options, size_t total_sampled, Ransa
 
 }  // namespace
 
-RansacSummary RunRansac(cudaStream_t stream, Problem &problem,
-                        const RansacMinimizerOptions &options, const SolverSettings &settings,
-                        RansacContext &c) {
+void Prepare(cudaStream_t stream, const Problem &problem, const RansacMinimizerOptions &options,
+             RansacContext &c) {
+  problem.CheckSizes();  // cheap host-only guard; see Problem::CheckSizes
+  ValidateOptions(options);
+  // The structure check on this stream (Problem::Validate), with its fix.
+  const std::string structure_error = problem.FindStructureError(stream);
+  if (!structure_error.empty()) {
+    FailConfiguration("RANSAC: " + structure_error);
+  }
+  c.has_run = false;
+  c.layout.Build(problem, options);
+  const int k = static_cast<int>(options.hypotheses_per_round);
+  c.hypotheses.Allocate(stream, c.layout, options, SlotRows::kMinimalSamples, k);
+  c.refinement.Allocate(stream, c.layout, options, SlotRows::kAllMasked, 1);
+  c.best.Allocate(stream, c.layout, options, SlotRows::kNone, 1);
+  // Fallback when no hypothesis is ever selected (e.g. every sample degenerate):
+  // the refinement then starts from the initial guess.
+  c.best.LoadInitialGuess(stream, c.layout);
+  c.scorer.Allocate(c.layout, options, k);
+  c.selected.resize(1);
+  c.cost_history.resize(std::max<size_t>(options.final_iterations, 1));
+}
+
+MinimizerSummary RunRansac(cudaStream_t stream, Problem &problem,
+                           const RansacMinimizerOptions &options, const SolverSettings &settings,
+                           RansacContext &c, RansacStatistics &statistics) {
   if (c.stats.size() < 1) c.stats.resize(1);
   Prepare(stream, problem, options, c);
   const auto start = std::chrono::steady_clock::now();
-  RansacSummary summary;
+  RunResult summary;
   summary.initial_cost = InitialCost(stream, problem, c);
   RunRounds(stream, options, settings, c, summary);
   Refine(stream, options, settings, c, summary);
@@ -278,6 +281,7 @@ RansacSummary RunRansac(cudaStream_t stream, Problem &problem,
   summary.solve_time_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   LogMessage("{}", summary.message);
+  statistics = summary;
   return summary;
 }
 

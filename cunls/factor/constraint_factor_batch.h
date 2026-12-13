@@ -97,7 +97,21 @@ class ConstraintFactorBatchBase : public FactorBatch {
   float *Penalties() { return penalties_.data(); }
   const float *Penalties() const { return penalties_.data(); }
 
-  /** @brief Sets every multiplier to 0 (asynchronous on `stream`). */
+  /**
+   * @brief Device array of Capacity() violations, one per factor: the
+   * violation of its constraint batch in its subproblem at the last outer
+   * iteration of an AugmentedLagrangianMinimizer (written at the end of every
+   * call; +inf before any). An augmented Lagrangian that warm-starts from the
+   * batch (another minimizer's solve) judges its first violation decrease
+   * against it, as the minimizer that wrote it would have.
+   */
+  float *PreviousViolations() { return previous_violations_.data(); }
+  const float *PreviousViolations() const { return previous_violations_.data(); }
+
+  /**
+   * @brief Sets every multiplier to 0 and every previous violation to +inf
+   * (asynchronous on `stream`).
+   */
   void ResetMultipliers(cudaStream_t stream);
 
   /** @brief Sets the penalty of every factor to `penalty` (asynchronous on `stream`). */
@@ -119,8 +133,8 @@ class ConstraintFactorBatchBase : public FactorBatch {
                                       const int *factor_ids, size_t num_factor_ids) const = 0;
 
   /**
-   * @brief Allocates the multipliers (zero) and penalties (kDefaultPenalty)
-   * for Capacity() factors. Subclass constructors call it once their
+   * @brief Allocates the multipliers (zero), penalties (kDefaultPenalty) and
+   * previous violations (+inf) for Capacity() factors. Subclass constructors call it once their
    * Capacity() and ResidualsSize() are valid.
    */
   void AllocateMultipliers();
@@ -130,6 +144,7 @@ class ConstraintFactorBatchBase : public FactorBatch {
   float scale_;
   dvector<float> multipliers_;
   dvector<float> penalties_;
+  dvector<float> previous_violations_;
 };
 
 /**
