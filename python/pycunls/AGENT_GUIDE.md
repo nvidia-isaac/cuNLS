@@ -22,6 +22,7 @@ the environment. Every class and function also documents itself: `help(pycunls.X
 | a robot objective of your own (look-at, stay above a table, clearance, a frame relative to an object pose) | an existing factor on a link frame view through `LinkFrameFactorBatch` (`FrameView.Pose`: SE3 factors; `Position`: vector factors such as `HalfspaceFactorBatch3`; `Orientation`: SO3 factors), or your own: `pycunls.warp.WarpFunctionFactorBatch` (a residual function of poses, rotations and vectors; autodiff Jacobian) or a `WarpFactorBatch` (analytic) | `python/examples/robot_custom_objective.py`, `docs/sphinx/articulations.rst` |
 | a robot with closed loops or mimic joints | the same, plus `pycunls.articulation.loop_closure(...)` constraints / `MimicJointFactorBatch` wrapped in `ConstraintFactorBatch(..., ConstraintKind.Equality)` | `docs/sphinx/articulations.rst` |
 | a residual no built-in factor computes, inside a larger graph | a Warp factor (`pycunls.warp.WarpFactorBatch`) | `python/examples/custom_warp_factor.py` |
+| a solve inside a PyTorch model, trained end to end (learned factors, weights, measurements) | `pycunls.torch` (section 8; `pip install "pycunls-cu13[torch]"`) | `python/examples/torch_factors.py`, `docs/sphinx/pytorch.rst` |
 
 `pycunls.catalog("factor")` lists the built-in factors; `pycunls.describe(name)` gives one's
 states, residual, measurement layout and conventions.
@@ -208,3 +209,37 @@ summary = pycunls.LevenbergMarquardtMinimizer().minimize(pycunls.CudaStream(), p
 print(summary.report())
 T = poses.numpy()                                 # poses is updated in place
 ```
+
+## 8. PyTorch: differentiable solves with `pycunls.torch`
+
+```python
+import torch, pycunls.torch as pt
+
+class PoseBetween(pt.Factor):                     # an nn.Module: parameters train through the solve
+    def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
+        return (delta @ a.between(b)).log()        # [n, 6]
+
+between, solver = PoseBetween(), pt.Solver()      # create once (submodules), not per call
+p = pt.Problem()                                  # pt.Problem(batch_size=B) for a batch
+x = p.add_state(pt.SE3, N, init=init, fixed=0)    # init: a pt.SE3 [N] or its 4x4 matrices
+p.add_factor(between, x[ia], x[ib], delta=delta)  # delta: pt.SE3 [M], e.g. pt.SE3.exp(rotation=w, translation=v)
+sol = solver(p)[x]                                # pt.SE3 [N]; differentiable (implicit differentiation)
+loss = sol[-1].minus(goal).square().sum()
+```
+
+- Values are typed groups (`pt.SO2`, `pt.SE2`, `pt.Sim2`, `pt.SO3`, `pt.SE3`, `pt.Sim3`), vectors
+  (`pt.Vector(n)`: plain tensors) and robots (`pt.Articulation(topology)`: `q.link(i)` is a link's
+  `pt.SE3`). Build them from textbook quantities: `from_rt(R, t)`, `from_quaternion(q, t,
+  order="xyzw")` (order is required), `from_rotvec`, `from_xytheta`, `from_rts(R, t, s)`,
+  `from_matrix(M)` (Sim: `[sR t; 0 1]`); read `.rotation`, `.translation`, `.scale`, `.matrix()`.
+- Operations: `X @ Y` (compose), `X.act(p)` (move points; `X @ tensor` raises), `X.inv()`,
+  `X.between(Y)` (X⁻¹Y), `X.log()`, `G.exp(xi)` or `G.exp(rotation=..., translation=...)`,
+  `X.plus(xi)` / `X.minus(Y)` (the solver's ⊞ / ⊟), `X.adjoint()`; all batched, broadcasting.
+- Residuals return `[n, m]` tensors (`log()` / `minus()`, not matrix differences); no `.item()`
+  or Python branches on values (the solver warns when a factor does not compile into one graph).
+- Gradients reach factor parameters, data, `weight=`, and fixed states' values; free states'
+  initial values get none. Exact at zero residual, Gauss-Newton approximate otherwise;
+  `solver.backward_summary` reports non-converged subproblems.
+- `pt.ManifoldParameter(pt.SE3.identity())` trains a pose with any `torch.optim` optimizer (its
+  `.value` is a `pt.SE3`; it rebases itself after each optimizer step).
+- No factor library: copy from `python/examples/torch_factors.py`.

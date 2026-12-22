@@ -1,4 +1,5 @@
 add_library(cunls_minimizer OBJECT
+  backward/solution_gradient.cu
   constrained/augmented_lagrangian_minimizer.cu
   constrained/constraint_rows.cu
   constrained/interior_point_qp.cu

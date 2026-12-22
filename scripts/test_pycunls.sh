@@ -18,6 +18,13 @@ fi
 # Test with the Python the wheel was built for (its tag, e.g. cp313), in a fresh environment.
 tag=$(basename "${wheels[0]}" | cut -d- -f3)
 uv venv --seed --python "${tag:2:1}.${tag:3}" /tmp/test-venv
+# The PyTorch layer's tests need a CUDA 13 torch, from PyTorch's index (PyPI's default build may
+# target another CUDA). WITH_TORCH=0 tests without torch (pycunls must not need it);
+# TORCH_REQUIREMENT (e.g. "torch==2.9.*") pins the release, empty: the newest.
+if [ "${WITH_TORCH:-1}" != "0" ]; then
+  /tmp/test-venv/bin/python -m pip install "${TORCH_REQUIREMENT:-torch}" \
+    --index-url https://download.pytorch.org/whl/cu130
+fi
 # WARP_REQUIREMENT (e.g. "warp-lang==1.18.*") constrains Warp; empty: the newest the wheel allows.
 /tmp/test-venv/bin/python -m pip install "${wheels[0]}[test]" ${WARP_REQUIREMENT:+"$WARP_REQUIREMENT"}
 cd /cunls

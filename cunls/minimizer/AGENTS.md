@@ -13,7 +13,8 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   Hessian structure and assembly, BSR / CSR helpers);
 - `unconstrained/`: Gauss-Newton and Levenberg-Marquardt;
 - `constrained/`: the augmented Lagrangian and SQP (with its interior-point QP);
-- `ransac/`: the RANSAC minimizers and their internals.
+- `ransac/`: the RANSAC minimizers and their internals;
+- `backward/`: `SolutionGradient`, the backward pass of a solve.
 
 ## Files
 
@@ -94,6 +95,13 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   (one kernel for H and rhs), `linear_system/bsr_matrix.h`, `linear_system/sparse_matrix.h` (CSR
   diagonal positions / extraction, SpMV, element-wise ops), `problem/minimizer_state.h`
   (snapshots).
+- `backward/solution_gradient.h`: `SolutionGradient` (with `BackwardStatus`, `BackwardSummary`):
+  implicit differentiation of a GN / LM / AL solution. `internal::LinearizeAtSolution` (minimizer.h;
+  the AL's overload holds its active bounds) rebuilds the minimizer's system at the solution;
+  `Backward` solves (H + μ diag H) λ = x̄ with it (one factorization, `row_active` null) and
+  writes λ, r̄ = -J λ (pulled back through robust losses by `ResidualBatch::PullBackCotangents`
+  and through AL rows by `ConstraintFactorBatchBase::PullBackCotangents`) and the constant
+  states' gradients. Allocates nothing after `Initialize`; nothing read back in real time.
 - `ransac/ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64), a
   `Minimizer` (one subproblem; `Minimize` returns the refinement's summary, `Statistics()` the
   rounds and inliers, `Initialize` runs `Prepare`; it always synchronizes, so a capturing stream

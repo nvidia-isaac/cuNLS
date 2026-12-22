@@ -54,6 +54,7 @@ Guides
    imu
    linear_solvers
    mpc
+   pytorch
    custom_factors_and_states
    numeric_jacobians
 

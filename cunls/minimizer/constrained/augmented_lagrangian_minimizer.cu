@@ -618,6 +618,26 @@ void AugmentedLagrangianMinimizer::Initialize(cudaStream_t stream, const Problem
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
 }
 
+internal::SolutionLinearization internal::LinearizeAtSolution(AugmentedLagrangianMinimizer &al,
+                                                              cudaStream_t stream,
+                                                              const Problem &problem) {
+  if (al.problem_ != &problem) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the problem is not the one the augmented-Lagrangian "
+        "minimizer solved last (got another problem, expected that of the last Minimize call). "
+        "Fix: call Minimize(stream, problem) first.");
+  }
+  SystemRestriction hold_bounds;
+  if (!al.bounded_.empty()) {
+    hold_bounds = [&al](cudaStream_t s, const MinimizerState &state,
+                        SystemModifications &modifications, dvector<float> &rhs,
+                        const dvector<float> *step) {
+      return al.HoldActiveBounds(s, state, modifications, rhs, step);
+    };
+  }
+  return LinearizeAtSolution(al.minimizer_, stream, problem, hold_bounds);
+}
+
 MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Problem &problem) {
   problem.CheckDevice("AugmentedLagrangianMinimizer::Minimize", stream, &device_);
   // A robust loss on the objective is fine (the inner solver applies it); on a

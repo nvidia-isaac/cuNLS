@@ -63,11 +63,23 @@ def test_named_pycunls_api_exists():
         for name in re.findall(r"\bpycunls\.([A-Za-z_]\w*)", f.read_text()):
             if name == "X" or hasattr(pycunls, name):  # X: the placeholder in help(pycunls.X)
                 continue
+            if name == "torch" and importlib.util.find_spec("torch") is None:
+                continue                 # the PyTorch layer, an optional extra: see below
             try:
                 importlib.import_module(f"pycunls.{name}")
             except ImportError:
                 missing.add(f"{f.relative_to(REPO)}: pycunls.{name}")
     assert not missing, "docs name API that does not exist:\n" + "\n".join(sorted(missing))
+
+
+def test_named_pycunls_torch_api_exists():
+    """``pycunls.torch.X`` names in the docs exist (needs the optional PyTorch extra)."""
+    pytest.importorskip("torch")
+    pt = importlib.import_module("pycunls.torch")
+    missing = sorted({f"{f.relative_to(REPO)}: pycunls.torch.{name}" for f in _doc_files()
+                      for name in re.findall(r"\bpycunls\.torch\.([A-Za-z_]\w*)", f.read_text())
+                      if not hasattr(pt, name)})
+    assert not missing, "docs name pycunls.torch API that does not exist:\n" + "\n".join(missing)
 
 
 def test_every_public_name_is_documented():

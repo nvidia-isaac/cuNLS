@@ -161,6 +161,22 @@ class ResidualBatch {
   bool ApplyLoss(cudaStream_t stream, float *workspace, float *residuals, float *cost,
                  float *jacobians) const;
 
+  /**
+   * @brief Maps cotangents of the loss-scaled residuals (the residuals
+   * Evaluate() returns) to cotangents of the raw residuals: r̄_raw = C r̄ per
+   * factor, with C the correction Evaluate() applies to each Jacobian column
+   * (the Triggs correction, symmetric). Used by SolutionGradient::Backward.
+   * Without a loss function C = I and nothing is done. Asynchronous.
+   *
+   * @param stream CUDA stream.
+   * @param workspace Scratch of ResidualBatchWorkspaceNumFloats(NumActiveFactors()) floats.
+   * @param raw_residuals The raw residuals of every active factor (natural
+   *        order) at the states of the cotangents (read only).
+   * @param cotangents NumActiveFactors() x ResidualsSize() cotangents, mapped in place.
+   */
+  void PullBackCotangents(cudaStream_t stream, float *workspace, const float *raw_residuals,
+                          float *cotangents) const;
+
  private:
   /** @brief ApplyLoss over `num_items` residual blocks. */
   bool ApplyLossToItems(cudaStream_t stream, float *workspace, float *residuals, float *cost,

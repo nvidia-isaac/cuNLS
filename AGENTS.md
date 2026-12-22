@@ -34,12 +34,16 @@ CI runs the same four commands, parameterized by `CUDA_VERSION` / `UBUNTU_VERSIO
   versions, `AugmentedLagrangianMinimizer` (constraints, box bounds; its own LM inner solves) and
   `SequentialQuadraticMinimizer` (the same constraints and bounds by SQP: a batched interior-point
   QP per iteration with elastic rows, no augmented-Lagrangian penalties) solve; a problem runs
-  on the device of its states (`Problem::Device`). Umbrella header: `cunls/cunls.h`.
+  on the device of its states (`Problem::Device`). `SolutionGradient` differentiates a GN / LM /
+  AL solution (implicit differentiation, one linear solve). Umbrella header: `cunls/cunls.h`.
 - `python/pycunls`: bindings plus `fitting.py` (`fit`), `builder.py` (`ProblemBuilder`, `solve`),
   `diagnostics.py`, `catalog.py`, `articulation.py`, `mpc.py`, `warp.py` (`WarpFactorBatch`,
   `WarpStateBatch`, `WarpFunctionFactorBatch`). Every `stream=` also takes a `wp.Stream` or any
-  `__cuda_stream__` object. `AGENT_GUIDE.md` ships in the wheel (`python -m pycunls guide`); its
-  section 4 lists the conventions users must get right.
+  `__cuda_stream__` object. `pycunls.torch` (optional extra `[torch]`): differentiable solves in
+  PyTorch, factors written in PyTorch on typed manifold values (`pt.SE3`, ...), no factor
+  library (`python/examples/torch_factors.py`); guide `docs/sphinx/pytorch.rst`. `AGENT_GUIDE.md`
+  ships in the wheel (`python -m pycunls guide`); its section 4 lists the conventions users must
+  get right.
 
 ## How to write library code
 
@@ -58,9 +62,12 @@ CI runs the same four commands, parameterized by `CUDA_VERSION` / `UBUNTU_VERSIO
    table, as `python/pycunls/catalog.py`); no tiny shared `.cuh` headers; a base class holds only
    what every subclass shares.
 7. No automatic backend switching: the linear solver is an explicit choice.
-8. Docs stay consistent: `python/tests/test_docs_consistency.py` checks paths and `pycunls.X`
+8. Nothing in this repository includes PyTorch headers or links libtorch: `pycunls.torch` is pure
+   Python on torch's public API, so one wheel serves every torch release (no torch x CUDA build
+   matrix). Manifolds are defined in C++ only.
+9. Docs stay consistent: `python/tests/test_docs_consistency.py` checks paths and `pycunls.X`
    names in docs and `AGENTS.md`; the Sphinx build has no warnings; `llms.txt` is generated.
-9. Agent-facing doc or API changes must not lower the pass rate of `scripts/run_agent_eval.sh`
+10. Agent-facing doc or API changes must not lower the pass rate of `scripts/run_agent_eval.sh`
    (tasks in `python/agent_tasks`).
 
 ## CI and build principles

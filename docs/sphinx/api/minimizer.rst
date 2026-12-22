@@ -576,6 +576,41 @@ Levenberg-Marquardt steps, each hypothesis with its own damping.
    stats = ransac.statistics()
    print(summary.termination_reason, stats.num_inliers, stats.inlier_ratio)
 
+.. _py-solution-gradient-label:
+
+--------------------------------------------------------------------------------
+``pycunls.SolutionGradient``
+--------------------------------------------------------------------------------
+
+The gradient of a loss on a minimizer's solution with respect to the problem's
+inputs, by implicit differentiation: one linear solve with the minimizer's own
+system (the C++ :ref:`solution-gradient-class-label`). ``pycunls.torch`` builds
+its differentiable solves on it (:doc:`../pytorch`); use it directly for
+problems built from factor batches.
+
+.. code-block:: python
+
+   minimizer.minimize(stream, problem)
+   gradient = pycunls.SolutionGradient(minimizer, damping=0.0)   # GN, LM or augmented Lagrangian
+   gradient.initialize(stream, problem)                          # once per structure
+   xbar = torch.from_dlpack(gradient.solution_cotangents(0))     # write dL/dx* (tangent rows)
+   xbar.copy_(...)
+   summary = gradient.backward(stream, problem)                  # a BackwardSummary
+   rbar = torch.from_dlpack(gradient.residual_cotangents(0))     # dL/dr of residual batch 0
+
+- **solution_cotangents(k)** [in]: dL/dx* of state batch ``k``, one tangent row
+  per state (rows of constant states ignored); a writable CUDA array.
+- **adjoints(k)** [out]: λ = (H + μ diag H)⁻¹ x̄; dL/dθ = -λᵀ ∂(∇F)/∂θ for any
+  input θ.
+- **residual_cotangents(i)** [out]: dL/dr of residual batch ``i``'s raw
+  residuals (before the robust loss; for constraint batches, of the constraint
+  values). The gradient of a factor's input z is (∂r/∂z)ᵀ r̄ plus the part
+  through the Jacobians, -Σ rᵀ ∂(J λ)/∂z, which is zero at zero residual.
+- **constant_state_gradients(k)** [out]: dL/d(state) of the constant states.
+- ``pycunls.BackwardStatus`` (per subproblem: ``Ok``, ``NoFreeStates``,
+  ``NotConverged``, ``SingularSystem``) and ``pycunls.BackwardSummary``
+  (``status``, ``num_problems_by_status``, ``message``, ``time_ms``).
+
 .. _py-problem-label:
 
 --------------------------------------------------------------------------------
@@ -1587,6 +1622,47 @@ runs one kernel per residual batch, one warp per factor. Each warp stages
 :math:`J_f` and :math:`r_f` in shared memory, forms
 :math:`H_f = J_f^T J_f` and :math:`b_f = -J_f^T r_f`, and scatter-adds both into
 the global system.
+
+.. _solution-gradient-class-label:
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+:code:`SolutionGradient`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Purpose:** The backward pass of a solve (header
+:code:`cunls/minimizer/backward/solution_gradient.h`). A solve is a function
+:math:`x^* = \mathrm{solve}(\theta)` of everything its residuals read besides
+the free states (factor data, the values of constant states). At :math:`x^*`
+the cost gradient vanishes, so :math:`dx^*/d\theta = -H^{-1}\,\partial^2 F /
+\partial x \partial \theta` with the Gauss-Newton :math:`H = J^T J` of the
+solve. For a loss with cotangent :math:`\bar x = dL/dx^*`, :code:`Backward()`
+solves :math:`(H + \mu\,\mathrm{diag}\,H)\,\lambda = \bar x` once with the
+minimizer's linear system and writes the adjoints :math:`\lambda`, the residual
+cotangents :math:`\bar r = -J\lambda` (pulled back through robust losses and
+augmented-Lagrangian rows) and the constant states' gradients.
+
+**Usage:** after :code:`minimizer.Minimize(stream, problem)` with a
+:code:`GaussNewtonMinimizer`, :code:`LevenbergMarquardtMinimizer` or
+:code:`AugmentedLagrangianMinimizer` (others throw): construct
+:code:`SolutionGradient(minimizer, {damping})`, call :code:`Initialize(stream,
+problem)` once per structure, write :code:`SolutionCotangents(k)`, call
+:code:`Backward(stream, problem)`, read :code:`Adjoints(k)`,
+:code:`ResidualCotangents(i)`, :code:`ConstantStateGradients(k)`.
+:code:`Backward()` allocates nothing and, with :code:`MinimizerOptions::real_time`,
+reads nothing back, so it can be captured in a CUDA graph.
+
+**Accuracy:** exact for linear least squares and at zero residual; otherwise it
+drops the second-order residual terms :math:`\sum_i r_i \nabla^2 r_i` of the
+Hessian. Robust losses: the robust weights are frozen at the solution in
+:math:`H`. Bounds: a component held at an active bound has zero sensitivity.
+Constraints: differentiated through the augmented-Lagrangian rows (the KKT
+sensitivity up to :math:`O(1/\rho)`).
+
+**Result:** a :code:`BackwardSummary`: the most severe :code:`BackwardStatus`
+over the subproblems (:code:`kOk`, :code:`kNoFreeStates`,
+:code:`kNotConverged`: the forward solve stopped early, :code:`kSingularSystem`:
+:math:`H` not factorable at the solution, zero gradients), the counts per status
+and a message with the fix.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Hessian storage

@@ -180,6 +180,20 @@ class ArticulationTopology {
   const std::vector<float> &UpperLimits() const { return upper_; }
   /** @brief Coordinate of each scalar DOF, -1 for BALL and FREE DOFs (host copy, T entries). */
   const std::vector<int> &ScalarCoord() const { return scalar_coord_; }
+  /** @brief ArticulationJointType of each joint, in the description's order (host copy, J). */
+  const std::vector<int> &JointTypes() const { return joint_type_; }
+  /** @brief First coordinate of each joint, then C (host copy, J + 1 entries). */
+  const std::vector<int> &JointQStart() const { return q_start_; }
+  /** @brief First DOF of each joint, then T (host copy, J + 1 entries). */
+  const std::vector<int> &JointQdStart() const { return qd_start_; }
+  /**
+   * @brief Whether DOF `dof` moves link `link` (the ancestor bitsets the
+   * kinematic kernels use; host copy).
+   */
+  bool MovesLink(int dof, int link) const {
+    const int words = (view_.num_dofs + 31) / 32;
+    return (ancestors_[size_t(link) * (words > 0 ? words : 1) + dof / 32] >> (dof % 32)) & 1u;
+  }
 
   /** @brief Device arrays for kernels (valid for the lifetime of this object). */
   const DeviceView &View() const { return view_; }
@@ -189,8 +203,10 @@ class ArticulationTopology {
   bool has_limits_ = false;
   std::vector<float> lower_, upper_;
   std::vector<int> scalar_coord_;
-  dvector<int> d_ints_;      ///< All integer arrays of view_, back to back.
-  dvector<float> d_floats_;  ///< All float arrays of view_, back to back.
+  std::vector<int> joint_type_, q_start_, qd_start_;
+  std::vector<unsigned> ancestors_;  ///< Host copy of the ancestor bitsets (MovesLink).
+  dvector<int> d_ints_;              ///< All integer arrays of view_, back to back.
+  dvector<float> d_floats_;          ///< All float arrays of view_, back to back.
   dvector<unsigned> d_ancestors_;
 };
 
