@@ -29,6 +29,7 @@ segments of its problems.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import difflib
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -38,16 +39,42 @@ import torch
 
 from ._factor import Factor
 from ._groups import Group
-from ._kinds import ArticulationValue, Kind, kind_of
+from ._kinds import Articulation, ArticulationValue, Kind, kind_of
+
+
+def device_ints(values: np.ndarray, key: tuple) -> torch.Tensor:
+    """``values`` (int64) on the current GPU, uploaded once per ``key``: repeated problems of a
+    structure reuse it, so a step can be captured in a CUDA graph (no upload inside)."""
+    device = torch.cuda.current_device()
+    full = key + (device,)
+    out = _DEVICE_INTS.get(full)
+    if out is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "pycunls.torch: a problem layout not seen before, inside a CUDA graph capture "
+                "(its index tensor needs an upload). Fix: run the step once with these counts "
+                "before capturing it.")
+        out = torch.as_tensor(np.ascontiguousarray(values, dtype=np.int64),
+                              device=torch.device("cuda", device))
+        _DEVICE_INTS[full] = out
+        while len(_DEVICE_INTS) > 1024:
+            _DEVICE_INTS.popitem(last=False)
+    else:
+        _DEVICE_INTS.move_to_end(full)
+    return out
+
+
+_DEVICE_INTS: "collections.OrderedDict[tuple, torch.Tensor]" = collections.OrderedDict()
 
 
 def _rows(counts: np.ndarray, width: int) -> Optional[torch.Tensor]:
     """The flat indices of the real rows of ``[reps, width]`` padded values (None: all are
-    real). Computed on the host: a boolean mask would make PyTorch wait for the device."""
+    real). Computed on the host (a boolean mask would make PyTorch wait for the device) and
+    uploaded once per layout."""
     if counts.size == 0 or (counts == width).all():
         return None
-    rows = np.flatnonzero(np.arange(width)[None, :] < counts[:, None])
-    return torch.as_tensor(rows, device=torch.device("cuda", torch.cuda.current_device()))
+    return device_ints(np.flatnonzero(np.arange(width)[None, :] < counts[:, None]),
+                       ("rows", counts.tobytes(), width))
 
 
 def flatten_padded(values: torch.Tensor, counts: np.ndarray) -> torch.Tensor:
@@ -254,7 +281,8 @@ class Problem:
         return handle
 
     def add_factor(self, factor: Factor, *states, weight: Any = None,
-                   loss: Any = None, count: Any = None, **data: Any) -> None:
+                   loss: Any = None, loss_scale: float = 1.0, count: Any = None,
+                   **data: Any) -> None:
         """Adds factors: one per connected state, ``n`` per instance.
 
         Args:
@@ -269,8 +297,11 @@ class Problem:
             weight: Scales the factors' residuals: a number, or per factor ``[n]`` (batched
                 ``[B, n]``, size-1 dimensions broadcast). A value like the data: it gets a
                 gradient (learned confidences), and changing it never sets the problem up again.
-            loss: A robust loss (a ``pycunls`` loss batch, e.g.
-                ``pycunls.HuberLossFunctionBatch(0.1)``); differentiated exactly.
+            loss: A robust loss: ``"huber"``, ``"cauchy"``, ``"soft_l1"``, ``"tukey"`` (with
+                ``loss_scale``, the residual norm where it starts to down-weight) or a
+                ``pycunls`` loss batch (e.g. ``pycunls.HuberLossFunctionBatch(0.1)``, created
+                once); differentiated exactly.
+            loss_scale: See ``loss``.
             count: Factors per instance when no slot gives n (every slot one state): a number or
                 per instance ``[B]`` (K correspondences per scene, data padded to the largest).
             **data: The factor's data by name (its residual arguments that are not states), each
@@ -281,7 +312,8 @@ class Problem:
                 (``pt.Data(pt.SE3)``) takes a group value or its textbook matrices. Data with a
                 Python default in ``residual`` may be left out.
         """
-        self._factors.append(self._factor_set("add_factor", factor, states, data, loss, weight,
+        self._factors.append(self._factor_set("add_factor", factor, states, data,
+                                              _named_loss(loss, loss_scale), weight,
                                               None, count))
 
     def add_constraint(self, factor: Factor, *states,
@@ -407,6 +439,10 @@ class Problem:
     @staticmethod
     def _kind(kind: Any) -> Kind:
         out = kind_of(kind)
+        if kind is Articulation:
+            raise TypeError("Problem.add_state: pt.Articulation needs its robot (got the class, "
+                            "which annotates factor arguments). Fix: pass "
+                            "pt.Articulation(topology).")
         if out is None:
             raise TypeError(f"Problem.add_state: the kind must be pt.Vector(n), a group (pt.SO2, "
                             f"pt.SE2, pt.Sim2, pt.SO3, pt.SE3, pt.Sim3) or a pt.Articulation (got "
@@ -589,8 +625,12 @@ class Problem:
 
     def _data(self, method: str, name: str, value: Any, lead: Tuple[int, ...], n: int,
               padded: bool) -> torch.Tensor:
-        """A data value as ``[reps, n, *item]``."""
-        value = self._tensor(value)
+        """A data value as ``[reps, n, *item]``. Integer tensors and arrays stay integers
+        (int32: indices); everything else is float32."""
+        integer = ((isinstance(value, torch.Tensor) and not value.dtype.is_floating_point
+                    and value.dtype != torch.bool)
+                   or (isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.integer)))
+        value = self._tensor(value, torch.int32 if integer else torch.float32)
         if value.dim() == 0:
             return value.expand((self._size, n))
         if value.dim() < len(lead) + 1:
@@ -608,6 +648,25 @@ class Problem:
         item = tuple(value.shape[len(lead) + 1:])
         value = value.expand(want + item)
         return value.reshape((self._size, n) + item) if lead else value[None]
+
+
+#: Losses given by name, one object per (name, scale): the setup of a structure is keyed by the
+#: loss object, so equal names must give the same object.
+_LOSSES: Dict[tuple, Any] = {}
+
+
+def _named_loss(loss: Any, scale: float) -> Any:
+    """A ``pycunls`` loss batch for ``loss`` (a name, a loss batch, or None)."""
+    if not isinstance(loss, str):
+        return loss
+    from ..fitting import _loss
+    key = (loss, float(scale))
+    if key not in _LOSSES:
+        try:
+            _LOSSES[key] = _loss(loss, scale)
+        except ValueError as e:
+            raise ValueError(f"Problem.add_factor: {e}. Fix: pass one of those names.") from None
+    return _LOSSES[key]
 
 
 def _ragged(counts: np.ndarray) -> bool:

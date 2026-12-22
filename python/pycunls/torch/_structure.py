@@ -65,6 +65,11 @@ class FactorBlock:
     evaluated: TorchFactorBatch              # what cuNLS evaluates
     spec: FactorSpec
     rho: Optional[torch.Tensor] = None       # [total n, 3] ρ, ρ', ρ'' of a robust loss
+    #: Constraint sets: views of the batch's augmented-Lagrangian multipliers and penalties.
+    multipliers: Optional[torch.Tensor] = None
+    penalties: Optional[torch.Tensor] = None
+    #: The module state the recorded evaluations were made with (see Structure.check_modules).
+    guard: Any = None
 
     @property
     def module(self) -> Factor:
@@ -119,6 +124,31 @@ class Structure:
             b.set = dataclasses.replace(b.set, segments=[])
         for f in self.factors:
             f.set = dataclasses.replace(f.set, segments=[])
+
+    def check_modules(self) -> None:
+        """Forgets the recorded evaluations of every factor whose module changed since they were
+        recorded (train / eval mode, a replaced parameter or buffer, a plain attribute): a
+        recorded CUDA graph replays the module as it was."""
+        for block in self.factors:
+            guard = _module_guard(block.module)
+            if guard != block.guard:
+                if block.guard is not None:
+                    block.evaluated.reset()
+                block.guard = guard
+
+    def constraint_state(self) -> List[torch.Tensor]:
+        """Copies of the constraint sets' multipliers and penalties (the backward pass of a
+        constrained solve linearizes with them)."""
+        return [t.clone() for b in self.factors if b.multipliers is not None
+                for t in (b.multipliers, b.penalties)]
+
+    def load_constraint_state(self, state: List[torch.Tensor]) -> None:
+        """Writes back what constraint_state() copied."""
+        it = iter(state)
+        for b in self.factors:
+            if b.multipliers is not None:
+                b.multipliers.copy_(next(it))
+                b.penalties.copy_(next(it))
 
     def modules(self) -> List[Factor]:
         seen: Dict[int, Factor] = {}
@@ -249,7 +279,11 @@ class Structure:
         self._keep.append(table)
         self.core.add_factor_batch(solved, [self.states[self._names[n]].batch for n in f.slots],
                                    table, f.loss)
-        return FactorBlock(f, table, data, weight, evaluated, spec)
+        block = FactorBlock(f, table, data, weight, evaluated, spec)
+        if f.constraint is not None:
+            block.multipliers = _device_view(solved.multipliers_ptr, total * spec.residual_size)
+            block.penalties = _device_view(solved.penalties_ptr, total)
+        return block
 
     def _table(self, f: FactorSet) -> np.ndarray:
         """[total n, slots]: the global state row of every factor's slot."""
@@ -260,3 +294,23 @@ class Structure:
                 parts.append(seg.table(slot_offsets[b:b + seg.reps]))
             b += seg.reps
         return np.concatenate(parts)
+
+
+def _device_view(ptr: int, n: int) -> torch.Tensor:
+    """A float32 CUDA tensor over ``n`` floats at ``ptr`` (memory the C++ batch owns)."""
+    import warp as wp
+    return wp.to_torch(wp.array(ptr=ptr, dtype=wp.float32, shape=(n,),
+                                device=wp.get_cuda_device(), copy=False))
+
+
+def _module_guard(module: torch.nn.Module) -> tuple:
+    """What a recorded evaluation of ``module`` depends on besides tensor contents: per
+    submodule its mode, the storage of its parameters and buffers, and its plain attributes."""
+    out = []
+    for m in module.modules():
+        tensors = tuple((n, t.data_ptr(), t.dtype) for d in (m._parameters, m._buffers)
+                        for n, t in d.items() if t is not None)
+        plain = tuple(sorted((k, v) for k, v in vars(m).items() if not k.startswith("_")
+                             and isinstance(v, (bool, int, float, str, type(None)))))
+        out.append((m.training, tensors, plain))
+    return tuple(out)

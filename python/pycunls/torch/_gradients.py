@@ -176,7 +176,8 @@ class GradientMap:
                bp.needed, bp.weight, bp.fixed, robust, weight is not None, tuple(bp.named))
         fn = self._function(key, lambda: _objective_fn(block, bp, robust, weight is not None),
                             type(block.module).__name__)
-        g_params, g_data, g_weight, g_fixed = fn(bp.named, states, data, weight, lam, rho, valid)
+        g_params, g_data, g_weight, g_fixed = fn(bp.named, dict(block.module.named_buffers()),
+                                                 states, data, weight, lam, rho, valid)
         return (g_params, [g[:n] for g in g_data],
                 (g_weight[:n] if g_weight is not None else None), [g[:n] for g in g_fixed])
 
@@ -188,7 +189,7 @@ class GradientMap:
         key = (id(block.module), tuple(s.name for s in block.spec.slots), block.spec.data,
                bp.needed, bp.fixed, tuple(bp.named), "constraint")
         fn = self._function(key, lambda: _constraint_fn(block, bp), type(block.module).__name__)
-        return fn(bp.named, states, block.data, rbar)
+        return fn(bp.named, dict(block.module.named_buffers()), states, block.data, rbar)
 
     def _function(self, key, build: Callable[[], _GradFn], owner: str) -> _GradFn:
         fn = self._fns.get(key)
@@ -200,21 +201,19 @@ class GradientMap:
         return fn
 
 
-def _call(block: FactorBlock):
-    """(parameters, states, data) -> residuals ``[n, m]`` of the block's module (states in the
-    evaluation form)."""
-    module = block.module
-    buffers = dict(module.named_buffers())
-    kinds = list(block.spec.slots)
+def _call(module: torch.nn.Module, kinds: list):
+    """(parameters and buffers, states, data) -> residuals ``[n, m]`` of ``module`` (states in
+    the evaluation form). Captures only the module and the slot kinds: the cached gradient
+    functions must not keep a structure (an evicted one) alive, and read the buffers per call."""
 
     def residual(p, states, data):
         values = tuple(k.wrap(x) for k, x in zip(kinds, states))
-        return torch.func.functional_call(module, {**p, **buffers}, values + tuple(data))
+        return torch.func.functional_call(module, p, values + tuple(data))
     return residual
 
 
-def _fixed_zeros(block: FactorBlock, bp: _BlockPlan, n: int, device) -> List[torch.Tensor]:
-    return [torch.zeros(n, block.spec.slots[k].tangent, device=device) for k in bp.fixed]
+def _fixed_zeros(tangents: Tuple[int, ...], n: int, device) -> List[torch.Tensor]:
+    return [torch.zeros(n, t, device=device) for t in tangents]
 
 
 def _objective_fn(block: FactorBlock, bp: _BlockPlan, robust: bool, weighted: bool) -> _GradFn:
@@ -222,12 +221,13 @@ def _objective_fn(block: FactorBlock, bp: _BlockPlan, robust: bool, weighted: bo
     weight gradient or None, fixed-state tangent gradients per fixed slot) of
     -Σ ρ'(s) (J̃λ)·R̃ (see the module docstring)."""
     needed, want_w, fixed = bp.needed, bp.weight, bp.fixed
-    residual = _call(block)
     kinds = list(block.spec.slots)
+    residual = _call(block.module, kinds)
+    tangents = tuple(kinds[k].tangent for k in fixed)
 
-    def fn(params, states, data, w, lam, rho, valid):
+    def fn(params, buffers, states, data, w, lam, rho, valid):
         n = len(valid)
-        deltas0 = _fixed_zeros(block, bp, n, valid.device)
+        deltas0 = _fixed_zeros(tangents, n, valid.device)
 
         def objective(p, *wrt):
             args = list(data)
@@ -240,8 +240,8 @@ def _objective_fn(block: FactorBlock, bp: _BlockPlan, robust: bool, weighted: bo
                 base[k] = kinds[k].plus(base[k], d)
 
             def moved(*tangents):
-                return residual(p, [kd.plus(x, t) for kd, x, t in zip(kinds, base, tangents)],
-                                args)
+                return residual({**p, **buffers},
+                                [kd.plus(x, t) for kd, x, t in zip(kinds, base, tangents)], args)
 
             zeros = tuple(x.new_zeros(x.shape[0], kd.tangent) for kd, x in zip(kinds, base))
             R, JL = torch.func.jvp(moved, zeros, tuple(lam))
@@ -268,11 +268,12 @@ def _constraint_fn(block: FactorBlock, bp: _BlockPlan) -> _GradFn:
     """(parameters, states, data, r̄) -> (parameter gradients, data gradients, fixed-state tangent
     gradients) of Σ c · r̄."""
     needed, fixed = bp.needed, bp.fixed
-    residual = _call(block)
     kinds = list(block.spec.slots)
+    residual = _call(block.module, kinds)
+    tangents = tuple(kinds[k].tangent for k in fixed)
 
-    def fn(params, states, data, rbar):
-        deltas0 = _fixed_zeros(block, bp, len(rbar), rbar.device)
+    def fn(params, buffers, states, data, rbar):
+        deltas0 = _fixed_zeros(tangents, len(rbar), rbar.device)
 
         def objective(p, *wrt):
             args = list(data)
@@ -281,7 +282,7 @@ def _constraint_fn(block: FactorBlock, bp: _BlockPlan) -> _GradFn:
             base = list(states)
             for k, d in zip(fixed, wrt[len(needed):]):
                 base[k] = kinds[k].plus(base[k], d)
-            return (residual(p, base, args) * rbar).sum()
+            return (residual({**p, **buffers}, base, args) * rbar).sum()
 
         g = torch.func.grad(objective, argnums=tuple(range(1 + len(needed) + len(fixed))))(
             params, *[data[i] for i in needed], *deltas0)

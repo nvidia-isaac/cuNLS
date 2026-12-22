@@ -42,7 +42,7 @@ class Data:
     ``dtype=torch.int32``: integer data (indices), never differentiated.
 
     Without an annotation a data value is given per factor (``[n, *entry]``, batched
-    ``[B, n, *entry]``)."""
+    ``[B, n, *entry]``); integer tensors and arrays then stay integers (int32)."""
 
     def __init__(self, *shape, dtype: torch.dtype = torch.float32):
         if len(shape) == 1 and is_group(shape[0]):

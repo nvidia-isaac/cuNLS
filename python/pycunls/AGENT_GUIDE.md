@@ -237,7 +237,8 @@ loss = sol[-1].minus(goal).square().sum()
   `X.plus(xi)` / `X.minus(Y)` (the solver's ⊞ / ⊟), `X.adjoint()`; all batched, broadcasting.
 - Residuals return `[n, m]` tensors (`log()` / `minus()`, not matrix differences); no `.item()`
   or Python branches on values (the solver warns when a factor does not compile into one graph).
-- Gradients reach factor parameters, data, `weight=`, and fixed states' values; free states'
+- `add_factor(..., weight=w, loss="cauchy", loss_scale=0.1)`: per-factor weights (learnable) and
+  robust losses by name. Gradients reach factor parameters, data, `weight=`, and fixed states' values; free states'
   initial values get none. Exact at zero residual, Gauss-Newton approximate otherwise;
   `solver.backward_summary` reports non-converged subproblems.
 - `pt.ManifoldParameter(pt.SE3.identity())` trains a pose with any `torch.optim` optimizer (its

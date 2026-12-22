@@ -281,6 +281,25 @@ class Group:
         return m + mm(m, cls._hat(d))
 
     @classmethod
+    def _renormalized(cls, m: Tensor) -> Tensor:
+        """``m`` with its rotation re-orthonormalized by one Newton step of the polar
+        decomposition, R (3I - RᵀR) / 2 (for a nearly orthonormal R; no SVD, no host
+        synchronization), and an exact last row."""
+        d = cls._k if not cls._homogeneous else cls._k - 1
+        block = m[..., :d, :d]
+        scale = None
+        if issubclass(cls, _Similarity):
+            scale = block[..., :, 0].norm(dim=-1)[..., None, None]
+            block = block / scale
+        eye = torch.eye(d, dtype=m.dtype, device=m.device)
+        block = 0.5 * mm(block, 3 * eye - mm(block.transpose(-1, -2), block))
+        if scale is not None:
+            block = block * scale
+        if not cls._homogeneous:
+            return block
+        return _homogeneous(block, m[..., :d, d])
+
+    @classmethod
     def _hat_basis(cls, dtype, device) -> Tensor:
         """``[tangent_size, k * k]``: hat of every tangent basis vector, flattened (cached per
         dtype and device, built outside any compiled region on first use)."""

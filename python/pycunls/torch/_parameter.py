@@ -30,24 +30,35 @@ from ._groups import Group
 _REGISTRY: "weakref.WeakValueDictionary[int, ManifoldParameter]" = weakref.WeakValueDictionary()
 _MATCHES: "weakref.WeakKeyDictionary[torch.optim.Optimizer, tuple]" = weakref.WeakKeyDictionary()
 _HOOK: Optional[object] = None
+#: Bumped whenever a parameter registers (a new one, a copy, a moved one): cached matches of
+#: the optimizers are rebuilt.
+_GENERATION = 0
+
+
+def _register(m: "ManifoldParameter") -> None:
+    global _GENERATION, _HOOK
+    if _HOOK is None:
+        _HOOK = register_optimizer_step_post_hook(_after_step)
+    _REGISTRY[id(m.delta)] = m
+    _GENERATION += 1
 
 
 def _after_step(optimizer: torch.optim.Optimizer, args, kwargs) -> None:
     """The global optimizer step post-hook: rebases the parameters this optimizer owns."""
     count = sum(len(g["params"]) for g in optimizer.param_groups)
     cached = _MATCHES.get(optimizer)
-    if cached is None or cached[0] != count or cached[1] != len(_REGISTRY):
+    if cached is None or cached[0] != count or cached[1] != _GENERATION:
         owned = []
         for group in optimizer.param_groups:
             for p in group["params"]:
                 m = _REGISTRY.get(id(p))
-                if m is not None and m.delta is p and m.auto_rebase:
+                if m is not None and m.delta is p:
                     owned.append(weakref.ref(m))
-        cached = (count, len(_REGISTRY), owned)
+        cached = (count, _GENERATION, owned)
         _MATCHES[optimizer] = cached
     for ref in cached[2]:
         m = ref()
-        if m is not None:
+        if m is not None and m.auto_rebase:
             m.rebase()
 
 
@@ -89,10 +100,7 @@ class ManifoldParameter(torch.nn.Module):
             torch.zeros(tuple(init.shape) + (self.group.tangent_size,), dtype=torch.float32,
                         device=self.base.device))
         self.auto_rebase = bool(rebase)
-        global _HOOK
-        if _HOOK is None:
-            _HOOK = register_optimizer_step_post_hook(_after_step)
-        _REGISTRY[id(self.delta)] = self
+        _register(self)
 
     @property
     def value(self) -> Group:
@@ -101,16 +109,22 @@ class ManifoldParameter(torch.nn.Module):
 
     @torch.no_grad()
     def rebase(self) -> None:
-        """Folds ``delta`` into ``base`` and resets ``delta`` to 0 (no host synchronization:
-        capturable in a CUDA graph)."""
-        self.base.copy_(self.value.matrix())
+        """Folds ``delta`` into ``base`` and resets ``delta`` to 0, re-orthonormalizing the
+        rotation (float32 rounding would otherwise accumulate over many steps). No host
+        synchronization: capturable in a CUDA graph."""
+        self.base.copy_(self.group._renormalized(self.value.matrix()))
         self.delta.zero_()
 
     def _apply(self, fn, recurse=True):
         # .cuda() / .to() may replace delta: keep the registry keyed by the live tensor.
         out = super()._apply(fn, recurse)
-        _REGISTRY[id(self.delta)] = self
+        _register(self)
         return out
+
+    def __setstate__(self, state):
+        # copy.deepcopy and pickle: the copy rebases too.
+        super().__setstate__(state)
+        _register(self)
 
     def extra_repr(self) -> str:
         return (f"{self.group.name}, shape={tuple(self.delta.shape[:-1])}, "

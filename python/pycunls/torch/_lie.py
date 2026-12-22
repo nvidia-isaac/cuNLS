@@ -69,10 +69,20 @@ def _coefficients(theta2: torch.Tensor):
     small = theta2 < _SMALL
     t2 = torch.where(small, torch.ones_like(theta2), theta2)
     t = torch.sqrt(t2)
-    a = torch.where(small, 1 - theta2 / 6, torch.sin(t) / t)
-    b = torch.where(small, 0.5 - theta2 / 24, (1 - torch.cos(t)) / t2)
-    c = torch.where(small, 1.0 / 6 - theta2 / 120, (t - torch.sin(t)) / (t2 * t))
+    # Two-term series (1e-8 at the switch: float32's precision); float64 adds a third (1e-13).
+    a = torch.where(small, _series(theta2, 1, -1 / 6, 1 / 120), torch.sin(t) / t)
+    b = torch.where(small, _series(theta2, 0.5, -1 / 24, 1 / 720), (1 - torch.cos(t)) / t2)
+    c = torch.where(small, _series(theta2, 1 / 6, -1 / 120, 1 / 5040),
+                    (t - torch.sin(t)) / (t2 * t))
     return a, b, c
+
+
+def _series(x: torch.Tensor, c0: float, c1: float, c2: float) -> torch.Tensor:
+    """``c0 + c1 x``, plus ``c2 x²`` in float64. A static choice: float32 needs two terms, and
+    every extra operation is a kernel launch in eager code."""
+    if x.dtype == torch.float64:
+        return c0 + x * (c1 + x * c2)
+    return c0 + x * c1
 
 
 def _eye3(like: torch.Tensor) -> torch.Tensor:
@@ -96,10 +106,12 @@ def so3_log(R: torch.Tensor) -> torch.Tensor:
     c = 0.5 * (R[..., 0, 0] + R[..., 1, 1] + R[..., 2, 2] - 1)   # cos θ
     ns = (s * s).sum(-1)
     series = (ns < _SMALL) & (c > 0)
-    half_turn = (ns < 1e-6) & (c <= 0)
+    # Within 0.1 rad of a half-turn, θ / sin θ amplifies the rounding of s (1e-4 in float32 at
+    # 1e-3 rad): take the axis from the symmetric part there.
+    half_turn = (ns < 1e-2) & (c <= 0)
     sin_t = torch.sqrt(_safe(ns, ~series & ~half_turn))
     theta = torch.atan2(sin_t, c)
-    scale = torch.where(series, 1 + ns / 6, theta / sin_t)
+    scale = torch.where(series, _series(ns, 1, 1 / 6, 3 / 40), theta / sin_t)  # asin(x) / x
     # Near π: the column of the symmetric part with the largest diagonal, signed along v.
     B = 0.5 * (R + R.transpose(-1, -2)) - c[..., None, None] * _eye3(s)
     best = torch.diagonal(B, dim1=-2, dim2=-1).argmax(-1)
@@ -131,7 +143,7 @@ def se3_log(T: torch.Tensor) -> torch.Tensor:
     a, b, _ = _coefficients(theta2)
     small = theta2 < _SMALL
     t2 = torch.where(small, torch.ones_like(theta2), theta2)
-    d = torch.where(small, 1.0 / 12 + theta2 / 720, (1 - a / (2 * b)) / t2)
+    d = torch.where(small, _series(theta2, 1 / 12, 1 / 720, 1 / 30240), (1 - a / (2 * b)) / t2)
     W = so3_hat(w)
     v_inv = _eye3(w) - 0.5 * W + d[..., None, None] * mm(W, W)  # V⁻¹
     return torch.cat([w, mv(v_inv, T[..., :3, 3])], -1)
@@ -193,8 +205,9 @@ def se2_exp(xi: torch.Tensor) -> torch.Tensor:
     w2 = w * w
     small = w2 < _SMALL
     ws = _safe(w, ~small)
-    a = torch.where(small, 1 - w2 / 6, torch.sin(ws) / ws)                    # sin w / w
-    b = torch.where(small, w * (0.5 - w2 / 24), 2 * torch.sin(0.5 * ws) ** 2 / ws)  # (1-cos)/w
+    a = torch.where(small, _series(w2, 1, -1 / 6, 1 / 120), torch.sin(ws) / ws)  # sin w / w
+    b = torch.where(small, w * _series(w2, 0.5, -1 / 24, 1 / 720),
+                    2 * torch.sin(0.5 * ws) ** 2 / ws)                            # (1-cos)/w
     vx, vy = xi[..., 0], xi[..., 1]
     t = torch.stack([a * vx - b * vy, b * vx + a * vy], -1)
     return _planar(so2_exp(xi[..., 2:]), t, torch.ones_like(w))
@@ -234,7 +247,7 @@ def _sim2_v(theta: torch.Tensor, lam: torch.Tensor):
     z2 = lam * lam + theta * theta
     small = z2 < 0.25
     pr, pi = torch.ones_like(theta), torch.zeros_like(theta)
-    for k in range(9, 1, -1):
+    for k in range(13 if theta.dtype == torch.float64 else 9, 1, -1):   # float64: 1e-14
         pr, pi = 1 + (lam * pr - theta * pi) / k, (lam * pi + theta * pr) / k
     s_inv = torch.exp(-lam)
     a, b = torch.cos(theta) - s_inv, torch.sin(theta)
@@ -289,7 +302,9 @@ def _sim3_v(theta2: torch.Tensor, lam: torch.Tensor):
     a3 = torch.where(small, 1.0 / 6 - t / 120 * (1 - t / 42 * (1 - t / 72)), (1 - a1) / ts)
     a4 = torch.where(small, 1.0 / 24 - t / 720 * (1 - t / 56 * (1 - t / 90)), (0.5 - a2) / ts)
     g = lam
-    near = g.abs() < 0.5
+    # The λ series is 7 terms: 2e-8 at |λ| = 0.5, fine in float32; in float64 switch to the
+    # closed forms earlier (their cancellation costs eps / λ², 1e-13 at 0.05).
+    near = g.abs() < (0.5 if g.dtype != torch.float64 else 0.05)
     ls = _safe(g, ~near)
     em1 = torch.expm1(-ls)
     beta_s = 0.5 - g / 6 * (1 - g / 4 * (1 - g / 5 * (1 - g / 6 * (1 - g / 7 * (1 - g / 8)))))

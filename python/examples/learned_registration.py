@@ -22,7 +22,6 @@ import argparse
 import math
 import time
 
-import pycunls
 import torch
 
 import pycunls.torch as pt
@@ -86,8 +85,7 @@ class Registration(torch.nn.Module):
         super().__init__()
         self.matcher = Matcher() if learned else None
         self.factor = PointToPoint()
-        k = 0.1                                          # Cauchy scale (residual units)
-        self.loss = pycunls.CauchyLossFunctionBatch(k * k, 1 / (k * k)) if robust else None
+        self.loss = "cauchy" if robust else None          # scale 0.1 (residual units)
         self.solver = pt.Solver(iterations=10)
 
     def forward(self, scenes, weight=None) -> pt.SE3:
@@ -101,7 +99,7 @@ class Registration(torch.nn.Module):
         prob = pt.Problem(batch_size=q.shape[0])
         pose = prob.add_state(pt.SE3, 1)
         prob.add_factor(self.factor, pose, target=target, source=q, weight=weight,
-                        loss=self.loss, count=counts)              # K factors per scene
+                        loss=self.loss, loss_scale=0.1, count=counts)  # K factors per scene
         return self.solver(prob)[pose][:, 0]
 
 

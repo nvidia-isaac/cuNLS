@@ -213,8 +213,9 @@ Problems and solutions
 - Counts may differ per instance (``count=horizons + 1``): values come padded,
   ``sol[x]`` is padded with identities and ``sol.mask(x)`` tells the real
   rows. Problems that differ beyond counts join with ``pt.Problem.batch``.
-- ``weight=`` scales factors (a value: it gets a gradient), ``loss=`` takes a
-  ``pycunls`` robust loss, ``add_constraint`` adds equality or inequality
+- ``weight=`` scales factors (a value: it gets a gradient), ``loss=`` a robust
+  loss by name (``loss="cauchy", loss_scale=0.1``; also ``"huber"``,
+  ``"soft_l1"``, ``"tukey"`` or a ``pycunls`` loss batch), ``add_constraint`` adds equality or inequality
   constraints and ``bounds=`` box bounds (solved by the augmented Lagrangian).
 - ``pt.Solver`` options: ``method`` (``"lm"``, ``"gn"``), ``iterations`` (a
   fixed budget: nothing read back, capturable in a CUDA graph),

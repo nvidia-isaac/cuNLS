@@ -189,3 +189,22 @@ def test_torch_func_and_compile_see_tensors():
     _, jvp = torch.func.jvp(loss, (xi,), (torch.ones_like(xi),))
     torch.testing.assert_close(jvp, g.sum(), atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(torch.compile(loss)(xi), loss(xi), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("eps", [1e-1, 1e-2, 3e-3, 1e-3, 1e-4, 0.0])
+def test_so3_log_is_accurate_near_a_half_turn_in_float32(eps):
+    axis = torch.nn.functional.normalize(torch.randn(256, 3, device="cuda"), dim=-1)
+    r = (math.pi - eps) * axis
+    out = pt.SO3.from_rotvec(r).rotvec()
+    if eps == 0.0:                                  # ±axis are the same rotation
+        out = out * torch.sign((out * axis).sum(-1, keepdim=True))
+    assert (out - r).abs().max().item() < 5e-6
+
+
+@pytest.mark.parametrize("G", GROUPS)
+def test_float64_exp_matches_the_matrix_exponential(G):
+    """The small-angle series are accurate in float64 too."""
+    for scale in (1e-6, 1e-3, 0.03, 0.3):
+        xi = scale * torch.randn(32, G.tangent_size, dtype=F64, device="cuda")
+        ref = torch.linalg.matrix_exp(G._hat(xi))
+        torch.testing.assert_close(G.exp(xi).matrix(), ref, atol=1e-11, rtol=0)

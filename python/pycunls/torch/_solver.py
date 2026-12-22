@@ -36,7 +36,7 @@ from .. import _pycunls_core as _core
 from ..builder import make_solver
 from ._evaluation import Linearizer
 from ._gradients import GradientMap
-from ._problem import Problem, States
+from ._problem import Problem, States, device_ints
 from ._structure import Structure
 
 
@@ -63,29 +63,27 @@ class Solution:
 
     def instance_index(self, states: Union[States, str]) -> torch.Tensor:
         """The instance of every row of :meth:`flat`, ``[total]`` (int64)."""
-        counts = self.counts(states)
-        return torch.repeat_interleave(torch.arange(len(counts), device=counts.device), counts)
+        counts = self._problem.state_set(states).counts()
+        return device_ints(np.repeat(np.arange(len(counts)), counts),
+                           ("instance", counts.tobytes()))
 
     def counts(self, states: Union[States, str]) -> torch.Tensor:
         """The number of states of every instance, ``[B]`` (int64)."""
-        name = self._problem.state_set(states).name
-        return torch.as_tensor(self._problem.state_set(states).counts(),
-                               device=self._flat[name].device)
+        counts = self._problem.state_set(states).counts()
+        return device_ints(counts, ("counts", counts.tobytes()))
 
     def padded(self, states: Union[States, str]):
         """``(values of batch shape [B, max count], mask [B, max count])``: every instance's
-        states, padded with identities (mask False) to the largest count. Differentiable."""
+        states, padded with identities (mask False) to the largest count. Differentiable; no
+        host synchronization (capturable once the layout was seen)."""
         s = self._problem.state_set(states)
-        x, counts = self._flat[s.name], self.counts(states)
-        instance = torch.repeat_interleave(torch.arange(len(counts), device=x.device), counts)
-        position = torch.arange(len(x), device=x.device) - (counts.cumsum(0) - counts)[instance]
+        x, counts = self._flat[s.name], s.counts()
         size = int(counts.max()) if len(counts) else 0
+        where = device_ints(np.flatnonzero(np.arange(size)[None, :] < counts[:, None]),
+                            ("padded", counts.tobytes()))
         fill = _identity_rows(s.kind, len(counts) * size, x)
-        out = fill.reshape((len(counts), size) + tuple(x.shape[1:]))
-        out = out.index_put((instance, position), x)
-        mask = torch.zeros(len(counts), size, dtype=torch.bool, device=x.device)
-        mask[instance, position] = True
-        return s.kind.wrap(out), mask
+        out = fill.index_copy(0, where, x).reshape((len(counts), size) + tuple(x.shape[1:]))
+        return s.kind.wrap(out), self.mask(states)
 
     def split(self, states: Union[States, str]) -> list:
         """One value per instance (batch shape ``[count_b]``)."""
@@ -105,10 +103,11 @@ class Solution:
 
     def mask(self, states: Union[States, str]) -> torch.Tensor:
         """``[B, max count]`` bool: the real rows of ``sol[x]``."""
-        s = self._problem.state_set(states)
-        counts = s.counts()
-        return torch.as_tensor(np.arange(counts.max())[None, :] < counts[:, None],
-                               device=self._flat[s.name].device)
+        counts = self._problem.state_set(states).counts()
+        size = int(counts.max()) if len(counts) else 0
+        mask = np.arange(size)[None, :] < counts[:, None]
+        return device_ints(mask.reshape(-1), ("mask", counts.tobytes())).view(
+            len(counts), size).bool()
 
     def __repr__(self) -> str:
         return f"Solution({list(self._flat)})"
@@ -120,6 +119,11 @@ def _identity_rows(kind, n: int, like: torch.Tensor) -> torch.Tensor:
     if tuple(like.shape[1:]) == kind.shape:
         return kind.identity(n, like.device).to(like.dtype)
     return like.new_zeros((n,) + tuple(like.shape[1:]))
+
+
+#: Default stopping rule of a converging differentiable solve (see Solver).
+_CONVERGED = dict(max_num_iterations=100, cost_tolerance=1e-10, state_tolerance=1e-10,
+                  relative_reduction_tolerance=1e-8)
 
 
 class Solver(torch.nn.Module):
@@ -145,7 +149,9 @@ class Solver(torch.nn.Module):
             with bounds or constraints are solved by the augmented Lagrangian around
             Levenberg-Marquardt (also ``"al"``).
         iterations: A fixed iteration budget (real time: no read-back, capturable). None:
-            iterate to convergence (``max_num_iterations`` and the tolerances in ``options``).
+            iterate to convergence: by default at most 100 iterations, cost and squared-step
+            tolerances 1e-10, relative reduction 1e-8 (tighter than a plain solve's: gradients
+            are those of a stationary point); override them in ``options``.
         linear_solver: A ``pycunls.SparseLinearSolverType`` name; default
             ``"BlockSparseCholesky"``. ``"BlockTridiagonal"`` is faster on trajectories: state
             i of every set is in time stage i, and factors may connect only the same or
@@ -172,6 +178,12 @@ class Solver(torch.nn.Module):
                              "pass).")
         if iterations is not None:
             options.update(max_num_iterations=int(iterations), real_time=True)
+        else:
+            # A gradient is taken at the solution: converge further than a plain solve does
+            # (the C++ defaults stop at a cost of 1e-6, x = 0.999 for a target of 1).
+            for key, value in _CONVERGED.items():
+                if method != "gn" or key != "relative_reduction_tolerance":
+                    options.setdefault(key, value)
         if linear_solver is not None:
             options["sparse_linear_solver_type"] = getattr(_core.SparseLinearSolverType,
                                                            linear_solver)
@@ -308,6 +320,7 @@ class _Engine:
 
     def solve(self, values: List[torch.Tensor]) -> List[torch.Tensor]:
         core = self.structure.core
+        self.structure.check_modules()        # recorded evaluations of changed modules go
         with self.stream.joined():
             self.structure.load(values, self.stream.core, self.bounds)
             if not self._initialized:
@@ -320,14 +333,17 @@ class _Engine:
         # never reuses their memory on the solver's stream while the caller still reads them.
         return self.structure.solution()
 
-    def restore(self, values: List[torch.Tensor], solution: List[torch.Tensor]) -> None:
-        """Puts a past solve's data and solution back into the buffers (another solve of this
-        structure ran since): the backward pass linearizes at them."""
+    def restore(self, values: List[torch.Tensor], solution: List[torch.Tensor],
+                bounds: List[Optional[tuple]], constraint_state: List[torch.Tensor]) -> None:
+        """Puts a past solve's data, bounds, solution and constraint multipliers back into the
+        buffers (another solve of this structure ran since): the backward pass linearizes at
+        them."""
         with self.stream.joined():
-            self.structure.load(values, self.stream.core, self.bounds)
+            self.structure.load(values, self.stream.core, bounds)
             for b, x in zip(self.structure.states, solution):
                 user = x if tuple(x.shape[1:]) == b.kind.shape else x[:, :b.kind.shape[0]]
                 b.kind.load(b.batch, b.buffer, user, self.stream.core)
+            self.structure.load_constraint_state(constraint_state)
 
     def backward(self, grads: List[torch.Tensor], wanted: List[bool],
                  params: List[torch.Tensor]):
@@ -371,21 +387,16 @@ def _(engine, values, params):
 
 
 @torch.library.custom_op("pycunls::solve_backward", mutates_args=())
-def _solve_backward_op(engine: int, wanted: str, token: int, grads: List[torch.Tensor],
-                       values: List[torch.Tensor], solution: List[torch.Tensor],
+def _solve_backward_op(engine: int, wanted: str, grads: List[torch.Tensor],
                        params: List[torch.Tensor]) -> List[torch.Tensor]:
     """The gradients of the wanted values (in order), then of ``params``."""
-    e = _ENGINES[engine]
-    if e.token != token:              # another solve of this structure ran since: restore
-        e.restore(values, solution)
-        e.token = token
     mask = [c == "1" for c in wanted]
-    g_values, g_params = e.backward(grads, mask, params)
+    g_values, g_params = _ENGINES[engine].backward(grads, mask, params)
     return [g for g, w in zip(g_values, mask) if w] + g_params
 
 
 @_solve_backward_op.register_fake
-def _(engine, wanted, token, grads, values, solution, params):
+def _(engine, wanted, grads, params):
     shapes = _ENGINES[engine].structure.value_shapes
     return ([torch.empty(s, dtype=torch.float32, device=grads[0].device)
              for s, w in zip(shapes, wanted) if w == "1"]
@@ -396,6 +407,11 @@ def _setup_context(ctx, inputs, output):
     engine, values, params = inputs
     ctx.engine = _ENGINES[engine]           # outlives the solver's cache while the graph lives
     ctx.token = ctx.engine.token
+    # What a later solve of the structure overwrites and the backward pass reads besides the
+    # values and the solution (saved below): the bounds and the constraint multipliers.
+    ctx.bounds = ctx.engine.bounds
+    ctx.constraint_state = (ctx.engine.structure.constraint_state()
+                            if ctx.engine.structure.constrained else [])
     ctx.wanted = "".join("1" if v.requires_grad else "0" for v in values)
     ctx.num_values, ctx.num_solution = len(values), len(output)
     ctx.save_for_backward(*values, *output, *params)
@@ -410,8 +426,10 @@ def _backward(ctx, grads):
     values = saved[:ctx.num_values]
     solution = saved[ctx.num_values:ctx.num_values + ctx.num_solution]
     params = saved[ctx.num_values + ctx.num_solution:]
-    out = _solve_backward_op(engine.id, ctx.wanted, ctx.token, grads,
-                             [v.detach() for v in values], solution, params)
+    if engine.token != ctx.token:          # another solve of this structure ran since: restore
+        engine.restore([v.detach() for v in values], solution, ctx.bounds, ctx.constraint_state)
+        engine.token = ctx.token
+    out = _solve_backward_op(engine.id, ctx.wanted, grads, params)
     it = iter(out)
     g_values = [next(it) if w == "1" else None for w in ctx.wanted]
     return None, g_values, list(it)

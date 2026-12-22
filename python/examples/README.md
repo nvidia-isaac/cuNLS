@@ -19,6 +19,9 @@ renders of large problems ([gallery](#gallery-large-problems-one-iteration-per-f
 | [`constrained_ik.py`](#constrained-inverse-kinematics-constrained_ikpy) | `SequentialQuadraticMinimizer` on 1024 IK targets: exact reach (equality), elbow obstacle, a Warp workspace constraint, joint limits; two starts; vs the augmented Lagrangian; a real-time solve in a CUDA graph | - |
 | [`tartan_vio.py`](#visual-inertial-odometry-with-ransac-on-tartanground) | RGB-D inertial odometry on TartanGround with injected outliers: IMU factor + RANSAC | data, OpenCV, Rerun |
 | [`supermarket_drones.py`](#a-drone-fleet-in-a-supermarket-batched-mpc) | A fleet of quadrotors in a real store with walking shoppers: batched MPC | data, SciPy, Rerun |
+| [`torch_factors.py`](#pytorch-factors-torch_factorspy) | `pycunls.torch`: factors written in PyTorch on manifold values (pose graph, point-to-plane, reprojection, learned odometry, constant velocity, robot links), each with a small solve | PyTorch |
+| [`learned_registration.py`](#learning-through-a-solve-learned_registrationpy-neural_dynamics_mpcpy) | A network sets the weights and target corrections of point-to-point factors, trained through 1000s of batched registrations | PyTorch |
+| [`neural_dynamics_mpc.py`](#learning-through-a-solve-learned_registrationpy-neural_dynamics_mpcpy) | A learned acceleration inside a quadrotor MPC's dynamics factor, trained from the executed trajectories | PyTorch |
 | [`scientific_agents/`](#scientific-agent-harnesses-scientific_agents) | LLM + `pycunls` scientific discovery harnesses ([Stargazer exoplanet RV](scientific_agents/stargazer/README.md)) | task data, OpenAI endpoint |
 
 The C++ counterparts are in [`examples/`](../../examples) at the repository root.
@@ -350,6 +353,28 @@ python supermarket_drones.py --env dataset/tartan_ground/Supermarket --spawn \
 The first run fuses the map (about a minute) and caches it as `fused_map.npz` in the
 environment folder (`--map` to choose the file). Guides: [MPC](../../docs/sphinx/mpc.rst),
 [Constraints](../../docs/sphinx/constraints.rst).
+
+## PyTorch factors (`torch_factors.py`)
+
+`pip install "pycunls-cu13[torch]"` (with a CUDA 13 build of torch). One factor per pattern,
+written with `pycunls.torch`'s manifold types; `pycunls.torch` ships no factor library, so copy the
+closest. Guide: [PyTorch: manifolds, factors and differentiable solves](../../docs/sphinx/pytorch.rst).
+
+```bash
+python torch_factors.py
+```
+
+## Learning through a solve (`learned_registration.py`, `neural_dynamics_mpc.py`)
+
+A solve as a layer of a model: the loss is computed on the solution, and its gradient flows back
+through the solver (implicit differentiation) into the network.
+
+- `learned_registration.py --scenes 512 --steps 2000`: a matcher network predicts each
+  correspondence's weight and target correction; scenes with 64-160 correspondences, 30%
+  outliers and a distorted sensor form one batched problem per step.
+- `neural_dynamics_mpc.py --drones 1024 --steps 200 [--mixed 10]`: every drone plans its thrusts
+  with an MPC whose dynamics have a learned correction; training minimizes the real (simulated,
+  with drag) final error. `--mixed` gives every drone its own horizon: a batch of structures.
 
 ## Scientific agent harnesses (`scientific_agents/`)
 

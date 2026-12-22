@@ -415,8 +415,9 @@ def test_a_second_solve_before_backward_keeps_the_first_gradient():
 # Robust losses, bounds, constraints
 # ------------------------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("by_name", [False, True])
 @pytest.mark.parametrize("weight", [None, 1.5])
-def test_robust_loss_gradient_is_exact_up_to_the_hessian(weight):
+def test_robust_loss_gradient_is_exact_up_to_the_hessian(weight, by_name):
     """Cauchy prior to z_a (ρ = log(1 + s): ρ' = 1/(1+s), ρ'' = -ρ'²) and a plain prior to z_b.
     With the solve's Gauss-Newton H = ρ' w² I + I (it drops ρ'' < 0) and R = w (x - z_a):
     dL/dz_a = λᵀ (ρ' w² I + 2 ρ'' w⁴ d dᵀ), λ = a / (ρ' w² + 1), d = x* - z_a; and the weight's
@@ -425,7 +426,9 @@ def test_robust_loss_gradient_is_exact_up_to_the_hessian(weight):
     w = None if weight is None else torch.tensor([weight], device="cuda", requires_grad=True)
     p = pt.Problem()
     x = p.add_state(pt.Vector(2), 1)
-    p.add_factor(PRIOR, x, target=za, weight=w, loss=pycunls.CauchyLossFunctionBatch(1.0, 1.0))
+    loss = dict(loss="cauchy", loss_scale=1.0) if by_name else dict(
+        loss=pycunls.CauchyLossFunctionBatch(1.0, 1.0))
+    p.add_factor(PRIOR, x, target=za, weight=w, **loss)
     p.add_factor(PRIOR, x, target=torch.tensor([[0.0, 0.5]]))
     sol = pt.Solver(**CONVERGED)(p)[x][0]
     a = torch.tensor([0.7, -1.3], device="cuda")
@@ -440,6 +443,18 @@ def test_robust_loss_gradient_is_exact_up_to_the_hessian(weight):
     if w is not None:
         dw = -(lam @ (2 * rho1 * ww * d + 2 * rho2 * ww ** 3 * (d * d).sum() * d))
         torch.testing.assert_close(w.grad[0], dw, atol=1e-4, rtol=0)
+
+
+def test_losses_by_name_share_one_setup():
+    solver = pt.Solver()
+    for _ in range(2):
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1)
+        p.add_factor(PRIOR, x, target=1.0, loss="huber", loss_scale=0.5)
+        solver(p)
+    assert solver.num_structures == 1
+    with pytest.raises(ValueError, match="cauchy"):
+        p.add_factor(PRIOR, x, target=1.0, loss="cauchi")
 
 
 def test_active_bounds_have_zero_sensitivity():
@@ -771,3 +786,173 @@ def test_solves_near_a_half_turn(angle):
     p.add_factor(prior, x, target=target)
     torch.testing.assert_close(pt.Solver(**CONVERGED)(p)[x][0].matrix(), target.matrix(),
                                atol=1e-4, rtol=0)
+
+
+# ------------------------------------------------------------------------------------------------
+# Regressions (review of the rewrite)
+# ------------------------------------------------------------------------------------------------
+
+class Moded(pt.Factor):
+    """x - (target + offset) in training mode, x - (target + offset + 3 * scale) in eval mode."""
+
+    def __init__(self):
+        super().__init__()
+        self.scale = 1.0
+        self.offset = torch.nn.Parameter(torch.zeros(2))
+
+    def residual(self, x: pt.Vector(2), target: pt.Data(2)):
+        shift = 0.0 if self.training else 3.0 * self.scale
+        return x - target - self.offset - shift
+
+
+def test_recorded_evaluations_follow_module_changes():
+    """A reused structure replays recorded CUDA graphs: a changed mode, attribute or replaced
+    parameter must be recorded again, not replayed."""
+    factor, solver = Moded().cuda(), pt.Solver(**CONVERGED)
+
+    def solve():
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1)
+        p.add_factor(factor, x, target=1.0)
+        return solver(p)[x][0]
+
+    for _ in range(3):                                   # set up, record, replay
+        torch.testing.assert_close(solve(), torch.ones(2, device="cuda"), atol=1e-4, rtol=0)
+    factor.eval()
+    torch.testing.assert_close(solve(), torch.full((2,), 4.0, device="cuda"), atol=1e-4, rtol=0)
+    factor.scale = 10.0
+    torch.testing.assert_close(solve(), torch.full((2,), 31.0, device="cuda"), atol=1e-3,
+                               rtol=0)
+    factor.train()
+    factor.offset.data = torch.full((2,), 5.0, device="cuda")      # a new tensor
+    torch.testing.assert_close(solve(), torch.full((2,), 6.0, device="cuda"), atol=1e-4, rtol=0)
+    with torch.no_grad():
+        factor.offset.copy_(torch.full((2,), 7.0))                  # in place
+    torch.testing.assert_close(solve(), torch.full((2,), 8.0, device="cuda"), atol=1e-4, rtol=0)
+    assert solver.num_structures == 1
+
+
+def test_a_second_solve_keeps_the_first_bounds_and_constraint_gradients():
+    """Bounds and augmented-Lagrangian multipliers of a solve are those its backward pass
+    uses, also after another solve of the same structure."""
+    class P1(pt.Factor):
+        def residual(self, x: pt.Vector(1), target: pt.Data(1)):
+            return x - target
+
+    prior, solver = P1(), pt.Solver(**CONVERGED)
+    grads = []
+    for second in (False, True):
+        z = torch.tensor([[2.0]], device="cuda", requires_grad=True)
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(1), 1, bounds=(torch.tensor([-10.0]), torch.tensor([1.0])))
+        p.add_factor(prior, x, target=z)
+        sol = solver(p)[x]
+        if second:
+            q = pt.Problem()
+            y = q.add_state(pt.Vector(1), 1, bounds=(torch.tensor([-10.0]), torch.tensor([3.0])))
+            q.add_factor(prior, y, target=2.0)
+            solver(q)
+        sol.sum().backward()
+        grads.append(z.grad.item())
+    assert grads == pytest.approx([0.0, 0.0], abs=1e-6)        # held at the bound: no effect
+
+    plane, cgrads = Plane(), []
+    for second in (False, True):
+        z = torch.tensor([[2.0, 0.5]], device="cuda", requires_grad=True)
+        b = torch.tensor([1.0], device="cuda", requires_grad=True)
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1)
+        p.add_factor(PRIOR, x, target=z)
+        p.add_constraint(plane, x, offset=b)
+        sol = solver(p)[x]
+        if second:
+            q = pt.Problem()
+            y = q.add_state(pt.Vector(2), 1)
+            q.add_factor(PRIOR, y, target=torch.tensor([[-3.0, 4.0]]))
+            q.add_constraint(plane, y, offset=torch.tensor([-2.0]))
+            solver(q)
+        (sol * torch.tensor([0.7, -1.3], device="cuda")).sum().backward()
+        cgrads.append(torch.cat([z.grad.reshape(-1), b.grad]))
+    torch.testing.assert_close(cgrads[1], cgrads[0], atol=1e-4, rtol=0)
+
+
+def test_cuda_graph_captures_a_step_with_per_instance_counts():
+    counts = torch.tensor([2, 3, 1, 3])
+    head = torch.nn.Linear(2, 2).cuda()
+    solver = pt.Solver(iterations=5)
+    goal = torch.randn(4, 1, 2, device="cuda")
+
+    def step():
+        p = pt.Problem(batch_size=4)
+        x = p.add_state(pt.Vector(2), counts)
+        p.add_factor(PRIOR, x, target=head(goal))
+        out, mask = solver(p).padded(x)
+        loss = (out.square().sum(-1) * mask).sum()
+        loss.backward()
+        return loss
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            head.zero_grad(set_to_none=False)
+            step()
+    torch.cuda.current_stream().wait_stream(side)
+    ref = head.weight.grad.clone()
+    graph = torch.cuda.CUDAGraph()
+    head.zero_grad(set_to_none=False)
+    with torch.cuda.graph(graph):
+        step()
+    head.zero_grad(set_to_none=False)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(head.weight.grad, ref, atol=1e-5, rtol=0)
+
+
+def test_copies_of_a_manifold_parameter_rebase_and_stay_on_the_manifold():
+    import copy
+    original = pt.ManifoldParameter(pt.SO3.identity(device="cuda"))
+    clone = copy.deepcopy(original)
+    opt = torch.optim.SGD(clone.parameters(), lr=1e-2)
+    target = pt.SO3.from_rotvec(torch.tensor([0.3, -0.2, 0.5], device="cuda"))
+    for _ in range(3000):
+        opt.zero_grad()
+        clone.value.minus(target).square().sum().backward()
+        opt.step()
+        clone.delta.data.add_(1e-3)                  # keep rebasing nonzero steps
+        opt.step()
+    assert torch.count_nonzero(clone.delta) == 0
+    R = clone.base
+    torch.testing.assert_close(R @ R.T, torch.eye(3, device="cuda"), atol=2e-6, rtol=0)
+    clone.auto_rebase = False                        # switched off after the first steps
+    clone.delta.data.fill_(0.1)
+    opt.step()
+    assert torch.count_nonzero(clone.delta) == 3
+
+
+def test_unannotated_integer_data_stays_integer():
+    class Pick(pt.Factor):
+        def residual(self, x: pt.Vector(2), table: pt.Data(4, 2), row):
+            assert row.dtype == torch.int32
+            return x - table[torch.arange(len(row), device=row.device), row.long()]
+
+    table = torch.tensor([[0.0, 0.0], [1.0, -1.0], [2.0, 2.0], [3.0, 3.0]])
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(2), 1)
+    p.add_factor(Pick(), x, table=table, row=torch.tensor([2]))
+    torch.testing.assert_close(pt.Solver(**CONVERGED)(p)[x][0],
+                               torch.tensor([2.0, 2.0], device="cuda"), atol=1e-5, rtol=0)
+
+
+def test_default_solver_converges_tightly():
+    """The differentiable layer's defaults stop at a stationary point (the C++ defaults stop at
+    x = 0.999 for a target of 1 from 100)."""
+    solver = pt.Solver()
+    z = torch.ones(1, 2, device="cuda", requires_grad=True)
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(2), 1, init=torch.full((1, 2), 100.0))
+    p.add_factor(PRIOR, x, target=z)
+    sol = solver(p)[x]
+    torch.testing.assert_close(sol, torch.ones(1, 2, device="cuda"), atol=1e-5, rtol=0)
+    sol.sum().backward()
+    torch.testing.assert_close(z.grad, torch.ones(1, 2, device="cuda"), atol=1e-5, rtol=0)
