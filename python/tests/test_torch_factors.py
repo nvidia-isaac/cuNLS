@@ -69,13 +69,13 @@ def group_factor(G, between: bool):
     if between and G is pt.SO3:
         class RotationBetween(pt.Factor):     # the C++ SO(3) between: Log(aᵀ b δ)
             def residual(self, a, b, delta):
-                return (a.inv() @ b @ delta).log()
+                return (a.inv() * b * delta).log()
         RotationBetween.residual.__annotations__ = {"a": G, "b": G, "delta": pt.Data(G)}
         return RotationBetween()
     if between:
         class Between(pt.Factor):
             def residual(self, a, b, delta):
-                return (delta @ a.between(b)).log()
+                return (delta * a.between(b)).log()
         Between.residual.__annotations__ = {"a": G, "b": G, "delta": pt.Data(G)}
         return Between()
 
@@ -104,7 +104,7 @@ def test_group_priors_and_betweens_match_cpp(G, between):
     # accuracy far from the identity (~1% at |r| ~ 4).
     scale = 0.2 if G is pt.Sim3 else 0.5
     X = G.exp(scale * torch.randn(n, G.tangent_size, device="cuda"))
-    meas = (X.inv() @ G.exp(scale * torch.randn(n, G.tangent_size, device="cuda"))).matrix()
+    meas = (X.inv() * G.exp(scale * torch.randn(n, G.tangent_size, device="cuda"))).matrix()
     storage = G._storage_from_matrix(X.matrix()).contiguous()     # the C++ layout
     meas_cpp = G._storage_from_matrix(meas).contiguous()
     cpp = getattr(pycunls, CPP[G.name][int(between)])(meas_cpp, n)
@@ -224,7 +224,7 @@ class LinkPoseTarget(pt.Factor):
                  target: pt.Data(pt.SE3)):
         X = q.link(link)
         return torch.cat([X.translation - target.translation,
-                          (X.rotation @ target.rotation.inv()).log()], -1)
+                          (X.rotation * target.rotation.inv()).log()], -1)
 
 
 @pytest.mark.parametrize("free_base", [False, True])

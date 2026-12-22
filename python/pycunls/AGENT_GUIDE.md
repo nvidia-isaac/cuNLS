@@ -217,7 +217,7 @@ import torch, pycunls.torch as pt
 
 class PoseBetween(pt.Factor):                     # an nn.Module: parameters train through the solve
     def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-        return (delta @ a.between(b)).log()        # [n, 6]
+        return (delta * a.between(b)).log()        # [n, 6]
 
 between, solver = PoseBetween(), pt.Solver()      # create once (submodules), not per call
 p = pt.Problem()                                  # pt.Problem(batch_size=B) for a batch
@@ -232,7 +232,7 @@ loss = sol[-1].minus(goal).square().sum()
   `pt.SE3`). Build them from textbook quantities: `from_rt(R, t)`, `from_quaternion(q, t,
   order="xyzw")` (order is required), `from_rotvec`, `from_xytheta`, `from_rts(R, t, s)`,
   `from_matrix(M)` (Sim: `[sR t; 0 1]`); read `.rotation`, `.translation`, `.scale`, `.matrix()`.
-- Operations: `X @ Y` (compose), `X.act(p)` (move points; `X @ tensor` raises), `X.inv()`,
+- Operations: `X * Y` (compose; not `@`), `X.act(p)` (move points; `X * tensor` raises), `X.inv()`,
   `X.between(Y)` (X⁻¹Y), `X.log()`, `G.exp(xi)` or `G.exp(rotation=..., translation=...)`,
   `X.plus(xi)` / `X.minus(Y)` (the solver's ⊞ / ⊟), `X.adjoint()`; all batched, broadcasting.
 - Residuals return `[n, m]` tensors (`log()` / `minus()`, not matrix differences); no `.item()`
@@ -240,7 +240,8 @@ loss = sol[-1].minus(goal).square().sum()
 - `add_factor(..., weight=w, loss="cauchy", loss_scale=0.1)`: per-factor weights (learnable) and
   robust losses by name. Gradients reach factor parameters, data, `weight=`, and fixed states' values; free states'
   initial values get none. Exact at zero residual, Gauss-Newton approximate otherwise;
-  `solver.backward_summary` reports non-converged subproblems.
+  `solver.backward_summary` reports non-converged subproblems (`NotDetermined` with `iterations=`:
+  not checked).
 - `pt.ManifoldParameter(pt.SE3.identity())` trains a pose with any `torch.optim` optimizer (its
   `.value` is a `pt.SE3`; it rebases itself after each optimizer step).
 - No factor library: copy from `python/examples/torch_factors.py`.

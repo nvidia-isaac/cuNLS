@@ -111,7 +111,7 @@ def oracle_weights(scenes) -> torch.Tensor:
 
 def pose_errors(T_est: pt.SE3, batch):
     """Rotation [deg] and translation [m] errors per scene."""
-    E = batch[0].inv() @ T_est
+    E = batch[0].inv() * T_est
     return E.rotation.rotvec().norm(dim=-1) * 180 / math.pi, E.translation.norm(dim=-1)
 
 

@@ -102,6 +102,10 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   writes λ, r̄ = -J λ (pulled back through robust losses by `ResidualBatch::PullBackCotangents`
   and through AL rows by `ConstraintFactorBatchBase::PullBackCotangents`) and the constant
   states' gradients. Allocates nothing after `Initialize`; nothing read back in real time.
+  `BackwardStatus` per subproblem comes from λ (non-finite: singular; never the solver's bool,
+  which is for the whole call) and the forward `termination` (the AL's outer reasons, not its
+  inner solver's); `NotDetermined` in real time. Factors of a singular subproblem are skipped:
+  their Jacobians may be Inf, and Inf * 0 is NaN.
 - `ransac/ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64), a
   `Minimizer` (one subproblem; `Minimize` returns the refinement's summary, `Statistics()` the
   rounds and inliers, `Initialize` runs `Prepare`; it always synchronizes, so a capturing stream

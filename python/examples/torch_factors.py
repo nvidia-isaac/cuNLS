@@ -49,7 +49,7 @@ class PoseBetween(pt.Factor):
     [ω, v]. Zero when b = a δ⁻¹."""
 
     def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-        return (delta @ a.between(b)).log()
+        return (delta * a.between(b)).log()
 
 
 class PointToPlane(pt.Factor):
@@ -86,7 +86,7 @@ class LearnedOdometry(pt.Factor):
                                        torch.nn.Linear(hidden, 6))
 
     def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-        r = (delta @ a.between(b)).log()
+        r = (delta * a.between(b)).log()
         return r - self.net(r.detach())
 
 
@@ -126,7 +126,7 @@ def main() -> None:
     ia, ib = list(range(N)), [(i + 1) % N for i in range(N)]
     noise = pt.SE3.exp(rotation=0.01 * torch.randn(N, 3, device="cuda"),
                        translation=0.01 * torch.randn(N, 3, device="cuda"))
-    delta = truth[ib].inv() @ truth[ia] @ noise
+    delta = truth[ib].inv() * truth[ia] * noise
     p = pt.Problem()
     init = pt.SE3.cat([truth[:1], pt.SE3.identity(N - 1, device="cuda")])   # pose 0 known
     x = p.add_state(pt.SE3, N, init=init, fixed=0)

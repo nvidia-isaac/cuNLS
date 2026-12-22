@@ -38,11 +38,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from .. import _pycunls_core as _core
 from ._evaluation import _warn_on_graph_breaks, bucket, compiled
 from ._kinds import Articulation
 from ._structure import FactorBlock, Structure
 
 _GradFn = Callable[..., Tuple[torch.Tensor, ...]]
+_SINGULAR = int(_core.BackwardStatus.SingularSystem)
 
 
 @dataclasses.dataclass
@@ -103,21 +105,23 @@ class GradientMap:
                                                              structure.factor_states(block))],
                                  *block.data)
             w2 = block.weight[:, None] ** 2 if block.weight is not None else 1.0
-            s = (w2 * r * r).sum(-1).contiguous()
+            s = (w2 * r * r).sum(-1).to(torch.float32).contiguous()
             if block.rho is None or len(block.rho) != len(s):
-                block.rho = torch.empty(len(s), 3, device=s.device)
+                block.rho = torch.empty(len(s), 3, dtype=torch.float32, device=s.device)
             loss.evaluate(s, block.rho, len(s), stream)
 
     def __call__(self, structure: Structure, plan: List[_BlockPlan], rbars: List[torch.Tensor],
-                 seeds: List[torch.Tensor], lambdas: List[torch.Tensor],
+                 seeds: List[torch.Tensor], lambdas: List[torch.Tensor], status: torch.Tensor,
                  wanted: Sequence[bool], params: Sequence[torch.Tensor]
                  ) -> Tuple[List[Optional[torch.Tensor]], List[torch.Tensor]]:
         """Gradients of the values ``wanted`` (``Problem.values()`` order; None for the others)
-        and of ``params``. ``seeds``: the output cotangents per state block (evaluation form).
+        and of ``params``. ``seeds``: the output cotangents per state block (evaluation form);
+        ``status``: the ``BackwardStatus`` per instance (singular ones contribute nothing).
         Free states' rows get zero (the solution does not depend on the initial guess); fixed
         states' through the factors plus their seed."""
         grads: List[Optional[torch.Tensor]] = [None] * len(wanted)
-        tangent = [torch.zeros(len(b.fixed), b.kind.tangent, device=structure.device)
+        tangent = [torch.zeros(len(b.fixed), b.kind.tangent, dtype=torch.float32,
+                               device=structure.device)
                    if wanted[k] and b.has_constants else None
                    for k, b in enumerate(structure.states)]
         param_grads = [torch.zeros_like(p) for p in params]
@@ -126,12 +130,13 @@ class GradientMap:
                                                            structure.value_index()):
             if not bp.active:
                 continue
+            solved = status[block.instance] != _SINGULAR
             if block.set.constraint is not None:
-                g_params, g_data, g_fixed = self._constraint(structure, block, bp, rbar)
+                g_params, g_data, g_fixed = self._constraint(structure, block, bp, rbar, solved)
                 g_weight = None
             else:
                 g_params, g_data, g_weight, g_fixed = self._objective(structure, block, bp,
-                                                                      lambdas)
+                                                                      lambdas, solved)
             for n, g in g_params.items():
                 j = index.get(id(bp.named[n]))
                 if j is not None:
@@ -146,7 +151,8 @@ class GradientMap:
             if not wanted[k]:
                 continue
             if tangent[k] is None:
-                grads[k] = torch.zeros(structure.value_shapes[k], device=structure.device)
+                grads[k] = torch.zeros(structure.value_shapes[k], dtype=torch.float32,
+                                       device=structure.device)
                 continue
             x = b.values
             mask = b.fixed.reshape((-1,) + (1,) * (x.dim() - 1))
@@ -157,39 +163,47 @@ class GradientMap:
     # -- objective factors (with or without a robust loss) -----------------------------------------
 
     def _objective(self, structure: Structure, block: FactorBlock, bp: _BlockPlan,
-                   lambdas: List[torch.Tensor]):
+                   lambdas: List[torch.Tensor], solved: torch.Tensor):
         slots = range(len(block.set.slots))
         states = structure.factor_states(block)
         lam = [structure.slot_values(block, k, lambdas) for k in slots]
         robust = block.set.loss is not None
         rho, weight, data = block.rho if robust else None, block.weight, block.data
         n = len(states[0]) if states else len(data[0])
-        pad = _padding(n, structure.device)
-        valid = torch.ones(n, device=structure.device)
-        if pad is not None:
-            take = lambda x: x[pad] if x is not None else None   # noqa: E731
-            states, lam, data = [take(x) for x in states], [take(x) for x in lam], \
-                [take(d) for d in data]
-            rho, weight = take(rho), take(weight)
-            valid = (torch.arange(len(pad), device=pad.device) < n).float()
+        rows = _solved_rows(solved, bucket(n))
+        take = lambda x: x[rows] if x is not None else None   # noqa: E731
+        states, lam, data = [take(x) for x in states], [take(x) for x in lam], \
+            [take(d) for d in data]
+        rho, weight = take(rho), take(weight)
+        valid = torch.zeros(len(rows), dtype=torch.float32, device=structure.device)
+        valid[:n] = solved
         key = (id(block.module), tuple(s.name for s in block.spec.slots), block.spec.data,
                bp.needed, bp.weight, bp.fixed, robust, weight is not None, tuple(bp.named))
-        fn = self._function(key, lambda: _objective_fn(block, bp, robust, weight is not None),
+        fn = self._function(key, lambda: _objective_fn(block, bp, robust),
                             type(block.module).__name__)
         g_params, g_data, g_weight, g_fixed = fn(bp.named, dict(block.module.named_buffers()),
                                                  states, data, weight, lam, rho, valid)
-        return (g_params, [g[:n] for g in g_data],
-                (g_weight[:n] if g_weight is not None else None), [g[:n] for g in g_fixed])
+        keep = _keep_if(solved.any())
+        return ({k: keep(g) for k, g in g_params.items()}, [keep(g[:n]) for g in g_data],
+                (keep(g_weight[:n]) if g_weight is not None else None),
+                [keep(g[:n]) for g in g_fixed])
 
     # -- constraints: Σ c · r̄ ----------------------------------------------------------------------
 
     def _constraint(self, structure: Structure, block: FactorBlock, bp: _BlockPlan,
-                    rbar: torch.Tensor):
-        states = structure.factor_states(block)
+                    rbar: torch.Tensor, solved: torch.Tensor):
+        rows = _solved_rows(solved, len(rbar))
+        states = [x[rows] for x in structure.factor_states(block)]
+        data = [d[rows] for d in block.data]
+        rbar = rbar[rows] * solved[:, None]
         key = (id(block.module), tuple(s.name for s in block.spec.slots), block.spec.data,
                bp.needed, bp.fixed, tuple(bp.named), "constraint")
         fn = self._function(key, lambda: _constraint_fn(block, bp), type(block.module).__name__)
-        return fn(bp.named, dict(block.module.named_buffers()), states, block.data, rbar)
+        g_params, g_data, g_fixed = fn(bp.named, dict(block.module.named_buffers()), states, data,
+                                       rbar)
+        keep = _keep_if(solved.any())
+        return ({k: keep(g) for k, g in g_params.items()}, [keep(g) for g in g_data],
+                [keep(g) for g in g_fixed])
 
     def _function(self, key, build: Callable[[], _GradFn], owner: str) -> _GradFn:
         fn = self._fns.get(key)
@@ -213,10 +227,10 @@ def _call(module: torch.nn.Module, kinds: list):
 
 
 def _fixed_zeros(tangents: Tuple[int, ...], n: int, device) -> List[torch.Tensor]:
-    return [torch.zeros(n, t, device=device) for t in tangents]
+    return [torch.zeros(n, t, dtype=torch.float32, device=device) for t in tangents]
 
 
-def _objective_fn(block: FactorBlock, bp: _BlockPlan, robust: bool, weighted: bool) -> _GradFn:
+def _objective_fn(block: FactorBlock, bp: _BlockPlan, robust: bool) -> _GradFn:
     """(parameters, states, data, w, λ, ρ, valid) -> (parameter gradients, data gradients,
     weight gradient or None, fixed-state tangent gradients per fixed slot) of
     -Σ ρ'(s) (J̃λ)·R̃ (see the module docstring)."""
@@ -291,7 +305,17 @@ def _constraint_fn(block: FactorBlock, bp: _BlockPlan) -> _GradFn:
     return fn
 
 
-def _padding(n: int, device) -> Optional[torch.Tensor]:
-    """Row indices padding n factors to bucket(n), or None."""
-    m = bucket(n)
-    return torch.arange(m, device=device) % n if m > n else None
+def _solved_rows(solved: torch.Tensor, size: int) -> torch.Tensor:
+    """The factor to evaluate in each of ``size`` rows: factor i (repeated past the last one), or
+    the first factor of a solved instance in place of one of a singular instance. Those get a
+    zero cotangent, but their values may be non-finite, and 0 * Inf = NaN would reach the
+    parameters every instance shares."""
+    n = len(solved)
+    own = torch.arange(n, device=solved.device)
+    rows = torch.where(solved, own, solved.to(torch.int32).argmax())
+    return rows[torch.arange(size, device=solved.device) % n] if size > n else rows
+
+
+def _keep_if(any_solved: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Zeros the gradients when no instance was solved (then no row had finite values)."""
+    return lambda g: torch.where(any_solved, g, torch.zeros_like(g))

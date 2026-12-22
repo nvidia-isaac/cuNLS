@@ -75,10 +75,33 @@ class _Argument:
     kind: Optional[Kind]
     data: Optional[Data]
     default: Any                     # inspect.Parameter.empty when none
+    unevaluated: str = ""            # the annotation's text when it did not evaluate (data)
 
 
 #: The arguments of every Factor class's residual (see Factor.arguments).
 _ARGUMENTS: Dict[type, List["_Argument"]] = {}
+
+
+def _annotations(function) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The annotations of ``function`` by argument: (evaluated, the text of those that do not
+    evaluate, e.g. a name imported for type checkers only). One failure leaves the others."""
+    try:
+        raw = inspect.get_annotations(function)
+    except Exception:       # Python 3.14 evaluates annotations here; keep the failed ones
+        import annotationlib
+        raw = annotationlib.get_annotations(function, format=annotationlib.Format.FORWARDREF)
+    names = getattr(inspect.unwrap(function), "__globals__", {})
+    values, failed = {}, {}
+    for name, annotation in raw.items():
+        text = getattr(annotation, "__forward_arg__", annotation)
+        if not isinstance(text, str):
+            values[name] = annotation
+            continue
+        try:
+            values[name] = eval(text, names)
+        except Exception:
+            failed[name] = text
+    return values, failed
 
 
 class Factor(torch.nn.Module):
@@ -95,7 +118,7 @@ class Factor(torch.nn.Module):
 
         class PoseBetween(pt.Factor):
             def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-                return (delta @ a.between(b)).log()
+                return (delta * a.between(b)).log()
 
     Jacobians come from ``torch.func`` through each state's ``x ⊞ δ``; ``jacobian`` picks the
     mode (``"auto"``: reverse mode when the residual has fewer entries than tangent columns, else
@@ -116,10 +139,7 @@ class Factor(torch.nn.Module):
         if cached is not None:
             return cached
         params = list(inspect.signature(self.residual).parameters.values())
-        try:
-            hints = inspect.get_annotations(self.residual, eval_str=True)
-        except Exception:       # an annotation that does not evaluate: treat as data
-            hints = {}
+        hints, failed = _annotations(self.residual)   # an annotation that failed: data
         out = []
         for p in params:
             if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
@@ -132,13 +152,20 @@ class Factor(torch.nn.Module):
                                 f"{hint.__name__}, which is not a state kind. Fix: use one of "
                                 "pt.SO2, pt.SE2, pt.Sim2, pt.SO3, pt.SE3, pt.Sim3.")
             data = hint if isinstance(hint, Data) else None
-            out.append(_Argument(p.name, kind, data, p.default))
+            out.append(_Argument(p.name, kind, data, p.default, failed.get(p.name, "")))
         _ARGUMENTS[type(self)] = out
         return out
 
     def state_kinds(self) -> List[Kind]:
         """The kinds of the states one factor connects, in slot order."""
         return [a.kind for a in self.arguments() if a.kind is not None]
+
+    def annotation_hint(self) -> str:
+        """For errors about the states or data: the annotations that did not evaluate (their
+        arguments count as data), or an empty string."""
+        failed = [f"{a.name}: {a.unevaluated}" for a in self.arguments() if a.unevaluated]
+        return (f" The annotations {failed} did not evaluate, so these arguments count as data. "
+                "Fix: if one is a state, define its names at module level." if failed else "")
 
     def data_names(self) -> Tuple[str, ...]:
         """The names of the factor's data (``Problem.add_factor`` keywords), in order."""
@@ -209,7 +236,7 @@ def describe(factor: Factor, slot_kinds: Sequence[Kind], data: Sequence[Tensor])
             for d, k in zip(declared, slot_kinds)):
         raise TypeError(f"{owner}: residual() reads states {declared} but is connected to "
                         f"{list(slot_kinds)}. Fix: connect one state set per annotated state "
-                        "argument, in order.")
+                        "argument, in order." + factor.annotation_hint())
     device = data[0].device if data else next(
         (p.device for p in factor.parameters()), torch.device("cuda", torch.cuda.current_device()))
     with torch.no_grad():

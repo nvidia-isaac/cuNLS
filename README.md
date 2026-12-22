@@ -125,7 +125,7 @@ class Odometry(pt.Factor):                             # an nn.Module: parameter
         self.bias = torch.nn.Parameter(torch.zeros(6))  # a learned correction of the measurement
 
     def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-        return (delta @ a.between(b)).log() - self.bias   # [n, 6]
+        return (delta * a.between(b)).log() - self.bias   # [n, 6]
 
 odometry, solver = Odometry().cuda(), pt.Solver()
 opt = torch.optim.Adam(odometry.parameters(), lr=1e-2)

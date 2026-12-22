@@ -275,13 +275,6 @@ def sim2_log(T: torch.Tensor) -> torch.Tensor:
     return torch.stack([(X * tx + Y * ty) / n, (X * ty - Y * tx) / n, theta, lam], -1)
 
 
-def sim2_inverse(T: torch.Tensor) -> torch.Tensor:
-    """``[..., 3, 3]`` -> ``[..., 3, 3]``: [Rᵀ, -s Rᵀ t; 0 s]."""
-    Rt = T[..., :2, :2].transpose(-1, -2)
-    s = 1 / T[..., 2, 2]
-    return _planar(Rt, -s[..., None] * mv(Rt, T[..., :2, 2]), s)
-
-
 def sim3_hat(xi: torch.Tensor) -> torch.Tensor:
     """``[..., 7]`` ([ω, u, λ]) -> ``[..., 4, 4]`` element of sim(3)."""
     top = torch.cat([so3_hat(xi[..., :3]), xi[..., 3:6, None]], -1)
@@ -354,10 +347,3 @@ def sim3_log(T: torch.Tensor) -> torch.Tensor:
     v_inv = (alpha[..., None, None] * _eye3(w) + beta[..., None, None] * W
              + gamma[..., None, None] * mm(W, W))
     return torch.cat([w, mv(v_inv, T[..., :3, 3]), lam[..., None]], -1)
-
-
-def sim3_inverse(T: torch.Tensor) -> torch.Tensor:
-    """``[..., 4, 4]`` -> ``[..., 4, 4]``: [Rᵀ, -s Rᵀ t; 0 s]."""
-    Rt = T[..., :3, :3].transpose(-1, -2)
-    s = 1 / T[..., 3, 3]
-    return _sim3(Rt, -s[..., None] * mv(Rt, T[..., :3, 3]), s)

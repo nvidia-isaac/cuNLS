@@ -30,6 +30,7 @@
 #include "cunls/factor/constraint_factor_batch.h"
 #include "cunls/factor/halfspace_factor_batch.h"
 #include "cunls/factor/prior/prior_vector_factor_batch.h"
+#include "cunls/factor/weighted_factor_batch.h"
 #include "cunls/minimizer/backward/solution_gradient.h"
 #include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
 #include "cunls/minimizer/constrained/sequential_quadratic_minimizer.h"
@@ -152,7 +153,7 @@ void ExpectLinearGradients(LinearProblem &lp, Minimizer &minimizer) {
   const auto back = gradient.Backward(stream.GetStream(), lp.problem);
   EXPECT_EQ(back.status, BackwardStatus::kOk) << back.message;
   ASSERT_EQ(back.num_problems_by_status.size(), static_cast<size_t>(kNumBackwardStatuses));
-  EXPECT_EQ(back.num_problems_by_status[0], b);
+  EXPECT_EQ(back.num_problems_by_status[static_cast<int>(BackwardStatus::kOk)], b);
 
   const auto a = LinearProblem::Cotangent(b);
   const auto g = Read(gradient.ConstantStateGradients(0), 4 * b);
@@ -275,8 +276,10 @@ TEST(Backward, RejectsSizesChangedSinceInitialize) {
   gn.Minimize(stream.GetStream(), lp.problem);
   SolutionGradient gradient(gn);
   gradient.Initialize(stream.GetStream(), lp.problem);
+  EXPECT_TRUE(gradient.SizesMatch());
   lp.priors.SetNumActiveFactors(1);  // the free columns stay the same, the factors do not
   EXPECT_THROW(gradient.Backward(stream.GetStream(), lp.problem), std::invalid_argument);
+  EXPECT_FALSE(gradient.SizesMatch());
 }
 
 /** Every state constant: nothing to solve, and every output is zero (not stale). */
@@ -411,6 +414,117 @@ TEST(Backward, EqualityConstraintMatchesKkt) {
   EXPECT_NEAR(-p[0], w[0] - aw / 2, 2e-2f);
   EXPECT_NEAR(-p[1], w[1] - aw / 2, 2e-2f);
   EXPECT_NEAR(-c[0], aw / 2, 2e-2f);
+}
+
+/** Two parallel planes as equalities: every inner solve converges, the outer loop cannot. */
+TEST(Backward, StatusIsThatOfTheOuterAugmentedLagrangianLoop) {
+  CudaStream stream;
+  DeviceVector<float> x(std::vector<float>{0.f, 0.f}), z(std::vector<float>{2.f, 0.5f});
+  DeviceVector<float> normals(std::vector<float>{1.f, 1.f, 1.f, 1.f});
+  DeviceVector<float> offsets(std::vector<float>{1.f, 3.f});
+  VectorStateBatch<2> batch(x.data(), 1);
+  batch.SetNumActiveStates(1);
+  PriorVectorFactorBatch<2> prior(reinterpret_cast<const Vector<2> *>(z.data()), 1);
+  prior.SetNumActiveFactors(1);
+  HalfspaceFactorBatch<2> planes(normals.data(), offsets.data(), 2);
+  planes.SetNumActiveFactors(2);
+  ConstraintFactorBatch constraint(&planes, ConstraintKind::kEquality);
+  Problem problem;
+  problem.AddStateBatch(&batch);
+  problem.AddFactorBatch(&prior, {x.data()});
+  problem.AddFactorBatch(&constraint, {x.data(), x.data()});
+  AugmentedLagrangianMinimizerOptions options;
+  options.base_options.max_num_iterations = 100;
+  options.max_outer_iterations = 3;
+  AugmentedLagrangianMinimizer al(options);
+  const auto summary = al.Minimize(stream.GetStream(), problem);
+  ASSERT_FALSE(summary.Converged()) << summary.message;
+  SolutionGradient gradient(al);
+  gradient.Initialize(stream.GetStream(), problem);
+  const auto back = gradient.Backward(stream.GetStream(), problem);
+  EXPECT_EQ(back.status, BackwardStatus::kNotConverged) << back.message;
+}
+
+/**
+ * Three subproblems x_b ≈ c_b - d_b with c_b constant, the middle one with an infinite weight (an
+ * infinite Jacobian: its system cannot be factored). Its gradients are zero, not Inf * 0 = NaN,
+ * and the others' are exact: dL/dc_b = r̄_b = a_b. With the safety checks the linear solver reports
+ * the failure of the whole call: the status is still per subproblem.
+ */
+TEST(Backward, ASingularSubproblemLeavesTheOthersAlone) {
+  for (const bool safety_checks : {false, true}) {
+    for (const bool robust : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "safety_checks " << safety_checks << " robust " << robust);
+      CudaStream stream;
+      DeviceVector<float> x(
+          std::vector<float>{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 2.f, 1.f, 2.f, 1.f, 2.f});
+      DeviceVector<float> d(std::vector<float>(6, 0.5f));
+      DeviceVector<float> weights(std::vector<float>{1.f, INFINITY, 1.f});
+      DeviceVector<int> constant(std::vector<int>{3, 4, 5});
+      DeviceVector<int> problem_ids(std::vector<int>{0, 1, 2, 0, 1, 2});
+      VectorStateBatch<2> batch(x.data(), 6, constant.data(), 3);
+      batch.SetNumActiveStates(6, 3);
+      WeightedFactorBatch<VectorBetweenFactorBatch<2>> weighted(
+          weights.data(), 3, reinterpret_cast<const Vector<2> *>(d.data()), 3);
+      weighted.SetNumActiveFactors(3);
+      CauchyLossFunctionBatch loss(1.f, 1.f);
+      std::vector<float *> pointers;
+      for (int b = 0; b < 3; ++b) {
+        pointers.push_back(x.data() + 6 + 2 * b);
+        pointers.push_back(x.data() + 2 * b);
+      }
+      Problem problem;
+      problem.AddStateBatch(&batch);
+      if (robust) {
+        problem.AddFactorBatch(&weighted, &loss, pointers);
+      } else {
+        problem.AddFactorBatch(&weighted, pointers);
+      }
+      problem.SetProblemPartition(3, {problem_ids.data()});
+      LevenbergMarquardtMinimizerOptions options;
+      options.base_options = test_utils::ConvergedSolveOptions();
+      // (A dense factorization is one for every subproblem: it cannot isolate a failure.)
+      options.base_options.sparse_linear_solver_type = SparseLinearSolverType::BlockSparseCholesky;
+      options.base_options.disable_safety_checks = !safety_checks;
+      LevenbergMarquardtMinimizer lm(options);
+      lm.Minimize(stream.GetStream(), problem);
+      SolutionGradient gradient(lm);
+      gradient.Initialize(stream.GetStream(), problem);
+      SetCotangent(gradient, 0, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f});
+      const auto back = gradient.Backward(stream.GetStream(), problem);
+      EXPECT_EQ(back.status, BackwardStatus::kSingularSystem) << back.message;
+      EXPECT_EQ(back.num_problems_by_status[static_cast<int>(BackwardStatus::kSingularSystem)], 1u);
+      std::vector<int> status(3);
+      THROW_ON_CUDA_ERROR(cudaMemcpy(status.data(), gradient.SubproblemStatuses(), 3 * sizeof(int),
+                                     cudaMemcpyDeviceToHost));
+      EXPECT_NE(status[0], static_cast<int>(BackwardStatus::kSingularSystem));
+      EXPECT_EQ(status[1], static_cast<int>(BackwardStatus::kSingularSystem));
+      EXPECT_NE(status[2], static_cast<int>(BackwardStatus::kSingularSystem));
+      const auto g = Read(gradient.ConstantStateGradients(0), 12);
+      const auto r = Read(gradient.ResidualCotangents(0), 6);
+      const std::vector<float> expected{1.f, 2.f, 0.f, 0.f, 5.f, 6.f};
+      for (size_t k = 0; k < r.size(); ++k) {
+        EXPECT_NEAR(r[k], expected[k], 1e-3f) << k;
+        EXPECT_NEAR(g[6 + k], expected[k], 1e-3f) << k;
+      }
+    }
+  }
+}
+
+/** A fixed iteration budget does not determine convergence: the status says so. */
+TEST(Backward, RealTimeStatusIsNotDetermined) {
+  LinearProblem lp(2);
+  LevenbergMarquardtMinimizerOptions options;
+  options.base_options.real_time = true;
+  options.base_options.max_num_iterations = 5;
+  LevenbergMarquardtMinimizer lm(options);
+  CudaStream stream;
+  lm.Minimize(stream.GetStream(), lp.problem);
+  SolutionGradient gradient(lm);
+  gradient.Initialize(stream.GetStream(), lp.problem);
+  const auto back = gradient.Backward(stream.GetStream(), lp.problem);
+  EXPECT_EQ(back.status, BackwardStatus::kNotDetermined) << back.message;
+  EXPECT_TRUE(back.num_problems_by_status.empty());
 }
 
 TEST(Backward, RejectsAMinimizerWithoutABackwardPass) {

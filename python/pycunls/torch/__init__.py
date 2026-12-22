@@ -24,7 +24,7 @@ a submodule like any layer::
 
     class PoseBetween(pt.Factor):
         def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-            return (delta @ a.between(b)).log()
+            return (delta * a.between(b)).log()
 
     class PoseGraph(torch.nn.Module):
         def __init__(self):

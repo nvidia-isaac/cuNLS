@@ -81,13 +81,22 @@ const cunls::FactorBatch &FactorBatchAt(const cunls::Problem &problem, size_t i)
   return *batches[i].GetFactorBatch();
 }
 
-/** The problem of `gradient`'s last initialize(), or a Python error with the fix. */
+/**
+ * The problem of `gradient`'s last initialize(), or a Python error with the fix (also when its
+ * sizes changed since: a view of the live sizes could exceed the buffers).
+ */
 const cunls::Problem &SetUpProblem(const cunls::SolutionGradient &gradient) {
   const cunls::Problem *problem = gradient.SetUpProblem();
   if (problem == nullptr) {
     throw nb::value_error(
         "SolutionGradient: not initialized (got no problem, expected one). Fix: call "
         "initialize(stream, problem) first.");
+  }
+  if (!gradient.SizesMatch()) {
+    throw nb::value_error(
+        "SolutionGradient: the problem's sizes (active or constant states, factors) changed since "
+        "initialize() (got other sizes, expected those set up). Fix: call "
+        "initialize(stream, problem) again.");
   }
   return *problem;
 }
@@ -140,7 +149,15 @@ void bind_minimizer(nb::module_ &m) {
           "The last minimize() call's TerminationReason value of every subproblem "
           "(Problem.set_problem_partition), as a numpy int array: e.g. "
           "np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems "
-          "that did not converge.");
+          "that did not converge.")
+      .def_prop_ro(
+          "subproblem_termination_reasons_ptr",
+          [](const cunls::Minimizer &self) {
+            return reinterpret_cast<uintptr_t>(self.SubproblemTerminationReasons());
+          },
+          "Device pointer to subproblem_termination_reasons() (one int32 per subproblem, 0 before "
+          "the first solve); valid until the next setup. SolutionGradient reads the reasons "
+          "there: write a saved copy back to differentiate an earlier solve.");
 
   nb::class_<cunls::GaussNewtonMinimizer, cunls::Minimizer>(
       m, "GaussNewtonMinimizer",
@@ -304,10 +321,13 @@ void bind_minimizer(nb::module_ &m) {
 
   nb::enum_<cunls::BackwardStatus>(
       m, "BackwardStatus", nb::is_arithmetic(),
-      "Per-subproblem outcome of SolutionGradient.backward, ordered by severity: Ok, NoFreeStates, "
-      "NotConverged (the forward solve stopped early: gradient of the final linearization), "
+      "Per-subproblem outcome of SolutionGradient.backward, ordered by severity: NotDetermined "
+      "(real time: not checked), Ok, NoFreeStates, NotConverged (the forward solve stopped early: "
+      "gradient of the final linearization), "
       "SingularSystem (H not factorable at the solution: zero gradients).")
-      .value("Ok", cunls::BackwardStatus::kOk, "Gradient at a converged (or real-time) solution.")
+      .value("NotDetermined", cunls::BackwardStatus::kNotDetermined,
+             "Not checked: a real-time solve does not determine whether it converged.")
+      .value("Ok", cunls::BackwardStatus::kOk, "Gradient at a converged solution.")
       .value("NoFreeStates", cunls::BackwardStatus::kNoFreeStates,
              "Every state constant: zero gradients.")
       .value("NotConverged", cunls::BackwardStatus::kNotConverged,
@@ -318,7 +338,7 @@ void bind_minimizer(nb::module_ &m) {
 
   nb::class_<cunls::BackwardSummary>(m, "BackwardSummary", "Result of SolutionGradient.backward.")
       .def_ro("status", &cunls::BackwardSummary::status,
-              "Most severe BackwardStatus over the subproblems (Ok in real time).")
+              "Most severe BackwardStatus over the subproblems (NotDetermined in real time).")
       .def_ro("num_problems_by_status", &cunls::BackwardSummary::num_problems_by_status,
               "Subproblems per BackwardStatus value (empty in real time).")
       .def_ro("message", &cunls::BackwardSummary::message, "What happened, with the fix.")
@@ -376,6 +396,18 @@ void bind_minimizer(nb::module_ &m) {
           "base_options.real_time reads nothing back (capturable). Returns a BackwardSummary. "
           "Raises ValueError if problem is not the one of initialize() and of the minimizer's "
           "last solve.")
+      .def(
+          "subproblem_statuses",
+          [](cunls::SolutionGradient &self) {
+            const cunls::Problem &problem = SetUpProblem(self);
+            const size_t shape[1] = {problem.NumProblems()};
+            return nb::ndarray<int, nb::ndim<1>, nb::device::cuda, nb::c_contig>(
+                const_cast<int *>(self.SubproblemStatuses()), 1, shape, nb::find(&self), nullptr,
+                nb::dtype<int>(), nb::device::cuda::value, problem.Device());
+          },
+          "After backward(): the BackwardStatus value of every subproblem, a CUDA array (DLPack) "
+          "of num_problems int32 owned by this object. Also written in real time, where every "
+          "subproblem that is not SingularSystem or NoFreeStates is NotDetermined.")
       .def(
           "solution_cotangents",
           [](cunls::SolutionGradient &self, size_t k) {

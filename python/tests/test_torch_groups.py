@@ -40,9 +40,9 @@ def test_exp_log_round_trip(G, scale):
 def test_group_laws(G):
     X, Y, Z = (random(G, 16) for _ in range(3))
     eye = torch.eye(G._k, dtype=F64, device="cuda").expand(16, G._k, G._k)
-    torch.testing.assert_close((X @ X.inv()).matrix(), eye)
-    torch.testing.assert_close(((X @ Y) @ Z).matrix(), (X @ (Y @ Z)).matrix())
-    torch.testing.assert_close(X.between(Y).matrix(), (X.inv() @ Y).matrix())
+    torch.testing.assert_close((X * X.inv()).matrix(), eye)
+    torch.testing.assert_close(((X * Y) * Z).matrix(), (X * (Y * Z)).matrix())
+    torch.testing.assert_close(X.between(Y).matrix(), (X.inv() * Y).matrix())
     d = 0.1 * torch.randn(16, G.tangent_size, dtype=F64, device="cuda")
     torch.testing.assert_close(X.plus(d).minus(X), d)
     torch.testing.assert_close(Y.plus(X.minus(Y)).matrix(), X.matrix())
@@ -53,7 +53,7 @@ def test_adjoint(G):
     """Ad(X) ξ = Log(X Exp(ξ) X⁻¹) to first order."""
     X = random(G, 8)
     e = 1e-6 * torch.randn(8, G.tangent_size, dtype=F64, device="cuda")
-    lhs = (X @ G.exp(e) @ X.inv()).log()
+    lhs = (X * G.exp(e) * X.inv()).log()
     torch.testing.assert_close(lhs / 1e-6, (X.adjoint() @ e[..., None])[..., 0] / 1e-6,
                                atol=1e-6, rtol=1e-6)
 
@@ -79,8 +79,11 @@ def test_builders_and_readers():
     p = torch.tensor([0.5, -1.0, 2.0], device="cuda")
     torch.testing.assert_close(X.act(p), R.matrix() @ p + t)
     torch.testing.assert_close(R.act(p), R.matrix() @ p)
-    with pytest.raises(TypeError, match=r"act\(points\)"):
-        X @ p
+    for product in (lambda: X * p, lambda: X @ p, lambda: X @ X):
+        with pytest.raises(TypeError, match=r"Fix: .*X\.act\(p\)"):
+            product()
+    with pytest.raises(TypeError):
+        p * X
     torch.testing.assert_close(pt.SO2.from_angle(torch.tensor(0.5)).act(torch.tensor([1.0, 0.0])),
                                torch.tensor([math.cos(0.5), math.sin(0.5)]))
     S = pt.Sim3.from_rts(R, t, torch.tensor(2.0, device="cuda"))
@@ -158,9 +161,9 @@ def test_project(G):
 def test_batches_broadcast_and_index():
     X = pt.SE3.exp(torch.randn(2, 3, 6, device="cuda"))
     goal = pt.SE3.exp(torch.randn(2, 1, 6, device="cuda"))
-    assert X.shape == (2, 3) and (goal.inv() @ X).shape == (2, 3)
+    assert X.shape == (2, 3) and (goal.inv() * X).shape == (2, 3)
     assert X[:, -1].shape == (2,) and X[0].shape == (3,) and X[0, 1].shape == ()
-    assert (X[:, 1:] @ X[:, :-1].inv()).shape == (2, 2)
+    assert (X[:, 1:] * X[:, :-1].inv()).shape == (2, 2)
     assert pt.SE3.stack([X, X]).shape == (2, 2, 3) and pt.SE3.stack([X, X], -1).shape == (2, 3, 2)
     assert pt.SE3.cat([X, X], -1).shape == (2, 6) and X.reshape(6).shape == (6,)
     points = torch.randn(7, 3, device="cuda")
@@ -182,7 +185,7 @@ def test_torch_func_and_compile_see_tensors():
     torch.testing.assert_close(logs, X.log())
 
     def loss(xi):
-        return (pt.SE3.exp(xi) @ X).log().square().sum()
+        return (pt.SE3.exp(xi) * X).log().square().sum()
 
     xi = 0.1 * torch.randn(6, 6, device="cuda")
     g = torch.func.grad(loss)(xi)

@@ -911,6 +911,7 @@ internal::SolutionLinearization internal::LinearizeAtSolution(
   at.jacobians = system.factor_jacobians.data();
   at.state = &m.current_state_;
   at.partition = &m.partition_;
+  at.termination = m.partition_.Termination();
   return at;
 }
 

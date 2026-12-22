@@ -27,10 +27,11 @@
 
 from __future__ import annotations
 
+import functools
 import sys
 import types
 import warnings
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import warp as wp
@@ -48,7 +49,38 @@ def compiled(fn, name: str):
         names["co_qualname"] = name
     code = fn.__code__.replace(**names)
     own = types.FunctionType(code, fn.__globals__, name, fn.__defaults__, fn.__closure__)
-    return torch.compile(own)
+    return torch.compile(own, options=_compile_options())
+
+
+@functools.lru_cache(maxsize=None)
+def _compile_options() -> Optional[dict]:
+    """Options of every ``torch.compile`` call here: before PyTorch 2.14, a graph pass around an
+    Inductor bug. A JVP makes zero tangents without storage (``_efficientzerotensor``), and
+    Inductor may reuse one as the output buffer of a later kernel, which then writes to a null
+    pointer (an illegal memory access on the GPU). The pass allocates these zeros. It applies to
+    the functions compiled here only, not to the user's."""
+    if torch.__version__ >= (2, 14):
+        return None
+    from torch._inductor.custom_graph_pass import CustomGraphPass   # slow import
+
+    class AllocateZeros(CustomGraphPass):
+        def __call__(self, graph) -> None:
+            for node in graph.find_nodes(op="call_function",
+                                         target=torch.ops.aten._efficientzerotensor.default):
+                value = node.meta["val"]
+                kwargs = {"dtype": value.dtype, "layout": torch.strided, "device": value.device,
+                          "pin_memory": False}
+                with graph.inserting_before(node), value.fake_mode:
+                    full = graph.call_function(torch.ops.aten.full.default,
+                                               (list(value.shape), 0), kwargs)
+                    full.meta = {**node.meta, "val": torch.full(value.shape, 0, **kwargs)}
+                node.replace_all_uses_with(full)
+                graph.erase_node(node)
+
+        def uuid(self) -> str:              # the key of Inductor's cache of compiled code
+            return "pycunls.torch.AllocateZeros.1"
+
+    return {"post_grad_custom_pre_pass": AllocateZeros()}
 
 
 def bucket(n: int) -> int:
@@ -229,16 +261,18 @@ class TorchFactorBatch(_core.CustomFactorBatch):
             if not self.record or torch.cuda.is_current_stream_capturing():
                 site.run(self)                # direct (or into the user's capture)
             else:
-                self._record(key, site, stream)
+                self._record(key, site)
         return True
 
-    def _record(self, key, site: _CallSite, stream) -> None:
+    def _record(self, key, site: _CallSite) -> None:
         """Records the site's work as a CUDA graph (after one warm-up run: lazy initialization
         and compilation stay out of the graph), runs it, and hands it to C++: later evaluations
         at this site launch it without calling Python."""
         site.run(self)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
+        # Captured on a stream of PyTorch's, launched on the solver's: PyTorch 2.12 and 2.13
+        # cannot begin a capture on a blocking stream, which the solver's is.
+        with torch.cuda.graph(graph, stream=torch.cuda.Stream(self.device)):
             site.run(self)
         self._graphs[key] = graph
         self.register_graph(key[0], key[1], key[2], key[3], key[4], graph.raw_cuda_graph_exec())

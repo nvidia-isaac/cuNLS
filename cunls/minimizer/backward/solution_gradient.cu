@@ -35,6 +35,8 @@ namespace cunls {
 
 const char *ToString(BackwardStatus status) {
   switch (status) {
+    case BackwardStatus::kNotDetermined:
+      return "NotDetermined";
     case BackwardStatus::kOk:
       return "Ok";
     case BackwardStatus::kNoFreeStates:
@@ -106,19 +108,29 @@ __global__ void ScaleKernel(size_t n, float mu, float *v) {
 
 /** BackwardStatus of subproblem p from its forward termination and ‖λ_p‖². */
 __global__ void StatusKernel(int num_problems, const int *termination, const float *lambda_squared,
-                             int solve_failed, int *status) {
+                             int *status) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= num_problems) return;
   const int reason = termination[p];
   int s = static_cast<int>(BackwardStatus::kOk);
+  // A failed linear solve is non-finite in the subproblems it failed for only
+  // (LinearSystem::Solve): λ, not the solver's result, says which.
   if (reason == static_cast<int>(TerminationReason::NoFreeStates)) {
     s = static_cast<int>(BackwardStatus::kNoFreeStates);
-  } else if (solve_failed || !isfinite(lambda_squared[p])) {
+  } else if (!isfinite(lambda_squared[p])) {
     s = static_cast<int>(BackwardStatus::kSingularSystem);
   } else if (reason >= static_cast<int>(TerminationReason::MaxIterations)) {
     s = static_cast<int>(BackwardStatus::kNotConverged);
+  } else if (reason == static_cast<int>(TerminationReason::NotDetermined)) {
+    s = static_cast<int>(BackwardStatus::kNotDetermined);
   }
   status[p] = s;
+}
+
+/** Every subproblem gets `value`. */
+__global__ void FillStatusKernel(int num_problems, int value, int *status) {
+  const int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p < num_problems) status[p] = value;
 }
 
 /** λ_r = 0 on the rows of singular subproblems (clears their NaN). */
@@ -134,13 +146,17 @@ __global__ void ZeroSingularRowsKernel(size_t num_rows, const int *row_problem, 
  * One thread per item t (factor f = order[t], or t): v = J̃ λ over the free
  * slots, r̄_f = -v (natural order), and J̃ᵀ r̄ accumulated into the gradients
  * of the constant slots. A slot's state is found from its pointer into the
- * minimizer's state copies.
+ * minimizer's state copies. A factor without a free slot, or of a singular
+ * subproblem, has λ = 0: it is skipped (r̄_f = 0, skipped[f] = 1), because its
+ * Jacobian may be non-finite, and Inf * 0 = NaN.
  */
 __global__ void ItemGradientKernel(int num_items, int m, int num_columns, const int *order,
                                    float *const *state_pointers,
                                    const __grid_constant__ SlotTable slots,
                                    const __grid_constant__ BatchTable batches, const float *lambda,
-                                   const float *jacobians, float *residual_cotangents) {
+                                   const int *row_problem, const int *status,
+                                   const float *jacobians, float *residual_cotangents,
+                                   int *skipped) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= num_items) return;
   const int f = order != nullptr ? order[t] : t;
@@ -163,6 +179,18 @@ __global__ void ItemGradientKernel(int num_items, int m, int num_columns, const 
       }
     }
   }
+  int free_column = -1;
+  for (int b = 0; b < slots.num_slots; ++b) {
+    if (column[b] >= 0) free_column = column[b];
+  }
+  const int problem = free_column >= 0 && row_problem != nullptr ? row_problem[free_column] : 0;
+  const bool skip =
+      free_column < 0 || status[problem] == static_cast<int>(BackwardStatus::kSingularSystem);
+  skipped[f] = skip;
+  if (skip) {
+    for (int r = 0; r < m; ++r) residual_cotangents[static_cast<size_t>(f) * m + r] = 0.f;
+    return;
+  }
   const float *J = jacobians + static_cast<size_t>(t) * m * num_columns;
   for (int r = 0; r < m; ++r) {
     const float *row = J + static_cast<size_t>(r) * num_columns;
@@ -174,7 +202,7 @@ __global__ void ItemGradientKernel(int num_items, int m, int num_columns, const 
       for (int c = 0; c < slots.tangent[b]; ++c) v += jb[c] * lb[c];
     }
     const float rbar = -v;
-    if (residual_cotangents != nullptr) residual_cotangents[static_cast<size_t>(f) * m + r] = rbar;
+    residual_cotangents[static_cast<size_t>(f) * m + r] = rbar;
     for (int b = 0; b < slots.num_slots; ++b) {
       if (column[b] >= 0 || batch_of[b] < 0) continue;
       float *g = batches.batch[batch_of[b]].gradient;
@@ -184,6 +212,14 @@ __global__ void ItemGradientKernel(int num_items, int m, int num_columns, const 
       for (int c = 0; c < slots.tangent[b]; ++c) atomicAdd(g + c, jb[c] * rbar);
     }
   }
+}
+
+/** r̄_f = 0 for the skipped factors (the pullbacks may have made it Inf * 0). */
+__global__ void ZeroSkippedFactorsKernel(int num_factors, int m, const int *skipped,
+                                         float *residual_cotangents) {
+  const size_t k = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (k >= static_cast<size_t>(num_factors) * m) return;
+  if (skipped[k / m]) residual_cotangents[k] = 0.f;
 }
 
 /** SlotTable of a factor batch (checked against kMaxSlots in SetUp). */
@@ -296,7 +332,7 @@ void SolutionGradient::Initialize(cudaStream_t stream, const Problem &problem) {
     num_columns += static_cast<int>((batch->NumActiveStates() - batch->NumConstStates()) *
                                     batch->TangentSize());
   }
-  size_t raw = 0, workspace = 0;
+  size_t raw = 0, workspace = 0, factors = 0;
   const auto &residual_batches = problem.GetResidualBatches();
   residual_cotangents_.resize(residual_batches.size());
   for (size_t i = 0; i < residual_batches.size(); ++i) {
@@ -308,9 +344,11 @@ void SolutionGradient::Initialize(cudaStream_t stream, const Problem &problem) {
                                   std::to_string(fb->StateSizes().size()) + ").");
     }
     raw = std::max(raw, fb->NumActiveFactors() * fb->ResidualsSize());
+    factors = std::max(factors, fb->NumActiveFactors());
     workspace = std::max(workspace, ResidualBatchWorkspaceNumFloats(fb->NumActiveFactors()));
   }
   raw_residuals_.resize(raw);
+  skipped_.resize(factors);
   workspace_.resize(workspace);
   const size_t num_problems = problem.NumProblems();
   lambda_squared_.resize(num_problems);
@@ -322,6 +360,10 @@ void SolutionGradient::Initialize(cudaStream_t stream, const Problem &problem) {
   problem_ = &problem;
 }
 
+bool SolutionGradient::SizesMatch() const {
+  return problem_ != nullptr && Sizes(*problem_) == sizes_;
+}
+
 BackwardSummary SolutionGradient::Backward(cudaStream_t stream, const Problem &problem) {
   const auto start = std::chrono::steady_clock::now();
   if (problem_ != &problem) {
@@ -329,7 +371,7 @@ BackwardSummary SolutionGradient::Backward(cudaStream_t stream, const Problem &p
         "SolutionGradient::Backward: the problem is not the one of Initialize() (got another "
         "problem, expected the one set up). Fix: call Initialize(stream, problem) first.");
   }
-  if (Sizes(problem) != sizes_) {
+  if (!SizesMatch()) {
     throw std::invalid_argument(
         "SolutionGradient::Backward: the problem's sizes (active or constant states, factors) "
         "changed since Initialize() (got other sizes, expected those set up). Fix: call "
@@ -344,6 +386,10 @@ BackwardSummary SolutionGradient::Backward(cudaStream_t stream, const Problem &p
         THROW_ON_CUDA_ERROR(cudaMemsetAsync(b.data(), 0, b.size() * sizeof(float), stream));
       }
     }
+    const int num_problems = static_cast<int>(status_.size());
+    FillStatusKernel<<<Blocks(num_problems), kThreads, 0, stream>>>(
+        num_problems, static_cast<int>(BackwardStatus::kNoFreeStates), status_.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
     summary.status = BackwardStatus::kNoFreeStates;
     summary.num_problems_by_status.assign(kNumBackwardStatuses, 0);
     summary.num_problems_by_status[static_cast<int>(BackwardStatus::kNoFreeStates)] =
@@ -404,8 +450,10 @@ void SolutionGradient::Solve(cudaStream_t stream, internal::SolutionLinearizatio
     THROW_ON_CUDA_ERROR(cudaGetLastError());
     modifications.damping = &damping_;
   }
-  const bool factored = system.Factorize(stream, modifications);
-  const bool solved = factored && system.Solve(stream, rhs, lambda);
+  // Solve() also writes λ after a failure (here or in Factorize()): non-finite in the failed
+  // subproblems, valid in the others. StatusKernel reads the failures from λ.
+  system.Factorize(stream, modifications);
+  system.Solve(stream, rhs, lambda);
   if (modifications.column_scale != nullptr) {
     ElementwiseMultiplyInPlace(stream, lambda.data(), modifications.column_scale->data(),
                                lambda.size());
@@ -413,9 +461,8 @@ void SolutionGradient::Solve(cudaStream_t stream, internal::SolutionLinearizatio
   ProblemPartition &partition = *at.partition;
   partition.SumRows(stream, lambda.data(), nullptr, nullptr, lambda_squared_.data());
   const int num_problems = static_cast<int>(status_.size());
-  StatusKernel<<<Blocks(num_problems), kThreads, 0, stream>>>(num_problems, partition.Termination(),
-                                                              lambda_squared_.data(),
-                                                              solved ? 0 : 1, status_.data());
+  StatusKernel<<<Blocks(num_problems), kThreads, 0, stream>>>(
+      num_problems, at.termination, lambda_squared_.data(), status_.data());
   ZeroSingularRowsKernel<<<Blocks(lambda.size()), kThreads, 0, stream>>>(
       lambda.size(), partition.RowProblem(), status_.data(), lambda.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
@@ -461,14 +508,23 @@ void SolutionGradient::Propagate(cudaStream_t stream, const Problem &problem,
     if (n > 0) {
       const int *order = at.system->Layout().evaluation_order[i];
       ItemGradientKernel<<<Blocks(n), kThreads, 0, stream>>>(
-          n, m, num_columns, order, pointers, slots, table, at.step->data(), jacobians, rbar);
+          n, m, num_columns, order, pointers, slots, table, at.step->data(),
+          at.partition->RowProblem(), status_.data(), jacobians, rbar, skipped_.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
+      bool pulled_back = false;
       // r̄ of the rows the system holds -> r̄ of the batch's raw residuals.
       if (const auto *con = dynamic_cast<const ConstraintFactorBatchBase *>(&fb)) {
         CheckEvaluate(con->PullBackCotangents(rbar, pointers, raw_residuals_.data(), stream), i);
+        pulled_back = true;
       } else if (rb.GetLossFunction() != nullptr) {
         CheckEvaluate(fb.Evaluate(raw_residuals_.data(), nullptr, pointers, stream), i);
         rb.PullBackCotangents(stream, workspace_.data(), raw_residuals_.data(), rbar);
+        pulled_back = true;
+      }
+      if (pulled_back) {
+        ZeroSkippedFactorsKernel<<<Blocks(static_cast<size_t>(n) * m), kThreads, 0, stream>>>(
+            n, m, skipped_.data(), rbar);
+        THROW_ON_CUDA_ERROR(cudaGetLastError());
       }
     }
     jacobians += static_cast<size_t>(n) * m * num_columns;

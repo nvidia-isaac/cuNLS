@@ -6,6 +6,7 @@ torch.compile and CUDA graphs, ManifoldParameter, and the errors."""
 
 import math
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -40,7 +41,7 @@ class Between(pt.Factor):
 
 class PoseBetween(pt.Factor):
     def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-        return (delta @ a.between(b)).log()
+        return (delta * a.between(b)).log()
 
 
 class PosePrior(pt.Factor):
@@ -288,7 +289,7 @@ def group_factors(G):
 
         class GBetween(pt.Factor):
             def residual(self, a, b, delta):
-                return (delta @ a.between(b)).log()
+                return (delta * a.between(b)).log()
         GPrior.residual.__annotations__ = {"x": G, "target": pt.Data(G)}
         GBetween.residual.__annotations__ = {"a": G, "b": G, "delta": pt.Data(G)}
         _GROUP_FACTORS[G] = (GPrior(), GBetween())
@@ -306,7 +307,7 @@ def test_group_data_and_fixed_state_gradients_match_finite_differences(G):
     torch.manual_seed(5)
     prior, between = group_factors(G)
     A, D = (G.exp(0.4 * torch.randn(1, G.tangent_size, device="cuda")) for _ in range(2))
-    B = A @ D.inv()                                        # Log(D A⁻¹ B) = 0
+    B = A * D.inv()                                        # Log(D A⁻¹ B) = 0
     W = torch.randn(1, G._k, G._k, device="cuda")
     solver = pt.Solver(**CONVERGED)
 
@@ -338,14 +339,14 @@ def test_pose_graph_gradient_is_exact_at_zero_residual():
     N = 6
     X = pt.SE3.exp(0.3 * torch.randn(N, 6, device="cuda"))
     ia, ib = list(range(N)), [(i + 1) % N for i in range(N)]
-    D0 = X[ib].inv() @ X[ia]
+    D0 = X[ib].inv() * X[ia]
     W = torch.randn(N, 4, 4, device="cuda")
     solver = pt.Solver(**CONVERGED)
 
     def loss(eps):
         p = pt.Problem()
         x = p.add_state(pt.SE3, N, init=X, fixed=0)
-        p.add_factor(POSE_BETWEEN, x[ia], x[ib], delta=D0 @ pt.SE3.exp(eps))
+        p.add_factor(POSE_BETWEEN, x[ia], x[ib], delta=D0 * pt.SE3.exp(eps))
         return (solver(p)[x].matrix() * W).sum()
 
     eps = torch.zeros(N, 6, device="cuda", requires_grad=True)
@@ -956,3 +957,259 @@ def test_default_solver_converges_tightly():
     torch.testing.assert_close(sol, torch.ones(1, 2, device="cuda"), atol=1e-5, rtol=0)
     sol.sum().backward()
     torch.testing.assert_close(z.grad, torch.ones(1, 2, device="cuda"), atol=1e-5, rtol=0)
+
+
+# ------------------------------------------------------------------------------------------------
+# Failures, statuses and stale state
+# ------------------------------------------------------------------------------------------------
+
+class Linear(pt.Factor):
+    """A (x + shift) - b, with a parameter every instance shares."""
+
+    def __init__(self):
+        super().__init__()
+        self.shift = torch.nn.Parameter(torch.zeros(2))
+
+    def residual(self, x: pt.Vector(2), A: pt.Data(2, 2), b: pt.Data(2)):
+        return (A @ (x + self.shift)[..., None])[..., 0] - b
+
+
+@pytest.mark.parametrize("compile", [False, True])
+@pytest.mark.parametrize("constraint", [False, True])
+def test_a_singular_instance_does_not_affect_the_others(constraint, compile):
+    """The middle instance has an infinite Jacobian: its gradients are zero, and the shared
+    parameter gets the gradient of the others (x* = b - shift: -Σ a)."""
+    factor = Linear().cuda()
+    A = torch.eye(2, device="cuda").repeat(3, 1, 1, 1)
+    A[1] *= float("inf")
+    A[1].nan_to_num_(nan=float("inf"))
+    b = torch.ones(3, 1, 2, device="cuda", requires_grad=True)
+    p = pt.Problem(batch_size=3)
+    x = p.add_state(pt.Vector(2), 1)
+    if constraint:
+        p.add_factor(PRIOR, x, target=0.0, weight=1e-3)
+        p.add_constraint(factor, x, A=A, b=b)
+    else:
+        p.add_factor(factor, x, A=A, b=b)
+    solver = pt.Solver(compile=compile, **CONVERGED)
+    a = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], device="cuda")[:, None]
+    (torch.nan_to_num(solver(p)[x]) * a).sum().backward()
+    status = pycunls.BackwardStatus.SingularSystem
+    assert solver.backward_summary.status == status
+    assert solver.backward_summary.num_problems_by_status[int(status)] == 1
+    expected = a * torch.tensor([1.0, 0.0, 1.0], device="cuda")[:, None, None]
+    torch.testing.assert_close(b.grad, expected, atol=1e-2, rtol=0)
+    torch.testing.assert_close(factor.shift.grad, -expected.sum((0, 1)), atol=2e-2, rtol=0)
+
+
+def test_no_solved_instance_gives_zero_gradients():
+    factor = Linear().cuda()
+    b = torch.ones(1, 2, device="cuda", requires_grad=True)
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(2), 1)
+    p.add_factor(factor, x, A=torch.full((2, 2), float("inf")), b=b)
+    torch.nan_to_num(pt.Solver(**CONVERGED)(p)[x]).sum().backward()
+    assert torch.equal(b.grad, torch.zeros_like(b))
+    assert torch.equal(factor.shift.grad, torch.zeros_like(factor.shift))
+
+
+def test_compiled_gradients_do_not_write_to_zeros_without_storage():
+    """Inductor before PyTorch 2.14 may reuse a JVP's storage-less zeros as an output buffer (an
+    illegal memory access, see `_compile_options`): it did for the second of these gradients,
+    and only after the first."""
+    test_group_data_and_fixed_state_gradients_match_finite_differences(pt.SE2)
+    test_no_solved_instance_gives_zero_gradients()
+
+
+def prior_solve(solver, target, factor=PRIOR, count=1, **kwargs):
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(2), count)
+    p.add_factor(factor, x, target=target, **kwargs)
+    return solver(p)[x]
+
+
+def test_backward_summary_is_of_the_last_backward_pass():
+    solver = pt.Solver(**CONVERGED)
+    target = torch.ones(1, 2, device="cuda", requires_grad=True)
+    first = prior_solve(solver, target)
+    prior_solve(solver, torch.ones(3, 2), count=3)         # another structure
+    assert solver.backward_summary is None
+    first.sum().backward()
+    assert solver.backward_summary.status == pycunls.BackwardStatus.Ok
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_backward_status_is_of_the_solve_differentiated(bounded):
+    """Two solves of one structure, the second diverging (a NaN target): the first one's backward
+    pass reports the first one's outcome, and the second one's its own."""
+    solver = pt.Solver(**CONVERGED)
+
+    def solve(value):
+        target = torch.full((1, 2), value, device="cuda", requires_grad=True)
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1, bounds=(-5.0, 5.0) if bounded else None)
+        p.add_factor(PRIOR, x, target=target)
+        return solver(p)[x], target
+
+    first, target = solve(1.0)
+    second, _ = solve(float("nan"))
+    assert solver.num_structures == 1
+    first.sum().backward()
+    assert solver.backward_summary.status == pycunls.BackwardStatus.Ok
+    torch.testing.assert_close(target.grad, torch.ones_like(target), atol=1e-5, rtol=0)
+    second.sum().backward()
+    assert solver.backward_summary.status == pycunls.BackwardStatus.NotConverged
+
+
+def test_a_fixed_budget_does_not_report_convergence():
+    solver = pt.Solver(iterations=5)
+    target = torch.ones(1, 2, device="cuda", requires_grad=True)
+    prior_solve(solver, target).sum().backward()
+    assert solver.backward_summary.status == pycunls.BackwardStatus.NotDetermined
+
+
+class Square(pt.Factor):
+    fail = False
+
+    def residual(self, x: pt.Vector(2), target: pt.Data(2)):
+        if self.fail:
+            raise RuntimeError("the residual failed")
+        return x * x - target
+
+
+def test_a_failed_solve_keeps_the_gradient_of_the_last_one():
+    factor, solver = Square(), pt.Solver(compile=False, record=False, **CONVERGED)
+
+    def solve(target):
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1, init=1.5)
+        p.add_factor(factor, x, target=target)
+        return solver(p)[x]
+
+    target = torch.tensor([[4.0, 9.0]], device="cuda", requires_grad=True)
+    x = solve(target)
+    factor.fail = True
+    with pytest.raises(RuntimeError):
+        solve(torch.full((1, 2), 100.0, device="cuda"))
+    factor.fail = False
+    x.sum().backward()                                     # x = √target: 1 / (2 x)
+    torch.testing.assert_close(target.grad, torch.tensor([[1 / 4, 1 / 6]], device="cuda"),
+                               atol=1e-4, rtol=0)
+
+
+class Attributes(pt.Factor):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("W", torch.tensor([[1.0, 2.0], [0.0, 1.0]]))
+        self._gain = 1.0
+        self.offset = torch.zeros(2, device="cuda")        # a plain attribute, not a buffer
+
+    def residual(self, x: pt.Vector(2), target: pt.Data(2)):
+        return x - self._gain * (target @ self.W) - self.offset
+
+
+def test_recorded_evaluations_follow_layouts_private_and_tensor_attributes():
+    factor, solver = Attributes().cuda(), pt.Solver(**CONVERGED)
+
+    def check(*expected):
+        out = prior_solve(solver, torch.ones(1, 2), factor)
+        torch.testing.assert_close(out, torch.tensor([expected], device="cuda"), atol=1e-4, rtol=0)
+
+    for _ in range(3):                                     # set up, record, replay
+        check(1.0, 3.0)
+    factor.W = factor.W.T                                  # the same memory, other strides
+    check(3.0, 1.0)
+    factor._gain = 2.0
+    check(6.0, 2.0)
+    factor.offset = torch.full((2,), 10.0, device="cuda")
+    check(16.0, 12.0)
+    assert solver.num_structures == 1
+
+
+# ------------------------------------------------------------------------------------------------
+# Inputs
+# ------------------------------------------------------------------------------------------------
+
+class Unannotated(pt.Factor):
+    def residual(self, x: pt.Vector(2), target):
+        return x - target
+
+
+def test_float_data_after_integer_data_is_not_truncated():
+    solver, factor = pt.Solver(**CONVERGED), Unannotated()
+    prior_solve(solver, torch.ones(1, 2, dtype=torch.int32), factor)
+    out = prior_solve(solver, torch.full((1, 2), 1.5), factor)
+    torch.testing.assert_close(out, torch.full((1, 2), 1.5, device="cuda"), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_a_chain_of_one_state_has_no_between_factors(batched):
+    lead = (2,) if batched else ()
+    p = pt.Problem(batch_size=2 if batched else None)
+    x = p.add_state(pt.Vector(2), 1)
+    p.add_factor(PRIOR, x, target=1.0)
+    p.add_factor(BETWEEN, x[1:], x[:-1], delta=torch.empty(lead + (0, 2)), weight=torch.empty(lead + (0,)))
+    p.add_factor(Unannotated(), x[1:], target=torch.empty(lead + (0, 2)))
+    out = pt.Solver(**CONVERGED)(p)[x]
+    torch.testing.assert_close(out, torch.ones(lead + (1, 2), device="cuda"), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("factor", [PRIOR, Unannotated()])
+@pytest.mark.parametrize("convert", [torch.as_tensor, np.asarray, lambda v: np.asarray(v).tolist()])
+def test_arrays_and_lists_give_the_factor_count_like_tensors(factor, convert):
+    target = [[0.0, 1.0], [1.0, 2.0], [2.0, 3.0], [3.0, 4.0]]      # four factors on one state
+    out = prior_solve(pt.Solver(**CONVERGED), convert(target), factor,
+                      weight=convert([1.0, 1.0, 1.0, 1.0]))
+    torch.testing.assert_close(out, torch.tensor([[1.5, 2.5]], device="cuda"), atol=1e-5, rtol=0)
+
+
+def test_robust_loss_gradient_with_a_float64_default_dtype():
+    target = torch.ones(1, 2, device="cuda", dtype=torch.float32, requires_grad=True)
+    torch.set_default_dtype(torch.float64)
+    try:
+        prior_solve(pt.Solver(**CONVERGED), target, loss="huber").sum().backward()
+    finally:
+        torch.set_default_dtype(torch.float32)
+    torch.testing.assert_close(target.grad, torch.ones_like(target), atol=1e-4, rtol=0)
+
+
+def test_an_annotation_that_does_not_evaluate_leaves_the_others():
+    class DataOnly(pt.Factor):
+        def residual(self, x: "pt.Vector(2)", target: "TypeCheckingOnly"):  # noqa: F821
+            return x - target
+
+    out = prior_solve(pt.Solver(**CONVERGED), torch.ones(1, 2), DataOnly())
+    torch.testing.assert_close(out, torch.ones(1, 2, device="cuda"), atol=1e-5, rtol=0)
+
+    class State(pt.Factor):
+        def residual(self, x: "NotDefined", target: "pt.Data(2)"):  # noqa: F821
+            return x - target
+
+    with pytest.raises(TypeError, match="x: NotDefined.*did not evaluate"):
+        prior_solve(pt.Solver(**CONVERGED), torch.ones(1, 2), State())
+
+
+def test_an_articulation_without_dofs_is_rejected():
+    identity = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    topology = pycunls.ArticulationTopology(
+        joint_type=[pycunls.ArticulationJointType.Fixed.value], joint_parent=[-1], joint_child=[0],
+        joint_X_p=[identity], joint_X_c=[identity], joint_q_start=[0, 0], joint_qd_start=[0, 0],
+        joint_axis=[])
+    with pytest.raises(ValueError, match="no degrees of freedom.*Fix:"):
+        pt.Articulation(topology)
+
+
+def test_gradient_views_are_not_larger_than_their_buffers():
+    states = torch.zeros(4, 2, device="cuda")
+    batch = pycunls.VectorStateBatch2(states, 4)
+    batch.set_num_active_states(2)
+    problem, stream = pycunls.Problem(), pycunls.CudaStream()
+    problem.add_state_batch(batch)
+    gradient = pycunls.SolutionGradient(pycunls.LevenbergMarquardtMinimizer())
+    gradient.initialize(stream, problem)
+    assert torch.from_dlpack(gradient.solution_cotangents(0)).shape == (2, 2)
+    batch.set_num_active_states(4)
+    for view in (gradient.solution_cotangents, gradient.adjoints,
+                 gradient.constant_state_gradients):
+        with pytest.raises(ValueError, match="sizes.*changed.*Fix:"):
+            view(0)

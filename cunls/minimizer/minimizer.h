@@ -554,8 +554,10 @@ struct SolutionLinearization {
   const float *jacobians = nullptr;
   /// The solution: the minimizer's copies of the states (their state pointers address them).
   const MinimizerState *state = nullptr;
-  /// The subproblems; Termination() holds the last solve's reasons.
+  /// The subproblems of the system's rows.
   ProblemPartition *partition = nullptr;
+  /// [p]: the TerminationReason of the last solve (the outer one of the augmented Lagrangian).
+  const int *termination = nullptr;
 };
 
 /**

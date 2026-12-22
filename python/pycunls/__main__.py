@@ -144,7 +144,7 @@ def doctor() -> Tuple[bool, List[dict]]:
         x = p.add_state(pt.SE3, 1)
         p.add_factor(Prior(), x, target=target)
         sol = pt.Solver(compile=False)(p)[x]
-        if float(sol.minus(target).abs().max()) > 1e-4:
+        if not float(sol.minus(target).abs().max()) <= 1e-4:    # (true for NaN)
             raise RuntimeError("the solve did not reach the target")
         return f"torch {torch.__version__} (CUDA {torch.version.cuda})"
 

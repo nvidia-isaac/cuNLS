@@ -55,8 +55,9 @@ Issues = "https://github.com/nvidia-isaac/cuNLS/issues"
 # one wheel serves every torch release in the range. Install a CUDA 13 build of torch (PyTorch's
 # cu130 index) first; 2.9 is the first release with CUDA 13 wheels.
 torch = ["torch>=2.9"]
-# cupy only for the interoperability test (any __cuda_array_interface__ array works).
-test = ["pytest", "cupy-cuda13x"]
+# cupy only for the interoperability test (any __cuda_array_interface__ array works), scipy for the
+# reference rotations of the pycunls.torch tests.
+test = ["pytest", "cupy-cuda13x", "scipy"]
 
 [tool.scikit-build]
 cmake.source-dir = ".."

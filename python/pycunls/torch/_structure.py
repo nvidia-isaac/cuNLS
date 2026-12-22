@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
+import warp as wp
 
 from .. import _pycunls_core as _core
 from ._evaluation import Linearizer, TorchFactorBatch
@@ -64,6 +65,7 @@ class FactorBlock:
     weight: Optional[torch.Tensor]           # [total n] per-factor weights (weighted sets)
     evaluated: TorchFactorBatch              # what cuNLS evaluates
     spec: FactorSpec
+    instance: torch.Tensor                   # [total n] the instance of each factor
     rho: Optional[torch.Tensor] = None       # [total n, 3] ρ, ρ', ρ'' of a robust loss
     #: Constraint sets: views of the batch's augmented-Lagrangian multipliers and penalties.
     multipliers: Optional[torch.Tensor] = None
@@ -127,7 +129,7 @@ class Structure:
 
     def check_modules(self) -> None:
         """Forgets the recorded evaluations of every factor whose module changed since they were
-        recorded (train / eval mode, a replaced parameter or buffer, a plain attribute): a
+        recorded (train / eval mode, a replaced tensor, a number or string attribute): a
         recorded CUDA graph replays the module as it was."""
         for block in self.factors:
             guard = _module_guard(block.module)
@@ -279,7 +281,10 @@ class Structure:
         self._keep.append(table)
         self.core.add_factor_batch(solved, [self.states[self._names[n]].batch for n in f.slots],
                                    table, f.loss)
-        block = FactorBlock(f, table, data, weight, evaluated, spec)
+        first = self._names[f.slots[0]]
+        instance = np.repeat(np.arange(self.num_instances), self.states[first].counts)
+        block = FactorBlock(f, table, data, weight, evaluated, spec,
+                            self._ints(instance)[table[:, 0].long()].long())
         if f.constraint is not None:
             block.multipliers = _device_view(solved.multipliers_ptr, total * spec.residual_size)
             block.penalties = _device_view(solved.penalties_ptr, total)
@@ -296,21 +301,27 @@ class Structure:
         return np.concatenate(parts)
 
 
-def _device_view(ptr: int, n: int) -> torch.Tensor:
-    """A float32 CUDA tensor over ``n`` floats at ``ptr`` (memory the C++ batch owns)."""
-    import warp as wp
-    return wp.to_torch(wp.array(ptr=ptr, dtype=wp.float32, shape=(n,),
+def _device_view(ptr: int, n: int, dtype=wp.float32) -> torch.Tensor:
+    """A CUDA tensor over ``n`` values at ``ptr`` (memory a C++ object owns)."""
+    return wp.to_torch(wp.array(ptr=ptr, dtype=dtype, shape=(n,),
                                 device=wp.get_cuda_device(), copy=False))
+
+
+#: What torch.nn.Module keeps in every instance (its mode is compared on its own).
+_MODULE_ATTRIBUTES = frozenset(vars(torch.nn.Module()))
 
 
 def _module_guard(module: torch.nn.Module) -> tuple:
     """What a recorded evaluation of ``module`` depends on besides tensor contents: per
-    submodule its mode, the storage of its parameters and buffers, and its plain attributes."""
+    submodule its mode, the storage and layout of its tensors (parameters, buffers, attributes),
+    and its number and string attributes (private ones too, except torch.nn.Module's own)."""
     out = []
     for m in module.modules():
-        tensors = tuple((n, t.data_ptr(), t.dtype) for d in (m._parameters, m._buffers)
-                        for n, t in d.items() if t is not None)
-        plain = tuple(sorted((k, v) for k, v in vars(m).items() if not k.startswith("_")
-                             and isinstance(v, (bool, int, float, str, type(None)))))
+        attributes = {k: v for k, v in vars(m).items() if k not in _MODULE_ATTRIBUTES}
+        tensors = tuple((n, t.data_ptr(), t.dtype, tuple(t.shape), t.stride())
+                        for d in (m._parameters, m._buffers, attributes)
+                        for n, t in d.items() if isinstance(t, torch.Tensor))
+        plain = tuple((k, v) for k, v in attributes.items()
+                      if isinstance(v, (bool, int, float, str, type(None))))
         out.append((m.training, tensors, plain))
     return tuple(out)

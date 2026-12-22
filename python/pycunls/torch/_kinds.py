@@ -243,6 +243,11 @@ class Articulation(Kind):
     world pose from the solver's forward kinematics (C++), ``q.joint_q`` the coordinates."""
 
     def __init__(self, topology, limits: bool = True):
+        if int(topology.dof_count) == 0:
+            raise ValueError("pycunls.torch.Articulation: the topology has no degrees of freedom "
+                             "(got dof_count = 0, expected at least 1): every joint is FIXED, so "
+                             "there is nothing to solve for. Fix: give the robot a movable joint, "
+                             "or pass its link poses to the factors as pt.SE3 data.")
         self.topology, self.limits = topology, limits
         self.annotation = self
         # Plain ints and lists (compiled code must not call into the topology's bindings).
@@ -270,7 +275,7 @@ class Articulation(Kind):
         self._ancestors_host = np.asarray(topology.ancestor_dofs(), dtype=np.float32)
         self._ancestors: Optional[Tensor] = None
         self.link_offset = topology.link_pose_offset(0) if topology.link_count else 0
-        self.column_offset = topology.dof_column_offset(0) if topology.dof_count else 0
+        self.column_offset = topology.dof_column_offset(0)
 
     def wrap(self, t):
         return ArticulationValue(t, self)

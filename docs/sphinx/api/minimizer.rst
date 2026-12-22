@@ -594,12 +594,17 @@ problems built from factor batches.
    gradient = pycunls.SolutionGradient(minimizer, damping=0.0)   # GN, LM or augmented Lagrangian
    gradient.initialize(stream, problem)                          # once per structure
    xbar = torch.from_dlpack(gradient.solution_cotangents(0))     # write dL/dx* (tangent rows)
-   xbar.copy_(...)
+   xbar.copy_(...)                                               # ordered before backward()
    summary = gradient.backward(stream, problem)                  # a BackwardSummary
    rbar = torch.from_dlpack(gradient.residual_cotangents(0))     # dL/dr of residual batch 0
 
 - **solution_cotangents(k)** [in]: dL/dx* of state batch ``k``, one tangent row
   per state (rows of constant states ignored); a writable CUDA array.
+  ``backward`` reads it on ``stream``, so the write must be ordered before it:
+  a write on PyTorch's default stream is ordered with a ``CudaStream()``; from
+  any other stream, pass that stream to ``backward`` or synchronize it first.
+- **subproblem_statuses()** [out]: the ``BackwardStatus`` of every subproblem, an
+  int32 CUDA array (written in real time too).
 - **adjoints(k)** [out]: λ = (H + μ diag H)⁻¹ x̄; dL/dθ = -λᵀ ∂(∇F)/∂θ for any
   input θ.
 - **residual_cotangents(i)** [out]: dL/dr of residual batch ``i``'s raw
@@ -607,8 +612,8 @@ problems built from factor batches.
   values). The gradient of a factor's input z is (∂r/∂z)ᵀ r̄ plus the part
   through the Jacobians, -Σ rᵀ ∂(J λ)/∂z, which is zero at zero residual.
 - **constant_state_gradients(k)** [out]: dL/d(state) of the constant states.
-- ``pycunls.BackwardStatus`` (per subproblem: ``Ok``, ``NoFreeStates``,
-  ``NotConverged``, ``SingularSystem``) and ``pycunls.BackwardSummary``
+- ``pycunls.BackwardStatus`` (per subproblem: ``NotDetermined`` in real time,
+  ``Ok``, ``NoFreeStates``, ``NotConverged``, ``SingularSystem``) and ``pycunls.BackwardSummary``
   (``status``, ``num_problems_by_status``, ``message``, ``time_ms``).
 
 .. _py-problem-label:
@@ -1651,18 +1656,20 @@ problem)` once per structure, write :code:`SolutionCotangents(k)`, call
 :code:`Backward()` allocates nothing and, with :code:`MinimizerOptions::real_time`,
 reads nothing back, so it can be captured in a CUDA graph.
 
-**Accuracy:** exact for linear least squares and at zero residual; otherwise it
-drops the second-order residual terms :math:`\sum_i r_i \nabla^2 r_i` of the
+**Accuracy:** with :math:`\mu = 0`, exact for linear least squares and at zero
+residual; otherwise it drops the second-order residual terms :math:`\sum_i r_i \nabla^2 r_i` of the
 Hessian. Robust losses: the robust weights are frozen at the solution in
 :math:`H`. Bounds: a component held at an active bound has zero sensitivity.
 Constraints: differentiated through the augmented-Lagrangian rows (the KKT
 sensitivity up to :math:`O(1/\rho)`).
 
 **Result:** a :code:`BackwardSummary`: the most severe :code:`BackwardStatus`
-over the subproblems (:code:`kOk`, :code:`kNoFreeStates`,
-:code:`kNotConverged`: the forward solve stopped early, :code:`kSingularSystem`:
+over the subproblems (:code:`kNotDetermined`: real time, not checked, :code:`kOk`, :code:`kNoFreeStates`,
+:code:`kNotConverged`: the forward solve stopped early or left a constraint
+violated, :code:`kSingularSystem`:
 :math:`H` not factorable at the solution, zero gradients), the counts per status
-and a message with the fix.
+and a message with the fix. :code:`SubproblemStatuses()` holds the status of every
+subproblem on the device.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Hessian storage

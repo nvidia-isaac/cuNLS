@@ -35,36 +35,41 @@ namespace cunls {
  * BackwardSummary::status is the largest value over the subproblems.
  */
 enum class BackwardStatus : int {
-  /** Gradient at the solution of a converged (or real-time, fixed-iteration) solve. */
-  kOk = 0,
+  /**
+   * Not checked: real-time (fixed-iteration) solves do not determine whether
+   * they converged, and their backward pass reads nothing back.
+   */
+  kNotDetermined = 0,
+  /** Gradient at the solution of a converged solve. */
+  kOk = 1,
   /** Nothing to differentiate (every state constant); the gradients are zero. */
-  kNoFreeStates = 1,
+  kNoFreeStates = 2,
   /**
    * The forward solve stopped without converging (iteration cap, rejected
-   * steps): the gradient is that of the linearization at the final states,
+   * steps, constraints not met): the gradient is that of the linearization at the final states,
    * which are not a stationary point. Fix: raise max_num_iterations or loosen
    * the tolerances.
    */
-  kNotConverged = 2,
+  kNotConverged = 3,
   /**
    * H at the solution could not be factored, or gave a non-finite solution
    * (a gauge freedom no constant state fixes, a state no factor constrains);
    * the subproblem's gradients are zero. Fix: hold a state constant, add a
    * prior, or set SolutionGradientOptions::damping > 0.
    */
-  kSingularSystem = 3,
+  kSingularSystem = 4,
 };
 
 /** @brief Number of BackwardStatus values. */
-constexpr int kNumBackwardStatuses = 4;
+constexpr int kNumBackwardStatuses = 5;
 
 /** @brief Name of a BackwardStatus ("Ok", "NotConverged", ...). */
 const char *ToString(BackwardStatus status);
 
 /** @brief Result of SolutionGradient::Backward. */
 struct BackwardSummary {
-  /** Most severe status over the subproblems (kOk in real time: nothing is read back). */
-  BackwardStatus status = BackwardStatus::kOk;
+  /** Most severe status over the subproblems (kNotDetermined in real time: no read-back). */
+  BackwardStatus status = BackwardStatus::kNotDetermined;
   /** Subproblems per BackwardStatus (empty in real time). */
   std::vector<size_t> num_problems_by_status;
   /** What happened, with the fix when a subproblem is not kOk. */
@@ -102,9 +107,9 @@ struct SolutionGradientOptions {
  * read), which needs λ. The initial values of free states have no gradient
  * (the solution does not depend on them locally), nor does the structure.
  *
- * H is the Gauss-Newton matrix of the solve: the gradient is exact for linear
- * least squares and at zero residual, and otherwise drops the second-order
- * residual terms Σ rᵢ ∇²rᵢ of the true Hessian (a bias proportional to the
+ * H is the Gauss-Newton matrix of the solve: with μ = 0 the gradient is exact
+ * for linear least squares and at zero residual, and otherwise drops the
+ * second-order residual terms Σ rᵢ ∇²rᵢ of the true Hessian (a bias proportional to the
  * residual at the solution). Robust losses: the robust weights are frozen at
  * the solution in H (the solve drops a loss's negative curvature, as Ceres
  * does). With an AugmentedLagrangianMinimizer, components held at an active
@@ -167,7 +172,8 @@ class SolutionGradient {
    *
    * @return Status per subproblem (counts, the most severe, message with the
    *         fix); with MinimizerOptions::real_time nothing is read back
-   *         (status kOk, no counts).
+   *         (status kNotDetermined, no counts; SubproblemStatuses() has the
+   *         singular subproblems on the device).
    * @throws std::invalid_argument if `problem` is not the one of Initialize()
    *         and of the minimizer's last solve, or its sizes (states, constant
    *         states, factors) changed since Initialize(), or the stream is being
@@ -198,6 +204,20 @@ class SolutionGradient {
    */
   const float *Adjoints(size_t k) const;
 
+  /**
+   * @brief After Backward(): the BackwardStatus of every subproblem, a device
+   * array of Problem::NumProblems() ints (also in real time, where converged
+   * and unconverged subproblems are both kNotDetermined).
+   */
+  const int *SubproblemStatuses() const { return status_.data(); }
+
+  /**
+   * @brief Whether the problem of Initialize() still has the sizes (active and
+   * constant states, factors) the buffers were allocated for. When false, the
+   * arrays above do not match the problem: call Initialize() again. Host only.
+   */
+  bool SizesMatch() const;
+
   /** @brief The problem of the last Initialize(), or nullptr. */
   const Problem *SetUpProblem() const { return problem_; }
 
@@ -224,6 +244,7 @@ class SolutionGradient {
   PinnedVector<int> h_status_;                       ///< Host mirror of status_.
   dvector<float> damping_;                           ///< μ diag(S H S).
   dvector<float> raw_residuals_;                     ///< Raw residuals of one batch (pullbacks).
+  dvector<int> skipped_;                             ///< Per factor of one batch: 1 if λ = 0.
   dvector<float> workspace_;                         ///< Loss workspace of one batch (pullbacks).
   /// The sizes Initialize() set the buffers up for (see Sizes()); Backward() checks them.
   std::vector<size_t> sizes_;

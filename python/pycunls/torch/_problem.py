@@ -136,7 +136,7 @@ class FactorSegment:
         return int(self.counts.sum())
 
     def key(self) -> tuple:
-        items = tuple((name, tuple(v.shape[2:])) for name, v in self.data.items())
+        items = tuple((name, tuple(v.shape[2:]), v.dtype) for name, v in self.data.items())
         return (self.counts.tobytes(), self.recipe, items)
 
     def table(self, offsets: np.ndarray) -> np.ndarray:
@@ -534,13 +534,15 @@ class Problem:
         for k, a in annotations.items():
             if a.group is not None and k in data:
                 data[k] = _unwrap_group(a.group, data[k], f"data {k!r}")
+        data = {k: _array_tensor(v, k in ints) for k, v in data.items()}
+        weight = _array_tensor(weight)
         data_n = max([_factor_dim(data[k], len(lead), items.get(k)) for k in names]
                      + [_factor_dim(weight, len(lead), ())])
         # Padded values (wider than an instance's factors) only with per-instance counts.
         padded = np.ndim(_host(count)) > 0 or any(
             _ragged(self._states[r.states.name].counts()) for r in refs)
         counts, indices, shared, recipe = self._connect(method, refs, count, data_n, padded)
-        width = max(int(counts.max()), 1)
+        width = int(counts.max())           # 0: no instance has these factors
         trim = len(lead) if padded else None
         weights = None
         if weight is not None and not (isinstance(weight, (int, float)) and weight == 1.0):
@@ -625,11 +627,10 @@ class Problem:
 
     def _data(self, method: str, name: str, value: Any, lead: Tuple[int, ...], n: int,
               padded: bool) -> torch.Tensor:
-        """A data value as ``[reps, n, *item]``. Integer tensors and arrays stay integers
-        (int32: indices); everything else is float32."""
-        integer = ((isinstance(value, torch.Tensor) and not value.dtype.is_floating_point
-                    and value.dtype != torch.bool)
-                   or (isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.integer)))
+        """A data value (a tensor or a number) as ``[reps, n, *item]``. Integer tensors stay
+        integers (int32: indices); everything else is float32."""
+        integer = (isinstance(value, torch.Tensor) and not value.dtype.is_floating_point
+                   and value.dtype != torch.bool)
         value = self._tensor(value, torch.int32 if integer else torch.float32)
         if value.dim() == 0:
             return value.expand((self._size, n))
@@ -679,6 +680,17 @@ def _host(value: Any) -> Any:
     return value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
 
 
+def _array_tensor(value: Any, integer: bool = False) -> Any:
+    """An array or a (nested) list as a tensor, so its shape counts like a tensor's; numbers,
+    tensors and None as they are. Integer arrays stay integers, lists are float32 unless
+    ``integer``."""
+    if value is None or isinstance(value, (int, float, torch.Tensor)):
+        return value
+    if isinstance(value, np.ndarray):
+        return torch.as_tensor(value)
+    return torch.as_tensor(value, dtype=torch.int32 if integer else torch.float32)
+
+
 def _factor_dim(value: Any, lead: int, item: Optional[Tuple[int, ...]]) -> int:
     """The factor dimension a value gives (1 if it gives none): the dimension after the batch
     dimension, when the value has one besides its item shape (unknown item: any dimension)."""
@@ -701,7 +713,8 @@ def _data_names(factor: Factor, data: Dict[str, Any], method: str) -> Tuple[str,
                         + (f"; missing {missing}" if missing else "")
                         + (f"; unknown {unknown}" if unknown else "")
                         + (f" (did you mean {', '.join(hints)}?)" if hints else "")
-                        + ". Fix: pass each by name (e.g. target=...).")
+                        + ". Fix: pass each by name (e.g. target=...)."
+                        + factor.annotation_hint())
     return tuple(expected)
 
 

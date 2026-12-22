@@ -108,7 +108,7 @@ Operation                           Meaning
 ``G.exp(xi)``, ``G.exp(**parts)``   ``Exp(ξ)``
 ``X.log()``                         ``Log(X)`` ``[..., d]``
 ``X.inv()``                         inverses
-``X @ Y``                           composition (values of the same group)
+``X * Y``                           composition (values of the same group)
 ``X.act(p)``                        the elements acting on points ``p [..., 2 or 3]``
 ``X.between(Y)``                    ``X⁻¹ Y``
 ``X.plus(xi)``, ``X.minus(Y)``      ``X Exp(ξ)`` (the solver's ⊞), ``Log(Y⁻¹ X)`` (⊟)
@@ -123,9 +123,9 @@ Operation                           Meaning
    X[:, :-1].between(X[:, 1:])     # (B, N-1): relative poses, one per edge
    X[0, 0].act(points)             # points [K, 3] -> [K, 3]
 
-Points move with ``act``, not ``@``: with a tensor operand ``torch.compile``
-would not reach the group's method inside the solver's autodiff and would run
-the factor uncompiled, so ``X @ tensor`` raises with this fix.
+Values compose with ``*``, not ``@``: before PyTorch 2.14 ``torch.compile``
+cannot trace ``@`` between objects, so ``X @ Y`` raises with this fix on every
+version. Points move with ``act``: ``X * tensor`` raises too.
 
 ===============================================================================
 Writing a factor
@@ -172,7 +172,7 @@ pose as ``a.between(b)``: it is also the faster evaluation order.
        [ω, v]. Zero when b = a δ⁻¹."""
 
        def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-           return (delta @ a.between(b)).log()
+           return (delta * a.between(b)).log()
 
 Moving points; one pose shared by K factors (the factor count comes from the
 data, ``add_factor(PointToPlane(), pose, target=p, source=q, normal=n)`` with
@@ -226,7 +226,7 @@ A network inside the residual:
                                           torch.nn.Linear(hidden, 6))
 
        def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
-           r = (delta @ a.between(b)).log()
+           r = (delta * a.between(b)).log()
            return r - self.net(r.detach())
 
 Mixed state kinds:
@@ -321,12 +321,15 @@ of the C++ library). Gradients reach the factors' parameters, the data, the
 weights, and the values of fixed states. The initial values of free states get
 zero gradients: the solution does not depend on them.
 
-The gradient is exact at zero residual and for linear least squares;
-otherwise it drops the second-order residual terms of the Hessian (a bias
+With zero damping (the default ``backward_damping``) the gradient is exact at
+zero residual and for linear least squares; otherwise it drops the second-order residual terms of the Hessian (a bias
 proportional to the residual at the solution). With bounds, a component at an
 active bound has zero sensitivity; constraints are differentiated through their
 augmented-Lagrangian rows. ``solver.backward_summary`` tells whether every
-subproblem converged.
+subproblem converged. With a fixed budget (``iterations``) nothing is read back
+and its status is ``NotDetermined``: convergence was not checked. An instance
+whose system is singular gets zero gradients and does not affect the others
+(the dense linear solvers factor all instances as one and fail together).
 
 Group-valued inputs get the gradient of their matrices. To learn a pose,
 predict a tangent vector and build the value with ``exp``:

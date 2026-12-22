@@ -635,7 +635,11 @@ internal::SolutionLinearization internal::LinearizeAtSolution(AugmentedLagrangia
       return al.HoldActiveBounds(s, state, modifications, rhs, step);
     };
   }
-  return LinearizeAtSolution(al.minimizer_, stream, problem, hold_bounds);
+  SolutionLinearization at = LinearizeAtSolution(al.minimizer_, stream, problem, hold_bounds);
+  // The outcome of the outer loop: an inner solve can converge at a point that violates the
+  // constraints.
+  at.termination = al.reasons_.data();
+  return at;
 }
 
 MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Problem &problem) {

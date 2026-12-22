@@ -53,16 +53,18 @@ jobs:
     uses: ./.github/workflows/build-and-test.yml
     with:
       # Python wheels are CUDA 13 only: the CUDA 12 cells build and test C++. The Ubuntu 22.04
-      # CUDA 13 cell tests the lowest Warp the wheel allows ("warp"), 24.04 and Thor the newest.
+      # CUDA 13 cell tests the lowest Warp and PyTorch the wheel allows ("warp", "torch"), 24.04
+      # and Thor the newest Warp and a pinned recent PyTorch (a new release must not break PRs: the
+      # nightly's unpinned cells find that).
       matrix_json: |
         [
           {"ubuntu":"22.04","cuda":"12.6.3","archs":"75-real;80-real;86-real;89-real;90"},
           {"ubuntu":"22.04","cuda":"12.8.1","archs":"75-real;80-real;86-real;89-real;90-real;100-real;120"},
-          {"ubuntu":"22.04","cuda":"13.2.0","archs":"75-real;80-real;86-real;89-real;90-real;100-real;120","warp":"warp-lang==1.18.*"},
+          {"ubuntu":"22.04","cuda":"13.2.0","archs":"75-real;80-real;86-real;89-real;90-real;100-real;120","warp":"warp-lang==1.18.*","torch":"torch==2.9.*"},
           {"ubuntu":"24.04","cuda":"12.6.3","archs":"75-real;80-real;86-real;89-real;90"},
           {"ubuntu":"24.04","cuda":"12.8.1","archs":"75-real;80-real;86-real;89-real;90-real;100-real;120"},
-          {"ubuntu":"24.04","cuda":"13.2.0","archs":"75-real;80-real;86-real;89-real;90-real;100-real;120"},
-          {"ubuntu":"24.04","cuda":"13.0.1","archs":"110","platform":"thor","runner":["self-hosted","jetson-thor"],
+          {"ubuntu":"24.04","cuda":"13.2.0","archs":"75-real;80-real;86-real;89-real;90-real;100-real;120","torch":"torch==2.14.1"},
+          {"ubuntu":"24.04","cuda":"13.0.1","archs":"110","torch":"torch==2.14.1","platform":"thor","runner":["self-hosted","jetson-thor"],
            "ports_mirror":"http://mirrors.ocf.berkeley.edu/ubuntu-ports"}
         ]
       artifact_retention_days: 14

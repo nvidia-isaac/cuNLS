@@ -31,13 +31,14 @@ from typing import Any, Dict, Iterator, List, Optional, Union
 
 import numpy as np
 import torch
+import warp as wp
 
 from .. import _pycunls_core as _core
 from ..builder import make_solver
 from ._evaluation import Linearizer
 from ._gradients import GradientMap
 from ._problem import Problem, States, device_ints
-from ._structure import Structure
+from ._structure import Structure, _device_view
 
 
 class Solution:
@@ -194,6 +195,7 @@ class Solver(torch.nn.Module):
         self._linearizers: Dict[tuple, Linearizer] = {}
         self._gradients = GradientMap(compile)
         self._stream = _SolverStream()
+        self._backward = _LastBackward()
         self._last: Optional[_Engine] = None
         self._last_modules: List[tuple] = []
         self._warned = False
@@ -205,8 +207,10 @@ class Solver(torch.nn.Module):
 
     @property
     def backward_summary(self):
-        """The last backward pass's ``BackwardSummary``."""
-        return self._last.backward_summary if self._last is not None else None
+        """The ``BackwardSummary`` of the last backward pass through this solver (of whichever
+        solve it was). With ``iterations`` nothing is read back: its status is
+        ``NotDetermined``, not a check that the solve converged."""
+        return self._backward.summary
 
     @property
     def num_structures(self) -> int:
@@ -284,10 +288,18 @@ class _SolverStream:
         caller = torch.cuda.current_stream()
         self._fork.record(caller)
         self.torch.wait_event(self._fork)
-        with torch.cuda.stream(self.torch):
-            yield
-        self._join.record(self.torch)
-        caller.wait_event(self._join)
+        try:
+            with torch.cuda.stream(self.torch):
+                yield
+        finally:            # also after an error: the caller may reuse the buffers
+            self._join.record(self.torch)
+            caller.wait_event(self._join)
+
+
+class _LastBackward:
+    """The outcome of a solver's last backward pass, shared by its engines (a backward pass may
+    run through an engine the solver no longer caches)."""
+    summary: Any = None
 
 
 _TOKENS = itertools.count(1)
@@ -303,11 +315,13 @@ class _Engine:
                                      "Solver")
         self.gradient = _core.SolutionGradient(self.minimizer, damping=solver.backward_damping)
         self.stream, self.gradients = solver._stream, solver._gradients
+        self.last_backward = solver._backward
+        self.real_time = bool(solver.options.get("real_time"))
         self.summary: Any = None
-        self.backward_summary: Any = None
         self.bounds: List[Optional[tuple]] = []   # the next solve's bounds (Problem.bounds())
         self.solution_shapes = [tuple(b.values.shape) for b in structure.states]
-        #: The solve whose states and data the buffers hold (backward checks it).
+        #: The solve whose states and data the buffers hold (backward checks it); 0: none, e.g.
+        #: after a solve that raised.
         self.token = 0
         self._initialized = False
         self.id = id(self)
@@ -321,6 +335,7 @@ class _Engine:
     def solve(self, values: List[torch.Tensor]) -> List[torch.Tensor]:
         core = self.structure.core
         self.structure.check_modules()        # recorded evaluations of changed modules go
+        self.token = 0                        # until this solve completes
         with self.stream.joined():
             self.structure.load(values, self.stream.core, self.bounds)
             if not self._initialized:
@@ -334,16 +349,30 @@ class _Engine:
         return self.structure.solution()
 
     def restore(self, values: List[torch.Tensor], solution: List[torch.Tensor],
-                bounds: List[Optional[tuple]], constraint_state: List[torch.Tensor]) -> None:
-        """Puts a past solve's data, bounds, solution and constraint multipliers back into the
-        buffers (another solve of this structure ran since): the backward pass linearizes at
-        them."""
+                bounds: List[Optional[tuple]], constraint_state: List[torch.Tensor],
+                reasons: Optional[torch.Tensor], token: int) -> None:
+        """Puts a past solve's data, bounds, solution, constraint multipliers and termination
+        reasons back into the buffers (another solve of this structure ran since): the backward
+        pass linearizes at them."""
+        self.token = 0
         with self.stream.joined():
             self.structure.load(values, self.stream.core, bounds)
             for b, x in zip(self.structure.states, solution):
                 user = x if tuple(x.shape[1:]) == b.kind.shape else x[:, :b.kind.shape[0]]
                 b.kind.load(b.batch, b.buffer, user, self.stream.core)
             self.structure.load_constraint_state(constraint_state)
+            if reasons is not None:
+                self._reasons().copy_(reasons)
+        self.token = token
+
+    def _reasons(self) -> torch.Tensor:
+        """A view of the minimizer's ``TerminationReason`` per instance (the backward status)."""
+        return _device_view(self.minimizer.subproblem_termination_reasons_ptr,
+                            self.structure.num_instances, wp.int32)
+
+    def termination_reasons(self) -> Optional[torch.Tensor]:
+        """A copy of the last solve's reasons; None in real time (they are not determined)."""
+        return None if self.real_time else self._reasons().clone()
 
     def backward(self, grads: List[torch.Tensor], wanted: List[bool],
                  params: List[torch.Tensor]):
@@ -354,10 +383,11 @@ class _Engine:
         with self.stream.joined():
             for view, b, g in zip(self._xbar, structure.states, grads):
                 view.copy_(b.kind.to_tangent(b.values, g).reshape(view.shape))
-            self.backward_summary = self.gradient.backward(self.stream.core, structure.core)
+            self.last_backward.summary = self.gradient.backward(self.stream.core, structure.core)
             self.gradients.prepare(structure, plan, self.stream.core)
         # On the caller's stream (see solve), from the gradient's persistent buffers.
-        return self.gradients(structure, plan, self._rbars, grads, self._lambda, wanted, params)
+        return self.gradients(structure, plan, self._rbars, grads, self._lambda, self._status,
+                              wanted, params)
 
     def _set_up_gradient(self) -> None:
         """Sizes the gradient's buffers and keeps tensor views of them."""
@@ -368,6 +398,7 @@ class _Engine:
         self._rbars = [torch.from_dlpack(gradient.residual_cotangents(i))
                        for i in range(len(self.structure.factors))]
         self._lambda = [torch.from_dlpack(gradient.adjoints(k)) for k in range(len(blocks))]
+        self._status = torch.from_dlpack(gradient.subproblem_statuses())
 
 
 # Engines by id: the custom ops' handle on their engine (an int is a valid op argument).
@@ -408,10 +439,12 @@ def _setup_context(ctx, inputs, output):
     ctx.engine = _ENGINES[engine]           # outlives the solver's cache while the graph lives
     ctx.token = ctx.engine.token
     # What a later solve of the structure overwrites and the backward pass reads besides the
-    # values and the solution (saved below): the bounds and the constraint multipliers.
+    # values and the solution (saved below): the bounds, the constraint multipliers and the
+    # termination reasons.
     ctx.bounds = ctx.engine.bounds
     ctx.constraint_state = (ctx.engine.structure.constraint_state()
                             if ctx.engine.structure.constrained else [])
+    ctx.reasons = ctx.engine.termination_reasons()
     ctx.wanted = "".join("1" if v.requires_grad else "0" for v in values)
     ctx.num_values, ctx.num_solution = len(values), len(output)
     ctx.save_for_backward(*values, *output, *params)
@@ -427,8 +460,8 @@ def _backward(ctx, grads):
     solution = saved[ctx.num_values:ctx.num_values + ctx.num_solution]
     params = saved[ctx.num_values + ctx.num_solution:]
     if engine.token != ctx.token:          # another solve of this structure ran since: restore
-        engine.restore([v.detach() for v in values], solution, ctx.bounds, ctx.constraint_state)
-        engine.token = ctx.token
+        engine.restore([v.detach() for v in values], solution, ctx.bounds, ctx.constraint_state,
+                       ctx.reasons, ctx.token)
     out = _solve_backward_op(engine.id, ctx.wanted, grads, params)
     it = iter(out)
     g_values = [next(it) if w == "1" else None for w in ctx.wanted]

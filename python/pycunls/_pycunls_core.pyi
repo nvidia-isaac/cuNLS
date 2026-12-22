@@ -2447,6 +2447,12 @@ class Minimizer:
         The last minimize() call's TerminationReason value of every subproblem (Problem.set_problem_partition), as a numpy int array: e.g. np.flatnonzero(r >= int(TerminationReason.MaxIterations)) lists the subproblems that did not converge.
         """
 
+    @property
+    def subproblem_termination_reasons_ptr(self) -> int:
+        """
+        Device pointer to subproblem_termination_reasons() (one int32 per subproblem, 0 before the first solve); valid until the next setup. SolutionGradient reads the reasons there: write a saved copy back to differentiate an earlier solve.
+        """
+
 class GaussNewtonMinimizer(Minimizer):
     """
     Gauss-Newton: solves the undamped normal equations and takes every step that lowers the cost. Needs every gauge fixed (a singular system fails); prefer LevenbergMarquardtMinimizer unless the problem is well constrained. Construct with options: MinimizerOptions.
@@ -2670,21 +2676,26 @@ class SequentialQuadraticMinimizer(Minimizer):
 
 class BackwardStatus(enum.IntEnum):
     """
-    Per-subproblem outcome of SolutionGradient.backward, ordered by severity: Ok, NoFreeStates, NotConverged (the forward solve stopped early: gradient of the final linearization), SingularSystem (H not factorable at the solution: zero gradients).
+    Per-subproblem outcome of SolutionGradient.backward, ordered by severity: NotDetermined (real time: not checked), Ok, NoFreeStates, NotConverged (the forward solve stopped early: gradient of the final linearization), SingularSystem (H not factorable at the solution: zero gradients).
     """
 
-    Ok = 0
-    """Gradient at a converged (or real-time) solution."""
+    NotDetermined = 0
+    """
+    Not checked: a real-time solve does not determine whether it converged.
+    """
 
-    NoFreeStates = 1
+    Ok = 1
+    """Gradient at a converged solution."""
+
+    NoFreeStates = 2
     """Every state constant: zero gradients."""
 
-    NotConverged = 2
+    NotConverged = 3
     """
     The forward solve did not converge: gradient of the linearization at the final states.
     """
 
-    SingularSystem = 3
+    SingularSystem = 4
     """
     H at the solution could not be factored: the subproblem's gradients are zero.
     """
@@ -2694,7 +2705,9 @@ class BackwardSummary:
 
     @property
     def status(self) -> BackwardStatus:
-        """Most severe BackwardStatus over the subproblems (Ok in real time)."""
+        """
+        Most severe BackwardStatus over the subproblems (NotDetermined in real time).
+        """
 
     @property
     def num_problems_by_status(self) -> list[int]:
@@ -2728,6 +2741,11 @@ class SolutionGradient:
     def backward(self, stream: CudaStream, problem: Problem) -> BackwardSummary:
         """
         Gradients of the last minimize(problem)'s solution: reads solution_cotangents, writes residual_cotangents and constant_state_gradients. Allocates nothing; with base_options.real_time reads nothing back (capturable). Returns a BackwardSummary. Raises ValueError if problem is not the one of initialize() and of the minimizer's last solve.
+        """
+
+    def subproblem_statuses(self) -> Annotated[NDArray[numpy.int32], dict(shape=(None,), order='C', device='cuda')]:
+        """
+        After backward(): the BackwardStatus value of every subproblem, a CUDA array (DLPack) of num_problems int32 owned by this object. Also written in real time, where every subproblem that is not SingularSystem or NoFreeStates is NotDetermined.
         """
 
     def solution_cotangents(self, k: int) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cuda')]:

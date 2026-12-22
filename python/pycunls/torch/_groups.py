@@ -185,25 +185,27 @@ class Group:
         """The inverses."""
         return type(self)(self._inverse(self._m))
 
-    def __matmul__(self, other):
-        """``X @ Y``: composition with a value of the same group. Points are moved with
-        :meth:`act` (``X.act(p)``), not ``@``: with a tensor operand ``torch.compile`` would not
-        reach this method inside the solver's autodiff and would run the factor uncompiled."""
-        if isinstance(other, Group):
-            type(self)._check(other, "@")
-            return type(self)(mm(self._m, other._m))
+    def __mul__(self, other):
+        """``X * Y``: composition with a value of the same group. Points are moved with
+        :meth:`act` (``X.act(p)``)."""
         if isinstance(other, torch.Tensor):
-            raise TypeError(f"{self.name} @ tensor: move points with {self.name}.act(points) "
-                            "(got a tensor operand; @ composes group values only). Fix: write "
-                            "X.act(p).")
-        return NotImplemented
+            raise TypeError(f"{self.name} * tensor: * composes group values only (got a tensor "
+                            f"operand, expected a {self.name}). Fix: move points with X.act(p).")
+        type(self)._check(other, "*")
+        return type(self)(mm(self._m, other._m))
+
+    def __matmul__(self, other):
+        """Not an operator of the groups: torch.compile traces ``*`` of a class, but not ``@``
+        before PyTorch 2.14 (the factor would fail or run uncompiled)."""
+        raise TypeError(f"{self.name} @ {type(other).__name__}: groups have no @ (got @, expected "
+                        "* or act). Fix: compose with X * Y, move points with X.act(p).")
 
     def act(self, points: Tensor) -> Tensor:
         """The elements acting on points ``[..., d]``: ``R p`` for the rotation groups,
         ``R p + t`` (``sR p + t`` for the similarity groups) for the others."""
         d = self._k - 1 if self._homogeneous else self._k
         if points.shape[-1:] != (d,):
-            raise ValueError(f"{self.name} @ points: points must be [..., {d}] (got "
+            raise ValueError(f"{self.name}.act: points must be [..., {d}] (got "
                              f"{tuple(points.shape)}).")
         if not self._homogeneous:
             return mv(self._m, points)
@@ -211,16 +213,16 @@ class Group:
 
     def between(self, other: "Group") -> "Group":
         """``X⁻¹ Y``: ``other`` in the frame of ``self``."""
-        return self.inv() @ other
+        return self.inv() * other
 
     def plus(self, xi: Tensor) -> "Group":
         """``X ⊞ ξ = X Exp(ξ)``: the solver's update (right perturbation)."""
-        return self @ type(self).exp(xi)
+        return self * type(self).exp(xi)
 
     def minus(self, other: "Group") -> Tensor:
         """``X ⊟ Y = Log(Y⁻¹ X)``: the tangent vector that takes ``other`` to ``self``
         (``other.plus(self.minus(other)) == self``)."""
-        return (other.inv() @ self).log()
+        return (other.inv() * self).log()
 
     def adjoint(self) -> Tensor:
         """``Ad(X)`` ``[..., d, d]``: ``Ad(X) ξ = Log(X Exp(ξ) X⁻¹)`` to first order."""
