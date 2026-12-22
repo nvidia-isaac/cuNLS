@@ -181,22 +181,30 @@ every point in every camera.
 The scene comes from ``examples/utils/datasets.h``; the generators are ordinary
 host code and are not part of the lesson.
 
-.. literalinclude:: ../../examples/sparse_bundle_adjustment/main.cpp
-   :language: cpp
-   :start-at: // 1.
-   :end-before: // 2.
-   :dedent: 4
+.. source: ../../examples/sparse_bundle_adjustment/main.cpp | :start-at: // 1. | :end-before: // 2. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 1. Synthetic data: ground truth, perturbed initial guess, observations.
+   const examples::BundleAdjustmentScene scene =
+       examples::MakeBundleAdjustmentScene(num_poses, num_points);
 
 **Step 2 — Upload to the GPU.**
 ``dvector`` owns device memory. The initial guess is uploaded into the
 buffers the solver will update in place; ``constant_pose_ids`` lists the
 gauge anchors.
 
-.. literalinclude:: ../../examples/sparse_bundle_adjustment/main.cpp
-   :language: cpp
-   :start-at: // 2.
-   :end-before: // 3.
-   :dedent: 4
+.. source: ../../examples/sparse_bundle_adjustment/main.cpp | :start-at: // 2. | :end-before: // 3. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 2. Upload the initial guess and the observations to the GPU.
+   dvector<SE3Transform> poses(scene.initial_poses);
+   dvector<Vector<3>> points(scene.initial_points);
+   dvector<Vector<2>> observations(scene.observations);
+   // Gauge anchors: camera 0 fixes the frame, camera 1 the scale (unobservable from
+   // reprojections alone).
+   dvector<int> constant_pose_ids(std::vector<int>{0, 1});
 
 **Step 3 — Wrap the device memory in state batches.**
 A state batch wraps device memory without copying it. Poses use
@@ -214,11 +222,30 @@ called again between solves with any count up to the capacity, so one set of
 batches serves problems of changing size. In this example every slot is
 used, so active = capacity.
 
-.. literalinclude:: ../../examples/sparse_bundle_adjustment/main.cpp
-   :language: cpp
-   :start-at: // 3.
-   :end-before: // 4.
-   :dedent: 4
+.. source: ../../examples/sparse_bundle_adjustment/main.cpp | :start-at: // 3. | :end-before: // 4. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 3. State batches wrap the device memory: SE(3) poses (two constant) and 3D points.
+   //    Capacity vs. active count. A batch is constructed with its capacity: how many states (or
+   //    factors) its bound device buffers hold. The capacity is fixed for the batch's lifetime;
+   //    size it once for the largest problem you expect. Right after construction nothing is
+   //    active: SetNumActiveStates / SetNumActiveFactors set the active count, how many of the
+   //    first slots the next solve uses (a solve without it throws). The setter is host-only (no
+   //    allocation, no device work) and may change the count between solves up to the capacity,
+   //    which is what lets a real-time application allocate once and reuse the same buffers every
+   //    frame while the problem size changes. This example solves every slot once, so each active
+   //    count equals its capacity.
+   const size_t poses_capacity = num_poses;  // every slot solved: active = capacity
+   const size_t points_capacity = num_points;
+   const size_t const_poses_capacity = 2;  // entries of constant_pose_ids
+   cunls::SE3StateBatch pose_states(reinterpret_cast<const float *>(poses.data()), poses_capacity,
+                                    constant_pose_ids.data(), const_poses_capacity);
+   cunls::VectorStateBatch<3> point_states(reinterpret_cast<const float *>(points.data()),
+                                           points_capacity);
+   const size_t num_const_poses = 2;  // active constant ids: the gauge anchors
+   pose_states.SetNumActiveStates(num_poses, num_const_poses);  // active counts
+   point_states.SetNumActiveStates(num_points);
 
 **Step 4 — Build the reprojection factor batch and its state pointers.**
 Each reprojection factor reads two states, ``[pose, point]``. The
@@ -228,21 +255,41 @@ almost behind a camera (see :doc:`api/factor`). Like state batches, a factor
 batch is constructed with its capacity and starts with 0 active factors:
 ``SetNumActiveFactors`` activates them.
 
-.. literalinclude:: ../../examples/sparse_bundle_adjustment/main.cpp
-   :language: cpp
-   :start-at: // 4.
-   :end-before: // 5.
-   :dedent: 4
+.. source: ../../examples/sparse_bundle_adjustment/main.cpp | :start-at: // 4. | :end-before: // 5. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 4. One reprojection factor per observation, reading [pose, point].
+   //    Capacity (fixed, sizes the buffers) vs. active count (set per solve): see step 3.
+   const size_t observations_capacity = num_observations;  // every slot solved
+   cunls::ReprojectionFactorBatch reprojection(observations.data(), observations_capacity,
+                                               /*z_threshold=*/1e-3f);
+   reprojection.SetNumActiveFactors(num_observations);  // active count
+   std::vector<float *> state_pointers;
+   for (size_t c = 0; c < num_poses; ++c) {
+     for (size_t j = 0; j < num_points; ++j) {
+       state_pointers.push_back(pose_states.StateDevicePtr(c));
+       state_pointers.push_back(point_states.StateDevicePtr(j));
+     }
+   }
 
 **Step 5 — Assemble the problem.**
 `Problem` connects state batches and factor batches. ``CheckConsistency``
 verifies that every state pointer lies inside a registered state batch.
 
-.. literalinclude:: ../../examples/sparse_bundle_adjustment/main.cpp
-   :language: cpp
-   :start-at: // 5.
-   :end-before: // 6.
-   :dedent: 4
+.. source: ../../examples/sparse_bundle_adjustment/main.cpp | :start-at: // 5. | :end-before: // 6. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 5. The problem: states plus factors with their state pointers.
+   cunls::Problem problem;
+   problem.AddStateBatch(&pose_states);
+   problem.AddStateBatch(&point_states);
+   problem.AddFactorBatch(&reprojection, state_pointers);
+   if (!problem.CheckConsistency()) {
+     std::cerr << "Problem consistency check failed\n";
+     return 1;
+   }
 
 **Step 6 — Solve with Levenberg-Marquardt.**
 `LevenbergMarquardtMinimizer` (see :doc:`api/minimizer`) solves the damped
@@ -250,22 +297,53 @@ normal equations each iteration and adapts :math:`\lambda` from the step
 quality. ``Minimize`` writes the solution back into the state batches'
 memory.
 
-.. literalinclude:: ../../examples/sparse_bundle_adjustment/main.cpp
-   :language: cpp
-   :start-at: // 6.
-   :end-before: // 7.
-   :dedent: 4
+.. source: ../../examples/sparse_bundle_adjustment/main.cpp | :start-at: // 6. | :end-before: // 7. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 6. Solve with Levenberg-Marquardt; the result is written into poses / points.
+   //    The points are eliminated with a Schur complement: each point only
+   //    connects to poses, so its 3x3 block is eliminated in closed form, the
+   //    reduced camera system (6 unknowns per free pose) is factored by
+   //    BlockSparseCholesky, and every point is recovered from it. The step is
+   //    the exact solution of the full system, much cheaper to compute.
+   problem.SetEliminatedStateBatches({&point_states});
+   cunls::LevenbergMarquardtMinimizerOptions options;
+   options.base_options.max_num_iterations = 80;
+   options.base_options.state_tolerance = 1e-8f;
+   options.base_options.cost_tolerance = 1e-8f;
+   options.base_options.linear_system = cunls::LinearSystemType::SchurComplement;
+   options.initial_lambda = 1e-3f;
+   cunls::LevenbergMarquardtMinimizer minimizer(options);
+   cunls::CudaStream stream;
+   const cunls::MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), problem);
+   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
 
 **Step 7 — Read back and validate.**
 Copy the optimized poses and points back to the host, compare them with
 the ground truth, print the summary, and turn the quality check into the
 exit code.
 
-.. literalinclude:: ../../examples/sparse_bundle_adjustment/main.cpp
-   :language: cpp
-   :start-at: // 7.
-   :end-before: } catch
-   :dedent: 4
+.. source: ../../examples/sparse_bundle_adjustment/main.cpp | :start-at: // 7. | :end-before: } catch | :dedent: 4
+
+.. code-block:: cpp
+
+   // 7. Read back and compare with the ground truth.
+   std::vector<SE3Transform> final_poses(num_poses);
+   std::vector<Vector<3>> final_points(num_points);
+   poses.CopyToHost(final_poses.data(), num_poses);
+   points.CopyToHost(final_points.data(), num_points);
+   const float point_mse_before =
+       examples::ComputeVectorMSE(scene.initial_points, scene.gt_points);
+   const float point_mse_after = examples::ComputeVectorMSE(final_points, scene.gt_points);
+
+   examples::PrintTitle("Sparse Bundle Adjustment Example");
+   examples::PrintSummary(summary);
+   examples::PrintChange("Point MSE", point_mse_before, point_mse_after);
+   examples::PrintChange("Pose MSE", examples::ComputePoseMSE(scene.initial_poses, scene.gt_poses),
+                         examples::ComputePoseMSE(final_poses, scene.gt_poses));
+   return examples::QualityExitCode(summary.final_cost <= 1e-3f &&
+                                    point_mse_after <= point_mse_before * 0.05f);
 
 
 
@@ -380,71 +458,134 @@ initial guess.
 The scene comes from ``examples/utils/datasets.h``; the generators are ordinary
 host code and are not part of the lesson.
 
-.. literalinclude:: ../../examples/pose_graph_optimization/main.cpp
-   :language: cpp
-   :start-at: // 1.
-   :end-before: // 2.
-   :dedent: 4
+.. source: ../../examples/pose_graph_optimization/main.cpp | :start-at: // 1. | :end-before: // 2. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 1. Synthetic data: ground-truth chain, disturbed initial guess, and the
+   //    relative transforms (deltas) between consecutive poses.
+   const examples::PoseChainScene scene = examples::MakePoseChainScene(num_poses);
 
 **Step 2 — Upload to the GPU.**
 Upload the initial guess (updated in place by the solver) and the
 measurements. Pose :math:`T_0` is the gauge anchor.
 
-.. literalinclude:: ../../examples/pose_graph_optimization/main.cpp
-   :language: cpp
-   :start-at: // 2.
-   :end-before: // 3.
-   :dedent: 4
+.. source: ../../examples/pose_graph_optimization/main.cpp | :start-at: // 2. | :end-before: // 3. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 2. Upload the initial guess and the measurements to the GPU.
+   dvector<SE3Transform> poses(scene.initial_poses);
+   dvector<SE3Transform> deltas(scene.deltas);
+   dvector<int> constant_pose_ids(std::vector<int>{0});  // T_0 is the gauge anchor
 
 **Step 3 — Wrap the chain in one state batch.**
 All poses live in a single `SE3StateBatch`; only state 0 is constant.
 ``SetNumActiveStates`` activates all poses and the constant state (batches
 start with 0 active entries).
 
-.. literalinclude:: ../../examples/pose_graph_optimization/main.cpp
-   :language: cpp
-   :start-at: // 3.
-   :end-before: // 4.
-   :dedent: 4
+.. source: ../../examples/pose_graph_optimization/main.cpp | :start-at: // 3. | :end-before: // 4. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 3. One state batch for the whole chain.
+   //    Capacity vs. active count. A batch is constructed with its capacity: how many states (or
+   //    factors) its bound device buffers hold. The capacity is fixed for the batch's lifetime;
+   //    size it once for the largest problem you expect. Right after construction nothing is
+   //    active: SetNumActiveStates / SetNumActiveFactors set the active count, how many of the
+   //    first slots the next solve uses (a solve without it throws). The setter is host-only (no
+   //    allocation, no device work) and may change the count between solves up to the capacity,
+   //    which is what lets a real-time application allocate once and reuse the same buffers every
+   //    frame while the problem size changes. This example solves every slot once, so each active
+   //    count equals its capacity.
+   const size_t poses_capacity = num_poses;  // every slot solved: active = capacity
+   const size_t const_poses_capacity = 1;    // entries of constant_pose_ids
+   cunls::SE3StateBatch pose_states(reinterpret_cast<const float *>(poses.data()), poses_capacity,
+                                    constant_pose_ids.data(), const_poses_capacity);
+   const size_t num_const_poses = 1;  // active constant ids: the gauge anchor
+   pose_states.SetNumActiveStates(num_poses, num_const_poses);  // active counts
 
 **Step 4 — Build the between factors and their state pointers.**
 `BetweenFactorBatch` deduces its manifold (SE(3)) from the type of the
 measurements. Factor :math:`i` reads ``[T_i, T_{i+1}]``. ``SetNumActiveFactors``
 activates all of them.
 
-.. literalinclude:: ../../examples/pose_graph_optimization/main.cpp
-   :language: cpp
-   :start-at: // 4.
-   :end-before: // 5.
-   :dedent: 4
+.. source: ../../examples/pose_graph_optimization/main.cpp | :start-at: // 4. | :end-before: // 5. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 4. Between factors; the manifold (SE(3)) is deduced from the deltas' type.
+   //    Factor i reads [T_i, T_{i+1}]. Capacity (fixed, sizes the buffers) vs.
+   //    active count (set per solve): see step 3.
+   const size_t constraints_capacity = num_constraints;  // every slot solved
+   cunls::BetweenFactorBatch between(deltas.data(), constraints_capacity);
+   between.SetNumActiveFactors(num_constraints);  // active count
+   std::vector<float *> state_pointers;
+   for (size_t i = 0; i < num_constraints; ++i) {
+     state_pointers.push_back(pose_states.StateDevicePtr(i));
+     state_pointers.push_back(pose_states.StateDevicePtr(i + 1));
+   }
 
 **Step 5 — Assemble the problem.**
 Register the state batch and the factor batch with their state pointers.
 
-.. literalinclude:: ../../examples/pose_graph_optimization/main.cpp
-   :language: cpp
-   :start-at: // 5.
-   :end-before: // 6.
-   :dedent: 4
+.. source: ../../examples/pose_graph_optimization/main.cpp | :start-at: // 5. | :end-before: // 6. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 5. The problem.
+   cunls::Problem problem;
+   problem.AddStateBatch(&pose_states);
+   problem.AddFactorBatch(&between, state_pointers);
+   if (!problem.CheckConsistency()) {
+     std::cerr << "Problem consistency check failed\n";
+     return 1;
+   }
 
 **Step 6 — Solve with Levenberg-Marquardt.**
 Same solver as in the bundle adjustment example.
 
-.. literalinclude:: ../../examples/pose_graph_optimization/main.cpp
-   :language: cpp
-   :start-at: // 6.
-   :end-before: // 7.
-   :dedent: 4
+.. source: ../../examples/pose_graph_optimization/main.cpp | :start-at: // 6. | :end-before: // 7. | :dedent: 4
+
+.. code-block:: cpp
+
+   // 6. Solve with Levenberg-Marquardt; the result is written into poses.
+   //    Each step factors the pose graph's normal equations with
+   //    BlockSparseCholesky (the default; exact steps). BlockSparsePCG is the
+   //    iterative alternative for graphs with many long-range loop closures.
+   cunls::LevenbergMarquardtMinimizerOptions options;
+   options.base_options.max_num_iterations = 60;
+   options.base_options.state_tolerance = 1e-8f;
+   options.base_options.cost_tolerance = 1e-8f;
+   options.base_options.sparse_linear_solver_type =
+       cunls::SparseLinearSolverType::BlockSparseCholesky;
+   options.initial_lambda = 1e-3f;
+   cunls::LevenbergMarquardtMinimizer minimizer(options);
+   cunls::CudaStream stream;
+   const cunls::MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), problem);
+   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
 
 **Step 7 — Read back and validate.**
 Copy the chain back and measure how well it satisfies its relative
 constraints before and after the solve.
 
-.. literalinclude:: ../../examples/pose_graph_optimization/main.cpp
-   :language: cpp
-   :start-at: // 7.
-   :end-before: } catch
-   :dedent: 4
+.. source: ../../examples/pose_graph_optimization/main.cpp | :start-at: // 7. | :end-before: } catch | :dedent: 4
+
+.. code-block:: cpp
+
+   // 7. Read back and measure how well the chain satisfies its constraints.
+   std::vector<SE3Transform> final_poses(num_poses);
+   poses.CopyToHost(final_poses.data(), num_poses);
+   const float error_before = examples::ChainConstraintError(scene.initial_poses, scene.deltas);
+   const float error_after = examples::ChainConstraintError(final_poses, scene.deltas);
+
+   examples::PrintTitle("Pose Graph Optimization Example (Chain)");
+   examples::PrintValue("Num poses", num_poses);
+   examples::PrintValue("Num constraints", num_constraints);
+   examples::PrintSummary(summary);
+   examples::PrintChange("Constraint MSE", error_before, error_after);
+   return examples::QualityExitCode(summary.final_cost <= 1e-2f &&
+                                    error_after <= error_before * 0.05f);
 
 
 
@@ -564,10 +705,31 @@ row ``idx`` of the outputs. The regular minimizers pass ``factor_ids ==
 nullptr`` and one item per factor; the RANSAC minimizers evaluate many items
 per factor (see :doc:`custom_factors_and_states`).
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cuda
-   :start-at: __global__ void ScalarDifferenceKernel
-   :end-before: // -------
+.. source: ../../examples/custom_factor/main.cu | :start-at: __global__ void ScalarDifferenceKernel | :end-before: // -------
+
+.. code-block:: cuda
+
+   __global__ void ScalarDifferenceKernel(const float *measurements, const int *factor_ids,
+                                          size_t num_factors, float const *const *state_pointers,
+                                          float *residuals, float *jacobians, size_t num_items) {
+     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (idx >= num_items) {
+       return;
+     }
+
+     const size_t factor = factor_ids != nullptr ? factor_ids[idx] : idx % num_factors;
+     const float *left = state_pointers[idx * 2];
+     const float *right = state_pointers[idx * 2 + 1];
+     const float residual = (right[0] - left[0]) - measurements[factor];
+
+     if (residuals != nullptr) {
+       residuals[idx] = residual;
+     }
+     if (jacobians != nullptr) {
+       jacobians[idx * 2] = -1.0f;
+       jacobians[idx * 2 + 1] = 1.0f;
+     }
+   }
 
 **Step 2 — Subclass SizedFactorBatch<1, 1, 1>.**
 The template arguments encode the residual dimension (1) and the tangent
@@ -577,10 +739,34 @@ keeps the active count ``NumActiveFactors()``: 0 until ``SetNumActiveFactors`` i
 The class stores a device pointer to the measurements and launches the kernel
 in ``Evaluate`` over the active factors.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: class ScalarDifferenceFactorBatch
-   :end-at: };
+.. source: ../../examples/custom_factor/main.cu | :start-at: class ScalarDifferenceFactorBatch | :end-at: };
+
+.. code-block:: cpp
+
+   class ScalarDifferenceFactorBatch : public cunls::SizedFactorBatch<1, 1, 1> {
+    public:
+     ScalarDifferenceFactorBatch(const float *measurements, size_t capacity)
+         : SizedFactorBatch(capacity), measurements_(measurements) {}
+
+     bool Evaluate(float *residuals, float *jacobians, float const *const *state_pointers,
+                   cudaStream_t stream, const int *factor_ids = nullptr,
+                   size_t num_factor_ids = 0) const final {
+       const size_t num_factors = NumActiveFactors();
+       const size_t num_items = num_factor_ids == 0 ? num_factors : num_factor_ids;
+       if (num_items == 0 || num_factors == 0) {
+         return true;
+       }
+       constexpr int kBlockSize = 256;
+       const int grid_size = static_cast<int>((num_items + kBlockSize - 1) / kBlockSize);
+       ScalarDifferenceKernel<<<grid_size, kBlockSize, 0, stream>>>(
+           measurements_, factor_ids, num_factors, state_pointers, residuals, jacobians, num_items);
+       THROW_ON_CUDA_ERROR(cudaGetLastError());
+       return true;
+     }
+
+    private:
+     const float *measurements_;
+   };
 
 **Step 3 — Generate synthetic data.**
 ``MakeScalarChainScene`` returns a monotonic ground-truth chain, a noisy
@@ -588,32 +774,50 @@ initial guess, and the exact differences of consecutive states.
 The scene comes from ``examples/utils/datasets.h``; the generators are ordinary
 host code and are not part of the lesson.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: // 1.
-   :end-before: // 2.
-   :dedent: 2
+.. source: ../../examples/custom_factor/main.cu | :start-at: // 1. | :end-before: // 2. | :dedent: 2
+
+.. code-block:: cpp
+
+   // 1. Synthetic data: ground truth, a noisy initial guess, exact differences.
+   const examples::ScalarChainScene scene = examples::MakeScalarChainScene(num_states);
 
 **Step 4 — Upload to the GPU.**
 Upload the states and the differences. The prior's target anchors
 :math:`x_0`: without it, adding a constant to every state would leave all
 differences unchanged.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: // 2.
-   :end-before: // 3.
-   :dedent: 2
+.. source: ../../examples/custom_factor/main.cu | :start-at: // 2. | :end-before: // 3. | :dedent: 2
+
+.. code-block:: cpp
+
+   // 2. Upload to the GPU. Without the anchor, adding a constant to every
+   //    state leaves all differences unchanged (rank-deficient system).
+   dvector<Vector<1>> states(scene.initial_states);
+   dvector<float> differences(scene.differences);
+   dvector<Vector<1>> anchor(std::vector<Vector<1>>{scene.gt_states[0]});
 
 **Step 5 — Build the state batch.**
 All scalar states share one `VectorStateBatch<1>`, activated with
 ``SetNumActiveStates``.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: // 3.
-   :end-before: // 4.
-   :dedent: 2
+.. source: ../../examples/custom_factor/main.cu | :start-at: // 3. | :end-before: // 4. | :dedent: 2
+
+.. code-block:: cpp
+
+   // 3. One state batch with all scalar states.
+   //    Capacity vs. active count. A batch is constructed with its capacity: how many states
+   //    (or factors) its bound device buffers hold. The capacity is fixed for the batch's lifetime;
+   //    size it once for the largest problem you expect. Right after construction nothing is active:
+   //    SetNumActiveStates / SetNumActiveFactors set the active count, how many of the first slots
+   //    the next solve uses (a solve without it throws). The setter is host-only (no allocation, no
+   //    device work) and may change the count between solves up to the capacity, which is what lets
+   //    a real-time application allocate once and reuse the same buffers every frame while the
+   //    problem size changes. This example solves every slot once, so each active count equals its
+   //    capacity.
+   const size_t states_capacity = num_states;  // every slot solved: active = capacity
+   cunls::VectorStateBatch<1> state_batch(reinterpret_cast<const float *>(states.data()),
+                                          states_capacity);
+   state_batch.SetNumActiveStates(num_states);  // active count
 
 **Step 6 — Build the factor batches and their state pointers.**
 Difference factors read ``[x_i, x_{i+1}]``; the shipped prior reads
@@ -621,36 +825,88 @@ Difference factors read ``[x_i, x_{i+1}]``; the shipped prior reads
 :doc:`numeric_jacobians`). Every factor batch is activated with
 ``SetNumActiveFactors``.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: // 4.
-   :end-before: // 5.
-   :dedent: 2
+.. source: ../../examples/custom_factor/main.cu | :start-at: // 4. | :end-before: // 5. | :dedent: 2
+
+.. code-block:: cpp
+
+   // 4. Factors: the custom difference factor (one of the two classes above)
+   //    reads [x_i, x_{i+1}]; the shipped prior reads x_0. Capacity (fixed,
+   //    sizes the buffers) vs. active count (set per solve): see step 3.
+   const size_t diff_capacity = num_diff_factors;  // every slot solved
+   const size_t anchor_capacity = 1;
+   ScalarDifferenceFactorBatch analytic_factor(differences.data(), diff_capacity);
+   ScalarDifferenceResidualOnlyFactorBatch residual_only_factor(differences.data(), diff_capacity);
+   cunls::PriorFactorBatch<cunls::manifold::Vector<1>> anchor_factor(anchor.data(), anchor_capacity);
+   const size_t num_anchor_factors = 1;
+   analytic_factor.SetNumActiveFactors(num_diff_factors);  // active counts
+   residual_only_factor.SetNumActiveFactors(num_diff_factors);
+   anchor_factor.SetNumActiveFactors(num_anchor_factors);
+   std::vector<float *> diff_pointers;
+   for (size_t i = 0; i < num_diff_factors; ++i) {
+     diff_pointers.push_back(state_batch.StateDevicePtr(i));
+     diff_pointers.push_back(state_batch.StateDevicePtr(i + 1));
+   }
 
 **Step 7 — Assemble the problem.**
 Part 2 registers the residual-only factor with
 ``JacobianMode::kNumeric``; the prior stays analytic in the same problem.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: // 5.
-   :end-before: // 6.
-   :dedent: 2
+.. source: ../../examples/custom_factor/main.cu | :start-at: // 5. | :end-before: // 6. | :dedent: 2
+
+.. code-block:: cpp
+
+   // 5. The problem. The per-group JacobianMode::kNumeric override makes cuNLS
+   //    differentiate the residual-only factor; the prior stays analytic, so one
+   //    Problem can mix both modes.
+   cunls::Problem problem;
+   problem.AddStateBatch(&state_batch);
+   if (use_numeric_jacobian) {
+     problem.AddFactorBatch(&residual_only_factor, diff_pointers, cunls::JacobianMode::kNumeric);
+   } else {
+     problem.AddFactorBatch(&analytic_factor, diff_pointers);
+   }
+   problem.AddFactorBatch(&anchor_factor, {state_batch.StateDevicePtr(0)});
+   if (!problem.CheckConsistency()) {
+     std::cerr << "Problem consistency check failed\n";
+     return 1;
+   }
 
 **Step 8 — Solve with Levenberg-Marquardt.**
 Same solver as in the previous examples.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: // 6.
-   :end-before: // 7.
-   :dedent: 2
+.. source: ../../examples/custom_factor/main.cu | :start-at: // 6. | :end-before: // 7. | :dedent: 2
+
+.. code-block:: cpp
+
+   // 6. Solve with Levenberg-Marquardt.
+   cunls::LevenbergMarquardtMinimizerOptions options;
+   options.base_options.max_num_iterations = 50;
+   options.base_options.state_tolerance = 1e-8f;
+   options.base_options.cost_tolerance = 1e-8f;
+   options.initial_lambda = 1e-3f;
+   cunls::LevenbergMarquardtMinimizer minimizer(options);
+   cunls::CudaStream stream;
+   const cunls::MinimizerSummary summary = minimizer.Minimize(stream.GetStream(), problem);
+   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
 
 **Step 9 — Read back and validate.**
 Compare the solved chain with the ground truth and report.
 
-.. literalinclude:: ../../examples/custom_factor/main.cu
-   :language: cpp
-   :start-at: // 7.
-   :end-at: mse_after <= mse_before * 0.02f);
-   :dedent: 2
+.. source: ../../examples/custom_factor/main.cu | :start-at: // 7. | :end-at: mse_after <= mse_before * 0.02f); | :dedent: 2
+
+.. code-block:: cpp
+
+   // 7. Read back and compare with the ground truth.
+   std::vector<Vector<1>> final_states(num_states);
+   states.CopyToHost(final_states.data(), num_states);
+   const float mse_before = examples::ComputeVectorMSE(scene.initial_states, scene.gt_states);
+   const float mse_after = examples::ComputeVectorMSE(final_states, scene.gt_states);
+   examples::PrintTitle(title);
+   examples::PrintSummary(summary);
+   examples::PrintChange("State MSE", mse_before, mse_after);
+
+   // Numeric Jacobians are float32 finite differences, so Part 2 reaches the
+   // same optimum with a slightly looser cost tolerance.
+   const float cost_tolerance = use_numeric_jacobian ? 5e-4f : 1e-5f;
+   return examples::QualityExitCode(summary.final_cost <= cost_tolerance &&
+                                    mse_after <= mse_before * 0.02f);

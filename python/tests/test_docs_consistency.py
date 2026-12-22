@@ -17,9 +17,11 @@
 and every public pycunls name is documented somewhere. Needs the source tree (the CI test step
 mounts it); skipped for an installed wheel alone."""
 
+import ast
 import importlib.util
 import pathlib
 import re
+import textwrap
 
 import pytest
 
@@ -111,3 +113,73 @@ def test_pypi_readme_is_self_contained():
     for image in re.findall(re.escape(prefix) + r'([^"]+)"', text):
         assert (REPO / image).is_file(), f"PyPI page image {image} is not in the repository"
         assert (REPO / image).stat().st_size < 10_000_000, f"{image} is over PyPI's 10 MB image limit"
+
+
+def included_text(path: pathlib.Path, options: dict) -> str:
+    """The text Sphinx's literalinclude gives for ``path`` with ``options`` (``pyobject``,
+    ``start-at`` / ``start-after``, ``end-before`` / ``end-at``, ``dedent``)."""
+    lines = path.read_text().splitlines()
+    if "pyobject" in options:
+        names = options["pyobject"].split(".")
+        body = ast.parse(path.read_text()).body
+        node = None
+        for name in names:
+            node = next(n for n in body if getattr(n, "name", None) == name)
+            body = getattr(node, "body", [])
+        start = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+        lines = lines[start - 1:node.end_lineno]
+    first = 0
+    if "start-at" in options:
+        first = next(i for i, line in enumerate(lines) if options["start-at"] in line)
+    elif "start-after" in options:
+        first = next(i for i, line in enumerate(lines) if options["start-after"] in line) + 1
+    last = len(lines)
+    if "end-before" in options:
+        last = next(i for i in range(first, len(lines)) if options["end-before"] in lines[i])
+    elif "end-at" in options:
+        last = next(i for i in range(first, len(lines)) if options["end-at"] in lines[i]) + 1
+    lines = lines[first:last]
+    if "dedent" in options:
+        n = int(options["dedent"])
+        lines = [line[n:] if line[:n].strip() == "" else line for line in lines]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines) + "\n"
+
+
+_SOURCE = re.compile(r"^(?P<indent>[ \t]*)\.\. source: (?P<spec>.+)$")
+
+
+def test_inline_code_matches_its_source():
+    """Code blocks copied from examples (GitHub renders no literalinclude) stay equal to them:
+    each follows a comment ``.. source: <path> | :pyobject: X | :dedent: 4`` (literalinclude's
+    options)."""
+    stale = []
+    for f in REPO.glob("docs/sphinx/**/*.rst"):
+        lines = f.read_text().splitlines()
+        for i, line in enumerate(lines):
+            m = _SOURCE.match(line)
+            if not m:
+                continue
+            path, *opts = [part.strip() for part in m["spec"].split(" | ")]
+            options = dict(re.match(r":([a-z-]+):\s*(.*)", o).groups() for o in opts)
+            expected = included_text(f.parent / path, options)
+            j = next(k for k in range(i + 1, len(lines)) if ".. code-block::" in lines[k]) + 1
+            block, indent = [], len(m["indent"]) + 3
+            for line in lines[j:]:
+                if line.strip() and len(line) - len(line.lstrip()) < indent:
+                    break
+                block.append(line[indent:] if line.strip() else "")
+            got = "\n".join(block).strip("\n") + "\n"
+            if got != textwrap.dedent(expected).strip("\n") + "\n" and got != expected.strip("\n") + "\n":
+                stale.append(f"{f.relative_to(REPO)}:{i + 1}: {m['spec']}")
+    assert not stale, ("code blocks that differ from their source (copy the source again):\n"
+                       + "\n".join(stale))
+
+
+def test_no_literalinclude():
+    """GitHub's RST renderer has no file includes: inline the code with a ``.. source:``
+    comment instead (see test_inline_code_matches_its_source)."""
+    found = [f"{f.relative_to(REPO)}" for f in REPO.glob("docs/sphinx/**/*.rst")
+             if "literalinclude::" in f.read_text()]
+    assert not found, f"literalinclude renders empty on GitHub: {found}"

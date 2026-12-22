@@ -150,42 +150,97 @@ pycunls.torch ships no factor library: the examples below
 
 The minimal factor:
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: VectorPrior
+.. source: ../../python/examples/torch_factors.py | :pyobject: VectorPrior
+
+.. code-block:: python
+
+   class VectorPrior(pt.Factor):
+       """Pulls a 3-vector to ``target``: r = x - target."""
+
+       def residual(self, x: pt.Vector(3), target: pt.Data(3)):
+           return x - target
 
 Group-valued data and a ``log()`` residual (a pose graph). Write the relative
 pose as ``a.between(b)``: it is also the faster evaluation order.
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: PoseBetween
+.. source: ../../python/examples/torch_factors.py | :pyobject: PoseBetween
+
+.. code-block:: python
+
+   class PoseBetween(pt.Factor):
+       """Relates poses a and b by ``delta`` = b⁻¹ a (the inverse relative pose): r = Log(δ a⁻¹ b),
+       [ω, v]. Zero when b = a δ⁻¹."""
+
+       def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
+           return (delta @ a.between(b)).log()
 
 Moving points; one pose shared by K factors (the factor count comes from the
 data, ``add_factor(PointToPlane(), pose, target=p, source=q, normal=n)`` with
 ``[K, 3]`` data):
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: PointToPlane
+.. source: ../../python/examples/torch_factors.py | :pyobject: PointToPlane
+
+.. code-block:: python
+
+   class PointToPlane(pt.Factor):
+       """Distance of a body point ``source`` (moved into the world by the pose) to the plane
+       through ``target`` with unit ``normal`` (world frame): r = n · (target - (R source + t))."""
+
+       def residual(self, pose: pt.SE3, target: pt.Data(3), source: pt.Data(3),
+                    normal: pt.Data(3)):
+           return (normal * (target - pose.act(source))).sum(-1, keepdim=True)
 
 A learnable parameter:
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: Reprojection
+.. source: ../../python/examples/torch_factors.py | :pyobject: Reprojection
+
+.. code-block:: python
+
+   class Reprojection(pt.Factor):
+       """A world point seen by a pinhole camera (pose world_from_camera) at ``pixel``, with
+       learnable intrinsics (fx, fy, cx, cy): P_c = T⁻¹ P, r = (fx, fy) P_c.xy / P_c.z + (cx, cy) -
+       pixel. The depth is clamped at 1e-3 (points behind the camera give large residuals)."""
+
+       def __init__(self, fx: float = 1.0, fy: float = 1.0, cx: float = 0.0, cy: float = 0.0):
+           super().__init__()
+           self.intrinsics = torch.nn.Parameter(torch.tensor([fx, fy, cx, cy]))
+
+       def residual(self, world_from_camera: pt.SE3, point: pt.Vector(3), pixel: pt.Data(2)):
+           pc = world_from_camera.inv().act(point)
+           uv = pc[:, :2] / pc[:, 2:].clamp_min(1e-3)
+           return self.intrinsics[:2] * uv + self.intrinsics[2:] - pixel
 
 A network inside the residual:
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: LearnedOdometry
+.. source: ../../python/examples/torch_factors.py | :pyobject: LearnedOdometry
+
+.. code-block:: python
+
+   class LearnedOdometry(pt.Factor):
+       """A pose between with a learned correction: r = Log(δ a⁻¹ b) - net(·). The network reads
+       the plain between residual (detached: it corrects the measurement model, not the states)."""
+
+       def __init__(self, hidden: int = 32):
+           super().__init__()
+           self.net = torch.nn.Sequential(torch.nn.Linear(6, hidden), torch.nn.Tanh(),
+                                          torch.nn.Linear(hidden, 6))
+
+       def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
+           r = (delta @ a.between(b)).log()
+           return r - self.net(r.detach())
 
 Mixed state kinds:
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: ConstantVelocity
+.. source: ../../python/examples/torch_factors.py | :pyobject: ConstantVelocity
+
+.. code-block:: python
+
+   class ConstantVelocity(pt.Factor):
+       """A pose moves with its body velocity ``v0`` ([ω, v], a vector state) for ``dt``:
+       r = x1 ⊟ (x0 ⊞ dt v0)."""
+
+       def residual(self, x0: pt.SE3, v0: pt.Vector(6), x1: pt.SE3, dt: pt.Data()):
+           return x1.minus(x0.plus(dt[:, None] * v0))
 
 **What the solver does with it.** Jacobians come from ``torch.func`` through
 each state's ``x ⊞ δ`` at ``δ = 0`` (forward or reverse mode,
@@ -233,13 +288,28 @@ reads them as an articulation value: ``q.link(i)`` is a link's world pose (an
 ``q.joint_q`` the coordinates, ``q.joint(j)`` one joint's. Annotate with the
 class ``pt.Articulation``: the connected state set gives the robot.
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: GraspPose
+.. source: ../../python/examples/torch_factors.py | :pyobject: GraspPose
 
-.. literalinclude:: ../../python/examples/torch_factors.py
-   :language: python
-   :pyobject: Posture
+.. code-block:: python
+
+   class GraspPose(pt.Factor):
+       """A link of an articulated robot should have the world pose ``target``:
+       r = Log(target⁻¹ X_link), [ω, v]. ``link`` is the link index of every factor."""
+
+       def residual(self, q: pt.Articulation, link: pt.Data(dtype=torch.int32),
+                    target: pt.Data(pt.SE3)):
+           return q.link(link).minus(target)
+
+.. source: ../../python/examples/torch_factors.py | :pyobject: Posture
+
+.. code-block:: python
+
+   class Posture(pt.Factor):
+       """Joint coordinates near ``target`` (robots with scalar joints only, e.g. revolute arms):
+       r = q - target."""
+
+       def residual(self, q: pt.Articulation, target):
+           return q.joint_q - target
 
 ===============================================================================
 Data and gradients
@@ -329,4 +399,4 @@ Examples
 
 The C++ backward pass these build on, ``SolutionGradient`` (also in ``pycunls``
 for problems built with factor batches), is documented in
-:doc:`api/minimizer`.
+the Minimizer API page (``docs/sphinx/api/minimizer.rst``).

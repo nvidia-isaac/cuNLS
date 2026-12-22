@@ -125,22 +125,30 @@ every point in every camera, as NumPy arrays.
 The data comes from ``python/examples/example_utils/datasets.py``; the
 generators are ordinary NumPy code and are not part of the lesson.
 
-.. literalinclude:: ../../python/examples/sparse_bundle_adjustment.py
-   :language: python
-   :start-at: # 1.
-   :end-before: # 2.
-   :dedent: 4
+.. source: ../../python/examples/sparse_bundle_adjustment.py | :start-at: # 1. | :end-before: # 2. | :dedent: 4
+
+.. code-block:: python
+
+   # 1. Synthetic data: ground-truth cameras and points, a perturbed initial
+   #    guess, and the normalized observation of every point in every camera.
+   scene = datasets.bundle_adjustment_scene(num_poses=6, num_points=800)
+   num_poses, num_points = len(scene.gt_poses), len(scene.gt_points)
 
 **Step 2 — Add the state batches.**
 ``add_states`` takes the class and the initial values (``(N, 4, 4)`` row-major
 poses, ``(M, 3)`` points); ``constant`` lists the states held fixed. It returns
 a handle for connecting factors and reading the solution.
 
-.. literalinclude:: ../../python/examples/sparse_bundle_adjustment.py
-   :language: python
-   :start-at: # 2.
-   :end-before: # 3.
-   :dedent: 4
+.. source: ../../python/examples/sparse_bundle_adjustment.py | :start-at: # 2. | :end-before: # 3. | :dedent: 4
+
+.. code-block:: python
+
+   # 2. Two state batches: camera poses (0 and 1 constant: frame and scale
+   #    gauge) and 3D points.
+   pb = pycunls.ProblemBuilder()
+   cameras = pb.add_states(pycunls.SE3StateBatch, scene.initial_poses,  # (N, 4, 4)
+                           constant=[0, 1])
+   points = pb.add_states(pycunls.VectorStateBatch3, scene.initial_points)  # (M, 3)
 
 **Step 3 — Add the reprojection factors.**
 ``add_factors`` takes the class, its measurement arrays (``pycunls.describe``
@@ -149,11 +157,17 @@ factor reads ``[pose, point]`` from two batches, so ``connect`` has one
 ``(handle, indices)`` pair per slot. Shapes, state types and index ranges are
 checked here, with the fix in the message.
 
-.. literalinclude:: ../../python/examples/sparse_bundle_adjustment.py
-   :language: python
-   :start-at: # 3.
-   :end-before: # 4.
-   :dedent: 4
+.. source: ../../python/examples/sparse_bundle_adjustment.py | :start-at: # 3. | :end-before: # 4. | :dedent: 4
+
+.. code-block:: python
+
+   # 3. One reprojection factor per observation. Its two state slots live in
+   #    different batches, so connect gives one (handle, indices) pair per slot:
+   #    observation k is point pt_ids[k] seen by camera cam_ids[k] (camera-major).
+   cam_ids = np.repeat(np.arange(num_poses), num_points)
+   pt_ids = np.tile(np.arange(num_points), num_poses)
+   pb.add_factors(pycunls.ReprojectionFactorBatch, scene.observations,  # (N * M, 2)
+                  connect=[(cameras, cam_ids), (points, pt_ids)])
 
 **Step 4 — Solve on the Schur complement.**
 Options go by name (fields of ``MinimizerOptions`` and
@@ -162,21 +176,36 @@ of the underlying ``Problem`` (``pb.problem``), the full API the builder
 created. ``solve`` runs ``pycunls.diagnose`` first and writes the solution into
 the state arrays.
 
-.. literalinclude:: ../../python/examples/sparse_bundle_adjustment.py
-   :language: python
-   :start-at: # 4.
-   :end-before: # 5.
-   :dedent: 4
+.. source: ../../python/examples/sparse_bundle_adjustment.py | :start-at: # 4. | :end-before: # 5. | :dedent: 4
+
+.. code-block:: python
+
+   # 4. Solve with Levenberg-Marquardt on the Schur complement: the points are
+   #    eliminated, the reduced camera system is factored. The elimination is a
+   #    setting of the underlying pycunls.Problem (pb.problem; points.batch is
+   #    the VectorStateBatch3).
+   pb.problem.set_eliminated_state_batches([points.batch])
+   result = pb.solve(max_num_iterations=80, state_tolerance=1e-8, cost_tolerance=1e-8,
+                     initial_lambda=1e-3,
+                     linear_system=pycunls.LinearSystemType.SchurComplement)
 
 **Step 5 — Read back and validate.**
 ``result[points]`` is the solved ``(M, 3)`` NumPy array; ``result.converged``
 and ``result.message`` say how the solve ended.
 
-.. literalinclude:: ../../python/examples/sparse_bundle_adjustment.py
-   :language: python
-   :start-at: # 5.
-   :end-before: if __name__
-   :dedent: 4
+.. source: ../../python/examples/sparse_bundle_adjustment.py | :start-at: # 5. | :end-before: if __name__ | :dedent: 4
+
+.. code-block:: python
+
+   # 5. Results: the solved points as NumPy, compared with the ground truth.
+   optimized_points = result[points]
+   mse_before = metrics.mse(scene.initial_points, scene.gt_points)
+   mse_after = metrics.mse(optimized_points, scene.gt_points)
+   report.print_summary("Sparse Bundle Adjustment (pycunls)", result.summary,
+                        Point_MSE=f"{mse_before:.6f} -> {mse_after:.6f}")
+   print(result.message)
+   report.check(result.converged, result.message)
+   report.check(mse_after < 0.1 * mse_before, "point error did not decrease")
 
 ===============================================================================
 Pose Graph Optimization
@@ -226,53 +255,85 @@ each consecutive pair, and a perturbed initial guess.
 The data comes from ``python/examples/example_utils/datasets.py``; the
 generators are ordinary NumPy code and are not part of the lesson.
 
-.. literalinclude:: ../../python/examples/pose_graph_optimization.py
-   :language: python
-   :start-at: # 1.
-   :end-before: # 2.
-   :dedent: 4
+.. source: ../../python/examples/pose_graph_optimization.py | :start-at: # 1. | :end-before: # 2. | :dedent: 4
+
+.. code-block:: python
+
+   # 1. Synthetic data: ground-truth chain, its relative measurements, a
+   #    perturbed initial guess.
+   chain = datasets.pose_chain(num_poses=201)
+   num_poses = len(chain.gt_poses)
 
 **Step 2 — Build the graph.**
 One state batch with pose 0 constant; factor :math:`i` connects
 ``[T_i, T_{i+1}]`` through an ``(N-1, 2)`` edge array. Note the between
 convention: ``Delta_i = T_{i+1}^-1 T_i``.
 
-.. literalinclude:: ../../python/examples/pose_graph_optimization.py
-   :language: python
-   :start-at: # 2.
-   :end-before: # 3.
-   :dedent: 4
+.. source: ../../python/examples/pose_graph_optimization.py | :start-at: # 2. | :end-before: # 3. | :dedent: 4
+
+.. code-block:: python
+
+   # 2. The graph: states from their initial values, factors from their
+   #    measurements and the states each one connects. Between factor i reads
+   #    [T_i, T_{i+1}] and measures Delta_i = T_{i+1}^-1 T_i.
+   pb = pycunls.ProblemBuilder()
+   poses = pb.add_states(pycunls.SE3StateBatch, chain.initial_poses,  # (N, 4, 4)
+                         constant=[0])  # the gauge anchor
+   edges = np.stack([np.arange(num_poses - 1), np.arange(1, num_poses)], axis=1)  # (N-1, 2)
+   pb.add_factors(pycunls.SE3BetweenFactorBatch, chain.deltas, connect=(poses, edges))
 
 **Step 3 — Solve with Levenberg-Marquardt.**
 The checks run first: without ``constant=[0]`` the builder would warn about
 the gauge freedom of the chain.
 
-.. literalinclude:: ../../python/examples/pose_graph_optimization.py
-   :language: python
-   :start-at: # 3.
-   :end-before: # 4.
-   :dedent: 4
+.. source: ../../python/examples/pose_graph_optimization.py | :start-at: # 3. | :end-before: # 4. | :dedent: 4
+
+.. code-block:: python
+
+   # 3. Solve with Levenberg-Marquardt (the default method). diagnose() runs
+   #    first: a missing anchor, NaN data or a wrong state type raise or warn
+   #    here. Each step factors the normal equations with BlockSparseCholesky
+   #    (the default; exact steps).
+   result = pb.solve(max_num_iterations=60, state_tolerance=1e-8, cost_tolerance=1e-8,
+                     initial_lambda=1e-3)
 
 **Step 4 — Read back and check.**
 ``result.evaluate()`` prints the residual statistics per factor batch (RMS,
 worst factor), the first thing to look at when a solve disappoints.
 
-.. literalinclude:: ../../python/examples/pose_graph_optimization.py
-   :language: python
-   :start-at: # 4.
-   :end-before: # 5.
-   :dedent: 4
+.. source: ../../python/examples/pose_graph_optimization.py | :start-at: # 4. | :end-before: # 5. | :dedent: 4
+
+.. code-block:: python
+
+   # 4. Results: the solved poses as NumPy, the outcome, residuals per batch.
+   optimized = result[poses]  # (N, 4, 4)
+   summary = result.summary
+   report.print_summary("Pose Graph Optimization (pycunls)", summary,
+                        Num_poses=num_poses, Num_factors=len(edges))
+   print(result.message)
+   print(result.evaluate())
+   report.check(result.converged, result.message)
+   report.check(summary.final_cost < 1e-3 * summary.initial_cost, "cost did not decrease")
+   # Position error against the ground truth; along an open chain it grows
+   # slowly with the distance from the anchor (float32 composition).
+   before = np.abs(chain.initial_poses[:, :3, 3] - chain.gt_poses[:, :3, 3]).max()
+   after = np.abs(optimized[:, :3, 3] - chain.gt_poses[:, :3, 3]).max()
+   print(f"  Max position error: {before:.3f} -> {after:.4f}")
+   report.check(after < 0.1 * before, "position error did not decrease")
 
 **Step 5 — The full API underneath.**
 The builder's objects stay reachable for real-time use, where batches are
 allocated once and re-solved with changing active counts (see
 :doc:`pycunls_quick_start` and ``python/examples/tartan_vio.py``).
 
-.. literalinclude:: ../../python/examples/pose_graph_optimization.py
-   :language: python
-   :start-at: # 5.
-   :end-before: if __name__
-   :dedent: 4
+.. source: ../../python/examples/pose_graph_optimization.py | :start-at: # 5. | :end-before: if __name__ | :dedent: 4
+
+.. code-block:: python
+
+   # 5. Underneath is an ordinary pycunls.Problem: pb.problem, poses.batch (the
+   #    SE3StateBatch) and poses.data (the Warp array the solve updates) are the
+   #    full API, e.g. for real-time re-solves with fixed buffers (see
+   #    tartan_vio.py and the quick start).
 
 ===============================================================================
 Custom Warp Factor
@@ -346,9 +407,23 @@ only residuals are needed. The regular minimizers evaluate each factor once
 (``factor_ids[t] == t``); the RANSAC minimizers evaluate the same factors
 against several state sets, so ids repeat (see :doc:`custom_factors_and_states`).
 
-.. literalinclude:: ../../python/examples/custom_warp_factor.py
-   :language: python
-   :pyobject: scalar_diff_kernel
+.. source: ../../python/examples/custom_warp_factor.py | :pyobject: scalar_diff_kernel
+
+.. code-block:: python
+
+   @wp.kernel
+   def scalar_diff_kernel(measurements: wp.array(dtype=wp.float32),    # the factor's own input
+                          factor_ids: wp.array(dtype=wp.int32),          # (n,)       filled by
+                          states: wp.array2d(dtype=wp.uint64),           # (n, 2)     pycunls
+                          residuals: wp.array2d(dtype=wp.float32),       # (n, 1)
+                          jacobians: wp.array3d(dtype=wp.float32)):      # (n, 1, 2)
+       t = wp.tid()                                                # one thread per factor
+       left = scalar_at(states[t, 0])                              # x_i: state 0
+       right = scalar_at(states[t, 1])                             # x_{i+1}: state 1
+       residuals[t, 0] = (right - left) - measurements[factor_ids[t]]
+       if jacobians.shape[0] > 0:                                  # no rows: residuals only
+           jacobians[t, 0, 0] = -1.0                               # d r / d x_i
+           jacobians[t, 0, 1] = 1.0                                # d r / d x_{i+1}
 
 **Step 2 — The factor batch: the kernel and its sizes.**
 A ``WarpFactorBatch`` is constructed with the kernel, its own inputs and the
@@ -369,63 +444,117 @@ noisy initial guess.
 The data comes from ``python/examples/example_utils/datasets.py``; the
 generators are ordinary NumPy code and are not part of the lesson.
 
-.. literalinclude:: ../../python/examples/custom_warp_factor.py
-   :language: python
-   :start-at: # 1.
-   :end-before: # 2.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_factor.py | :start-at: # 1. | :end-before: # 2. | :dedent: 4
+
+.. code-block:: python
+
+   # 1. Synthetic data: monotonic chain, exact differences, noisy initial guess.
+   chain = datasets.scalar_chain(num_states=256)
+   num_states = len(chain.gt)
 
 **Step 4 — Upload to the GPU.**
 States, the prior target and the measurements (read inside the Warp kernel)
 go to Warp arrays.
 
-.. literalinclude:: ../../python/examples/custom_warp_factor.py
-   :language: python
-   :start-at: # 2.
-   :end-before: # 3.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_factor.py | :start-at: # 2. | :end-before: # 3. | :dedent: 4
+
+.. code-block:: python
+
+   # 2. Upload states, the anchor value and the measurements as Warp arrays.
+   states_gpu = wp.array(chain.initial, dtype=wp.float32)
+   prior_gpu = wp.array(chain.gt[:1], dtype=wp.float32)
+   measurements_wp = wp.array(chain.measurements, dtype=wp.float32)
 
 **Step 5 — Build states, factors and state pointers.**
 Difference factors read ``[x_i, x_{i+1}]``; the built-in prior anchors
 ``x_0``. Every batch starts with 0 active entries and is activated with
 ``set_num_active_states`` / ``set_num_active_factors``.
 
-.. literalinclude:: ../../python/examples/custom_warp_factor.py
-   :language: python
-   :start-at: # 3.
-   :end-before: # 4.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_factor.py | :start-at: # 3. | :end-before: # 4. | :dedent: 4
+
+.. code-block:: python
+
+   # 3. Scalar states; one difference factor per pair (x_i, x_{i+1}); a
+   #    built-in prior anchoring x_0.
+   #    Capacity vs. active count. A batch is constructed with its capacity: how many states (or
+   #    factors) its bound device buffers hold. The capacity is fixed for the batch's lifetime;
+   #    size it once for the largest problem you expect. Right after construction nothing is
+   #    active: set_num_active_states / set_num_active_factors set the active count, how many of
+   #    the first slots the next solve uses (a solve without it throws). The setter is host-only
+   #    (no allocation, no device work) and may change the count between solves up to the capacity,
+   #    which is what lets a real-time application allocate once and reuse the same buffers every
+   #    frame while the problem size changes. This example solves every slot once, so each active
+   #    count equals its capacity.
+   states_capacity = num_states  # every slot solved: active = capacity
+   states = pycunls.VectorStateBatch1(states_gpu, states_capacity)
+   states.set_num_active_states(num_states)  # active count
+   diff_pointers = []
+   for i in range(num_states - 1):
+       diff_pointers.append(states.state_device_ptr(i))
+       diff_pointers.append(states.state_device_ptr(i + 1))
+   num_diff_factors = num_states - 1
+   diff_capacity = num_diff_factors  # used by the difference factor in step 4
+   prior_capacity = 1
+   prior = pycunls.PriorVectorFactorBatch1(prior_gpu, prior_capacity)
+   num_prior_factors = 1
+   prior.set_num_active_factors(num_prior_factors)
 
 **Step 6 — Assemble the problem.**
 Part 2 registers the residual-only kernel (same file,
 ``scalar_diff_residual_only_kernel``) with ``JacobianMode.numeric``; the prior
 keeps its analytic Jacobian (see :doc:`numeric_jacobians`).
 
-.. literalinclude:: ../../python/examples/custom_warp_factor.py
-   :language: python
-   :start-at: # 4.
-   :end-before: # 5.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_factor.py | :start-at: # 4. | :end-before: # 5. | :dedent: 4
+
+.. code-block:: python
+
+   # 4. Problem. Part 2 overrides the Jacobian mode of the difference factors
+   #    only; the prior keeps its analytic Jacobian.
+   problem = pycunls.Problem()
+   problem.add_state_batch(states)
+   kernel = scalar_diff_residual_only_kernel if use_numeric_jacobian else scalar_diff_kernel
+   diff = WarpFactorBatch(kernel, inputs=[measurements_wp],
+                          residual_size=1, state_sizes=[1, 1], capacity=diff_capacity)
+   diff.set_num_active_factors(num_diff_factors)  # active count
+   if use_numeric_jacobian:
+       problem.add_factor_batch(diff, diff_pointers,
+                                jacobian_mode_override=pycunls.JacobianMode.numeric)
+   else:
+       problem.add_factor_batch(diff, diff_pointers)
+   problem.add_factor_batch(prior, [states.state_device_ptr(0)])
+   assert problem.check_consistency(), "Problem consistency check failed"
 
 **Step 7 — Solve with Levenberg-Marquardt.**
 Same solver as in the previous examples. The uploads ran on Warp's stream and
 the solve runs on its own ``CudaStream``, so Warp's stream is synchronized
 first; ``minimize`` synchronizes its stream before returning.
 
-.. literalinclude:: ../../python/examples/custom_warp_factor.py
-   :language: python
-   :start-at: # 5.
-   :end-before: # 6.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_factor.py | :start-at: # 5. | :end-before: # 6. | :dedent: 4
+
+.. code-block:: python
+
+   # 5. Solve with Levenberg-Marquardt.
+   options = pycunls.LevenbergMarquardtMinimizerOptions()
+   options.base_options.max_num_iterations = 50
+   options.base_options.state_tolerance = 1e-8
+   options.base_options.cost_tolerance = 1e-8
+   options.initial_lambda = 1e-3
+   stream = pycunls.CudaStream()
+   wp.synchronize_stream(wp.get_stream())  # uploads ran on Warp's stream: finish them first
+   summary = pycunls.LevenbergMarquardtMinimizer(options).minimize(stream, problem)  # syncs
 
 **Step 8 — Report and check.**
 Compare with the ground truth and check.
 
-.. literalinclude:: ../../python/examples/custom_warp_factor.py
-   :language: python
-   :start-at: # 6.
-   :end-before: def main
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_factor.py | :start-at: # 6. | :end-before: def main | :dedent: 4
+
+.. code-block:: python
+
+   # 6. Report and check.
+   mse_before = metrics.mse(chain.initial, chain.gt)
+   mse_after = metrics.mse(states_gpu.numpy(), chain.gt)
+   report.print_summary(title, summary, State_MSE=f"{mse_before:.6f} -> {mse_after:.6f}")
+   report.check(mse_after < 0.01 * mse_before, "state error did not decrease")
 
 
 
@@ -488,9 +617,16 @@ positive. One thread per state; pycunls fills the three parameters with
 active state of every replica (1 replica for the regular minimizers, one per
 hypothesis for RANSAC), so the kernel never deals with replicas.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :pyobject: positive_plus_kernel
+.. source: ../../python/examples/custom_warp_state.py | :pyobject: positive_plus_kernel
+
+.. code-block:: python
+
+   @wp.kernel
+   def positive_plus_kernel(x: wp.array2d(dtype=wp.float32),               # (n, 1)
+                            delta: wp.array2d(dtype=wp.float32),           # (n, 1)
+                            x_plus_delta: wp.array2d(dtype=wp.float32)):   # (n, 1)
+       i = wp.tid()                                                        # one thread per state
+       x_plus_delta[i, 0] = x[i, 0] * wp.exp(delta[i, 0])
 
 **Step 2 — The state batch: the kernel and its sizes.**
 A ``WarpStateBatch`` is constructed with the kernel, the state buffer and the
@@ -509,9 +645,23 @@ log-ratio between consecutive states, written as in the custom factor example
 (data by ``factor_ids[t]``, states by ``states[t, k]``, outputs by ``t``). Step
 6 builds a ``WarpFactorBatch`` from each.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :pyobject: log_ratio_kernel
+.. source: ../../python/examples/custom_warp_state.py | :pyobject: log_ratio_kernel
+
+.. code-block:: python
+
+   @wp.kernel
+   def log_ratio_kernel(measurements: wp.array(dtype=wp.float32),
+                        factor_ids: wp.array(dtype=wp.int32), states: wp.array2d(dtype=wp.uint64),
+                        residuals: wp.array2d(dtype=wp.float32),
+                        jacobians: wp.array3d(dtype=wp.float32)):
+       """residual = log(x_right / x_left) - m; two states."""
+       t = wp.tid()
+       left = scalar_at(states[t, 0])
+       right = scalar_at(states[t, 1])
+       residuals[t, 0] = wp.log(right) - wp.log(left) - measurements[factor_ids[t]]
+       if jacobians.shape[0] > 0:
+           jacobians[t, 0, 0] = -1.0
+           jacobians[t, 0, 1] = 1.0
 
 **Step 4 — Generate synthetic data.**
 ``positive_chain`` returns a growing positive chain, its log-ratio
@@ -519,56 +669,111 @@ measurements and a noisy initial guess.
 The data comes from ``python/examples/example_utils/datasets.py``; the
 generators are ordinary NumPy code and are not part of the lesson.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :start-at: # 1.
-   :end-before: # 2.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_state.py | :start-at: # 1. | :end-before: # 2. | :dedent: 4
+
+.. code-block:: python
+
+   # 1. Synthetic data: growing positive chain, log-ratio measurements, noisy guess.
+   chain = datasets.positive_chain(num_states=128)
+   num_states = len(chain.gt)
 
 **Step 5 — Upload to the GPU.**
 States and factor data go to Warp arrays.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :start-at: # 2.
-   :end-before: # 3.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_state.py | :start-at: # 2. | :end-before: # 3. | :dedent: 4
+
+.. code-block:: python
+
+   # 2. Upload states and factor data as Warp arrays.
+   states_gpu = wp.array(chain.initial, dtype=wp.float32)
+   log_ratios_wp = wp.array(chain.measurements, dtype=wp.float32)
+   prior_wp = wp.array(chain.gt[:1], dtype=wp.float32)
 
 **Step 6 — Build the custom state and factor batches.**
 The custom state batch wraps the Warp array; the factors read
 ``[x_i, x_{i+1}]`` and ``x_0``. Custom batches follow the same capacity rule
 as the built-in ones: 0 active entries until ``set_num_*`` is called.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :start-at: # 3.
-   :end-before: # 4.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_state.py | :start-at: # 3. | :end-before: # 4. | :dedent: 4
+
+.. code-block:: python
+
+   # 3. The custom state batch and the two custom factor batches.
+   #    Capacity vs. active count. A batch is constructed with its capacity: how many states (or
+   #    factors) its bound device buffers hold. The capacity is fixed for the batch's lifetime;
+   #    size it once for the largest problem you expect. Right after construction nothing is
+   #    active: set_num_active_states / set_num_active_factors set the active count, how many of
+   #    the first slots the next solve uses (a solve without it throws). The setter is host-only
+   #    (no allocation, no device work) and may change the count between solves up to the capacity,
+   #    which is what lets a real-time application allocate once and reuse the same buffers every
+   #    frame while the problem size changes. This example solves every slot once, so each active
+   #    count equals its capacity.
+   states_capacity = num_states  # every slot solved: active = capacity
+   between_capacity = num_states - 1
+   prior_capacity = 1
+   states = WarpStateBatch(positive_plus_kernel, data=states_gpu, ambient_size=1,
+                           tangent_size=1, capacity=states_capacity)
+   between = WarpFactorBatch(log_ratio_kernel, inputs=[log_ratios_wp], residual_size=1,
+                             state_sizes=[1, 1], capacity=between_capacity)
+   prior = WarpFactorBatch(log_prior_kernel, inputs=[prior_wp], residual_size=1,
+                           state_sizes=[1], capacity=prior_capacity)
+   num_between_factors = between_capacity
+   num_prior_factors = 1
+   states.set_num_active_states(num_states)  # active counts
+   between.set_num_active_factors(num_between_factors)
+   prior.set_num_active_factors(num_prior_factors)
+   between_pointers = []
+   for i in range(num_states - 1):
+       between_pointers.append(states.state_device_ptr(i))
+       between_pointers.append(states.state_device_ptr(i + 1))
 
 **Step 7 — Assemble the problem.**
 Register the state batch and both factor batches.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :start-at: # 4.
-   :end-before: # 5.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_state.py | :start-at: # 4. | :end-before: # 5. | :dedent: 4
+
+.. code-block:: python
+
+   # 4. Problem.
+   problem = pycunls.Problem()
+   problem.add_state_batch(states)
+   problem.add_factor_batch(between, between_pointers)
+   problem.add_factor_batch(prior, [states.state_device_ptr(0)])
+   assert problem.check_consistency(), "Problem consistency check failed"
 
 **Step 8 — Solve with Levenberg-Marquardt.**
 Same solver as in the previous examples; every step goes through the custom
 ``plus``.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :start-at: # 5.
-   :end-before: # 6.
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_state.py | :start-at: # 5. | :end-before: # 6. | :dedent: 4
+
+.. code-block:: python
+
+   # 5. Solve with Levenberg-Marquardt.
+   options = pycunls.LevenbergMarquardtMinimizerOptions()
+   options.base_options.max_num_iterations = 30
+   options.base_options.state_tolerance = 1e-8
+   options.base_options.cost_tolerance = 1e-8
+   options.initial_lambda = 1e-3
+   stream = pycunls.CudaStream()
+   wp.synchronize_stream(wp.get_stream())  # uploads ran on Warp's stream: finish them first
+   summary = pycunls.LevenbergMarquardtMinimizer(options).minimize(stream, problem)  # syncs
 
 **Step 9 — Report and check.**
 Errors are compared in log space; all states must stay positive.
 
-.. literalinclude:: ../../python/examples/custom_warp_state.py
-   :language: python
-   :start-at: # 6.
-   :end-before: if __name__
-   :dedent: 4
+.. source: ../../python/examples/custom_warp_state.py | :start-at: # 6. | :end-before: if __name__ | :dedent: 4
+
+.. code-block:: python
+
+   # 6. Report and check (errors measured in log space).
+   optimized = states_gpu.numpy()
+   mse_before = metrics.mse(np.log(chain.initial), np.log(chain.gt))
+   mse_after = metrics.mse(np.log(optimized), np.log(chain.gt))
+   report.print_summary(
+       "Custom Warp State Batch Example (positive-scalar manifold)", summary,
+       Num_states=num_states, Log_MSE=f"{mse_before:.6f} -> {mse_after:.6f}",
+       Range_gt=f"[{chain.gt.min():.2f}, {chain.gt.max():.2f}]",
+       Range_opt=f"[{optimized.min():.2f}, {optimized.max():.2f}]")
+   report.check(mse_after < 0.01 * mse_before and optimized.min() > 0,
+                "log error did not decrease or a state left the manifold")

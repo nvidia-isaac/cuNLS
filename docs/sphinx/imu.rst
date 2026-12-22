@@ -533,10 +533,86 @@ start perturbed, and keyframe 0 is fixed (the gauge). Output on an RTX A6000:
 
 The problem setup:
 
-.. literalinclude:: ../../python/examples/imu_bundle_adjustment.py
-   :language: python
-   :start-after: # --- Sensor model ---
-   :end-before: # --- Compare with the ground truth ---
+.. source: ../../python/examples/imu_bundle_adjustment.py | :start-after: # --- Sensor model --- | :end-before: # --- Compare with the ground truth ---
+
+.. code-block:: python
+
+       # Noise densities a few times larger than a navigation-grade spec (the
+       # defaults are the EuRoC ADIS16448): with very stiff IMU rows next to
+       # vision, a float32 solve converges slowly (see the guide, "Float32
+       # conditioning").
+       params = pycunls.ImuParameters()  # gravity (0, 0, -9.80665): world +Z up
+       params.gyro_noise_density = 1e-2  # rad/s/sqrt(Hz)
+       params.accel_noise_density = 1e-1  # m/s^2/sqrt(Hz)
+       params.integration_noise_density = 1e-2  # m/sqrt(s)
+       params.gyro_bias_random_walk = 1e-2  # rad/s^2/sqrt(Hz)
+       params.accel_bias_random_walk = 1e-1  # m/s^3/sqrt(Hz)
+       gravity = np.array(params.gravity, dtype=np.float64)
+
+       keyframes, samples = simulate(K, N, gravity, rng)
+       true_poses = [world_from_rig(R, p) for R, _, p in keyframes]
+       true_points, observations, pairs = landmarks_and_observations(true_poses, rng)
+       L = len(true_points)
+
+       # --- States: perturbed poses and points, zero velocities and biases ---
+       init_poses = []
+       for k, X in enumerate(true_poses):
+           Xi = X.copy()
+           if k > 0:  # keyframe 0 is fixed (gauge)
+               Xi[:3, 3] += rng.normal(0, 0.02, 3)
+           init_poses.append(Xi)
+       pose_buf = wp.array(np.stack(init_poses), dtype=wp.float32)
+       vel_buf = wp.zeros((K, 3), dtype=wp.float32)
+       bias_buf = wp.zeros((K, 6), dtype=wp.float32)
+       point_buf = wp.array(true_points + rng.normal(0, 0.05, true_points.shape), dtype=wp.float32)
+
+       fixed = wp.array([0], dtype=wp.int32)
+       poses = pycunls.SE3StateBatch(pose_buf, K, fixed, 1)
+       poses.set_num_active_states(K, 1)
+       vels = pycunls.VectorStateBatch3(vel_buf, K)
+       vels.set_num_active_states(K)
+       biases = pycunls.VectorStateBatch6(bias_buf, K)
+       biases.set_num_active_states(K)
+       points = pycunls.VectorStateBatch3(point_buf, L)
+       points.set_num_active_states(L)
+
+       # --- IMU factors: samples of all keyframe pairs back to back, CSR offsets ---
+       imu_samples = wp.array(samples, dtype=wp.float32)  # (num_samples, 7)
+       offsets = wp.array(np.arange(K) * N, dtype=wp.int32)  # K - 1 pairs + 1
+       imu = pycunls.ImuFactorBatch(imu_samples, offsets, len(samples), params, K - 1)
+       imu.set_num_active_factors(K - 1)
+       imu_ptrs = []
+       for k in range(K - 1):
+           for j in (k, k + 1):  # X_a, v_a, b_a, X_b, v_b, b_b
+               imu_ptrs += [poses.state_device_ptr(j), vels.state_device_ptr(j),
+                            biases.state_device_ptr(j)]
+
+       # --- Reprojections (normalized image coordinates, sigma = 1e-3) on the same poses ---
+       obs_buf = wp.array(observations, dtype=wp.float32)
+       reproj = pycunls.WeightedFactorBatch(
+           pycunls.ReprojectionFactorBatch(obs_buf, len(pairs)), 1e3)
+       reproj.set_num_active_factors(len(pairs))
+       reproj_ptrs = []
+       for k, i in pairs:
+           reproj_ptrs += [poses.state_device_ptr(k), points.state_device_ptr(i)]
+
+       problem = pycunls.Problem()
+       for s in (poses, vels, biases, points):
+           problem.add_state_batch(s)
+       problem.add_factor_batch(imu, imu_ptrs)
+       problem.add_factor_batch(reproj, reproj_ptrs)
+
+       # The landmarks are eliminated with a Schur complement: each iteration
+       # factors only the reduced system of the keyframe states (pose, velocity and
+       # bias, 15 unknowns per keyframe; banded along the trajectory) with
+       # BlockSparseCholesky and recovers every landmark from it.
+       problem.set_eliminated_state_batches([points])
+       options = pycunls.LevenbergMarquardtMinimizerOptions()
+       options.base_options.max_num_iterations = 30
+       options.base_options.linear_system = pycunls.LinearSystemType.SchurComplement
+       stream = pycunls.CudaStream()
+       wp.synchronize_stream(wp.get_stream())  # uploads ran on Warp's stream: finish them first
+       summary = pycunls.LevenbergMarquardtMinimizer(options).minimize(stream, problem)
 
 The IMU factor in C++, with the states and buffers allocated as for any
 problem:
