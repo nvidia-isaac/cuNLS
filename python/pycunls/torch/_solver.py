@@ -37,6 +37,7 @@ from .. import _pycunls_core as _core
 from ..builder import make_solver
 from ._evaluation import Linearizer
 from ._gradients import GradientMap
+from ._kinds import Articulation
 from ._problem import Problem, States, device_ints
 from ._structure import Structure, _device_view
 
@@ -143,13 +144,18 @@ class Solver(torch.nn.Module):
     seen before costs only its solve.
 
     With ``iterations`` (a fixed budget, nothing read back) a training step whose structures
-    are set up can be captured in a CUDA graph.
+    are set up can be captured in a CUDA graph, except problems with constraints
+    (``add_constraint``: their solve reads its status back; bounds alone are fine).
+
+    The backward pass evaluates the factors again: change a factor (its mode, a number or
+    another attribute) after ``backward()``, not between the solve and it (an error).
 
     Args:
         method: ``"lm"`` (Levenberg-Marquardt, default) or ``"gn"`` (Gauss-Newton). Problems
             with bounds or constraints are solved by the augmented Lagrangian around
             Levenberg-Marquardt (also ``"al"``).
-        iterations: A fixed iteration budget (real time: no read-back, capturable). None:
+        iterations: A fixed iteration budget (real time: no read-back; capturable
+            without constraints). None:
             iterate to convergence: by default at most 100 iterations, cost and squared-step
             tolerances 1e-10, relative reduction 1e-8 (tighter than a plain solve's: gradients
             are those of a stationary point); override them in ``options``.
@@ -226,7 +232,13 @@ class Solver(torch.nn.Module):
         engine.bounds = problem.bounds()      # loaded with the values (not differentiated)
         params = [p for m in engine.structure.modules() for p in m.parameters()
                   if p.requires_grad]
-        flats = _solve_op(engine.id, problem.values(), params)
+        values = problem.values()
+        if torch.is_grad_enabled() and any(
+                isinstance(b.kind, Articulation) and b.has_constants and v.requires_grad
+                for b, v in zip(engine.structure.states, values)):
+            # Raises, now and not in backward(), if a factor reads them.
+            self._gradients.plan(engine.structure, [v.requires_grad for v in values])
+        flats = _solve_op(engine.id, values, params)
         return Solution(problem, flats)
 
     def extra_repr(self) -> str:
@@ -323,6 +335,9 @@ class _Engine:
         #: The solve whose states and data the buffers hold (backward checks it); 0: none, e.g.
         #: after a solve that raised.
         self.token = 0
+        #: Whether a solve was captured in a CUDA graph: a replay writes the buffers without
+        #: Python, so the token does not tell.
+        self.captured = False
         self._initialized = False
         self.id = id(self)
         _ENGINES[self.id] = self
@@ -336,6 +351,7 @@ class _Engine:
         core = self.structure.core
         self.structure.check_modules()        # recorded evaluations of changed modules go
         self.token = 0                        # until this solve completes
+        self.captured |= torch.cuda.is_current_stream_capturing()
         with self.stream.joined():
             self.structure.load(values, self.stream.core, self.bounds)
             if not self._initialized:
@@ -445,6 +461,8 @@ def _setup_context(ctx, inputs, output):
     ctx.constraint_state = (ctx.engine.structure.constraint_state()
                             if ctx.engine.structure.constrained else [])
     ctx.reasons = ctx.engine.termination_reasons()
+    ctx.captured = torch.cuda.is_current_stream_capturing()
+    ctx.modules = ctx.engine.structure.module_states()
     ctx.wanted = "".join("1" if v.requires_grad else "0" for v in values)
     ctx.num_values, ctx.num_solution = len(values), len(output)
     ctx.save_for_backward(*values, *output, *params)
@@ -452,6 +470,14 @@ def _setup_context(ctx, inputs, output):
 
 def _backward(ctx, grads):
     engine = ctx.engine
+    changed = {type(b.module).__name__ for b, then, now in zip(
+        engine.structure.factors, ctx.modules, engine.structure.module_states()) if then != now}
+    if changed:
+        raise RuntimeError(
+            f"pycunls.torch: the factors {sorted(changed)} changed between the solve and its "
+            "backward pass, which evaluates them again (got another train / eval mode, tensor, "
+            "number or string attribute, expected those of the solve). Fix: call backward() "
+            "before changing a factor, or use one factor object per setting.")
     grads = [g if g is not None else torch.zeros(shape, dtype=torch.float32,
                                                  device=engine.structure.device)
              for g, shape in zip(grads, engine.solution_shapes)]
@@ -459,7 +485,10 @@ def _backward(ctx, grads):
     values = saved[:ctx.num_values]
     solution = saved[ctx.num_values:ctx.num_values + ctx.num_solution]
     params = saved[ctx.num_values + ctx.num_solution:]
-    if engine.token != ctx.token:          # another solve of this structure ran since: restore
+    # Restore if another solve of this structure ran since, or may have in the replay of a graph
+    # (not when this solve and its backward pass are captured together).
+    together = ctx.captured and torch.cuda.is_current_stream_capturing()
+    if engine.token != ctx.token or (engine.captured and not together):
         engine.restore([v.detach() for v in values], solution, ctx.bounds, ctx.constraint_state,
                        ctx.reasons, ctx.token)
     out = _solve_backward_op(engine.id, ctx.wanted, grads, params)

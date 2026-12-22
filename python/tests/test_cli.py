@@ -110,7 +110,7 @@ def test_doctor_rejects_a_nan_solution_from_torch(monkeypatch):
     import pycunls.torch as pt
     monkeypatch.setattr(pt.SE3, "minus", lambda self, other: torch.full((1, 6), float("nan")))
     (check,) = [r for r in doctor()[1] if r["check"] == "torch"]
-    assert not check["ok"], check
+    assert not check["ok"] and "did not reach the target" in check["detail"], check
 
 
 def test_doctor_reports_missing_warp(tmp_path):

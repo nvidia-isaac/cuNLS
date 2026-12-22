@@ -64,7 +64,10 @@ CI runs the same four commands, parameterized by `CUDA_VERSION` / `UBUNTU_VERSIO
 7. No automatic backend switching: the linear solver is an explicit choice.
 8. Nothing in this repository includes PyTorch headers or links libtorch: `pycunls.torch` is pure
    Python on torch's public API, so one wheel serves every torch release (no torch x CUDA build
-   matrix). Manifolds are defined in C++ only.
+   matrix). One exception uses torch's private API: `_compile_options` in
+   `python/pycunls/torch/_evaluation.py` works around an Inductor bug before 2.14 (tested on every
+   release from 2.9; remove it when the oldest supported one is 2.14). Manifolds are defined in
+   C++ only.
 9. Docs stay consistent: `python/tests/test_docs_consistency.py` checks paths and `pycunls.X`
    names in docs and `AGENTS.md`; the Sphinx build has no warnings; `llms.txt` is generated.
 10. Agent-facing doc or API changes must not lower the pass rate of `scripts/run_agent_eval.sh`

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -300,9 +301,11 @@ SolutionGradient::SolutionGradient(Minimizer &minimizer, const SolutionGradientO
         "GaussNewtonMinimizer, LevenbergMarquardtMinimizer or AugmentedLagrangianMinimizer). "
         "Fix: solve with one of those to differentiate the solution.");
   }
-  if (!(options.damping >= 0.f)) {
-    throw std::invalid_argument("SolutionGradient: damping must be >= 0 (got " +
-                                std::to_string(options.damping) + "). Fix: pass 0 or more.");
+  if (!std::isfinite(options.damping) || options.damping < 0.f) {
+    throw std::invalid_argument("SolutionGradient: invalid damping (got " +
+                                std::to_string(options.damping) +
+                                ", expected a finite value >= 0). Fix: pass 0, or a small "
+                                "positive value for a singular system.");
   }
 }
 

@@ -527,6 +527,14 @@ TEST(Backward, RealTimeStatusIsNotDetermined) {
   EXPECT_TRUE(back.num_problems_by_status.empty());
 }
 
+TEST(Backward, RejectsNegativeAndNonFiniteDamping) {
+  LevenbergMarquardtMinimizer lm;
+  for (const float damping : {-1.f, INFINITY, NAN}) {
+    SCOPED_TRACE(damping);
+    EXPECT_THROW(SolutionGradient(lm, {damping}), std::invalid_argument);
+  }
+}
+
 TEST(Backward, RejectsAMinimizerWithoutABackwardPass) {
   SequentialQuadraticMinimizer sqp;
   try {

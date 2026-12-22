@@ -1097,7 +1097,91 @@ def test_a_failed_solve_keeps_the_gradient_of_the_last_one():
                                atol=1e-4, rtol=0)
 
 
+class Gain(pt.Factor):
+    """gain x² - target: x* = sqrt(target / gain), dx*/dtarget = 1 / (2 gain x*)."""
+    gain = 1.0
+
+    def residual(self, x: pt.Vector(2), target: pt.Data(2)):
+        return self.gain * x * x - target
+
+
+def gain_solve(solver, factor, target):
+    p = pt.Problem()
+    x = p.add_state(pt.Vector(2), 1, init=1.5)
+    p.add_factor(factor, x, target=target)
+    return solver(p)[x]
+
+
+@pytest.mark.parametrize("solve_again", [False, True])
+@pytest.mark.parametrize("change", [lambda f: setattr(f, "gain", 4.0), lambda f: f.eval()])
+def test_backward_rejects_a_factor_changed_since_the_solve(change, solve_again):
+    factor, solver = Gain(), pt.Solver(**CONVERGED)
+    target = torch.tensor([[4.0, 9.0]], device="cuda", requires_grad=True)
+    x = gain_solve(solver, factor, target)
+    change(factor)
+    if solve_again:
+        gain_solve(solver, factor, target.detach())
+    with pytest.raises(RuntimeError, match="'Gain'.*changed between the solve.*Fix:"):
+        x.sum().backward()
+    factor.gain = 1.0                                      # as it was solved: the exact gradient
+    factor.train()
+    x = gain_solve(solver, factor, target)
+    x.sum().backward()
+    torch.testing.assert_close(target.grad, 0.5 / x.detach(), atol=1e-4, rtol=0)
+
+
+def test_a_graph_replayed_before_backward_does_not_change_the_gradient():
+    factor, solver = Gain(), pt.Solver(iterations=30)
+    other = torch.tensor([[100.0, 400.0]], device="cuda", requires_grad=True)
+
+    def step():
+        other.grad.zero_()
+        gain_solve(solver, factor, other).sum().backward()
+
+    other.grad = torch.zeros_like(other)
+    for _ in range(3):
+        step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    target = torch.tensor([[4.0, 9.0]], device="cuda", requires_grad=True)
+    x = gain_solve(solver, factor, target)
+    graph.replay()
+    x.sum().backward()
+    assert solver.num_structures == 1
+    torch.testing.assert_close(target.grad, 0.5 / x.detach(), atol=1e-4, rtol=0)
+    graph.replay()                                         # the captured step still works
+    torch.testing.assert_close(other.grad, 0.5 / other.detach().sqrt(), atol=1e-4, rtol=0)
+
+
+def test_constraints_cannot_be_captured_bounds_can():
+    def step(solver, constrained):
+        p = pt.Problem()
+        x = p.add_state(pt.Vector(2), 1, bounds=(-0.5, 0.5))
+        p.add_factor(PRIOR, x, target=torch.ones(1, 2, device="cuda"))
+        if constrained:
+            p.add_constraint(PRIOR, x, target=torch.zeros(1, 2, device="cuda"))
+        return solver(p)[x]
+
+    for constrained in (False, True):
+        solver, graph = pt.Solver(iterations=5), torch.cuda.CUDAGraph()
+        for _ in range(3):
+            step(solver, constrained)
+        if constrained:
+            with pytest.raises(ValueError, match="captured.*constraint batches.*Fix:"):
+                with torch.cuda.graph(graph):
+                    step(solver, constrained)
+        else:
+            with torch.cuda.graph(graph):
+                out = step(solver, constrained)
+            graph.replay()
+            torch.testing.assert_close(out, torch.full((1, 2), 0.5, device="cuda"), atol=1e-3,
+                                       rtol=0)
+
+
 class Attributes(pt.Factor):
+    shift = 0.0
+
     def __init__(self):
         super().__init__()
         self.register_buffer("W", torch.tensor([[1.0, 2.0], [0.0, 1.0]]))
@@ -1105,10 +1189,10 @@ class Attributes(pt.Factor):
         self.offset = torch.zeros(2, device="cuda")        # a plain attribute, not a buffer
 
     def residual(self, x: pt.Vector(2), target: pt.Data(2)):
-        return x - self._gain * (target @ self.W) - self.offset
+        return x - self._gain * (target @ self.W) - self.offset - self.shift
 
 
-def test_recorded_evaluations_follow_layouts_private_and_tensor_attributes():
+def test_recorded_evaluations_follow_layouts_private_tensor_and_class_attributes(monkeypatch):
     factor, solver = Attributes().cuda(), pt.Solver(**CONVERGED)
 
     def check(*expected):
@@ -1123,6 +1207,8 @@ def test_recorded_evaluations_follow_layouts_private_and_tensor_attributes():
     check(6.0, 2.0)
     factor.offset = torch.full((2,), 10.0, device="cuda")
     check(16.0, 12.0)
+    monkeypatch.setattr(Attributes, "shift", 1.0)          # of the class
+    check(17.0, 13.0)
     assert solver.num_structures == 1
 
 
@@ -1197,6 +1283,33 @@ def test_an_articulation_without_dofs_is_rejected():
         joint_axis=[])
     with pytest.raises(ValueError, match="no degrees of freedom.*Fix:"):
         pt.Articulation(topology)
+
+
+def test_gradients_of_fixed_articulation_values_are_rejected_at_the_solve():
+    identity = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    topology = pycunls.ArticulationTopology(
+        joint_type=[pycunls.ArticulationJointType.Revolute.value], joint_parent=[-1],
+        joint_child=[0], joint_X_p=[identity], joint_X_c=[identity], joint_q_start=[0, 1],
+        joint_qd_start=[0, 1], joint_axis=[[0.0, 0.0, 1.0]])
+
+    class Difference(pt.Factor):
+        def residual(self, a: pt.Articulation, b: pt.Articulation):
+            return b.joint_q - a.joint_q - 0.25
+
+    difference, solver = Difference(), pt.Solver(**CONVERGED)
+
+    def solve(init):
+        p = pt.Problem()
+        q = p.add_state(pt.Articulation(topology, limits=False), 2, init=init, fixed=0)
+        p.add_factor(difference, q[0], q[1])
+        return solver(p)[q]
+
+    init = torch.tensor([[0.5], [0.0]], device="cuda", requires_grad=True)
+    with pytest.raises(NotImplementedError, match="no gradient.*Fix:"):
+        solve(init)
+    expected = torch.tensor([[0.5], [0.75]], device="cuda")
+    for out in (solve(init.detach()), torch.no_grad()(solve)(init)):
+        torch.testing.assert_close(out.joint_q, expected, atol=1e-4, rtol=0)
 
 
 def test_gradient_views_are_not_larger_than_their_buffers():

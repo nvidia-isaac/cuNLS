@@ -273,7 +273,8 @@ Problems and solutions
   ``"soft_l1"``, ``"tukey"`` or a ``pycunls`` loss batch), ``add_constraint`` adds equality or inequality
   constraints and ``bounds=`` box bounds (solved by the augmented Lagrangian).
 - ``pt.Solver`` options: ``method`` (``"lm"``, ``"gn"``), ``iterations`` (a
-  fixed budget: nothing read back, capturable in a CUDA graph),
+  fixed budget: nothing read back, capturable in a CUDA graph unless the problem
+  has constraints; bounds alone are fine),
   ``linear_solver`` (e.g. ``"BlockTridiagonal"`` for trajectories),
   ``backward_damping``, and any minimizer option by name. Each problem
   structure is set up once: create factors once (as submodules), not per call.
@@ -330,6 +331,12 @@ subproblem converged. With a fixed budget (``iterations``) nothing is read back
 and its status is ``NotDetermined``: convergence was not checked. An instance
 whose system is singular gets zero gradients and does not affect the others
 (the dense linear solvers factor all instances as one and fail together).
+
+The backward pass evaluates the factors again, so a factor that changed since
+the solve (train / eval mode, a replaced tensor, a number or string attribute)
+raises: call ``backward()`` first, or use one factor object per setting. The
+values of fixed ``pt.Articulation`` states have no gradient: a solve whose
+factors read them raises if they require one.
 
 Group-valued inputs get the gradient of their matrices. To learn a pose,
 predict a tangent vector and build the value with ``exp``:

@@ -138,6 +138,11 @@ class Structure:
                     block.evaluated.reset()
                 block.guard = guard
 
+    def module_states(self) -> List[tuple]:
+        """What the evaluation of each factor block depends on besides tensor contents, now: the
+        backward pass compares it with the solve's."""
+        return [_module_guard(block.module) for block in self.factors]
+
     def constraint_state(self) -> List[torch.Tensor]:
         """Copies of the constraint sets' multipliers and penalties (the backward pass of a
         constrained solve linearizes with them)."""
@@ -314,10 +319,15 @@ _MODULE_ATTRIBUTES = frozenset(vars(torch.nn.Module()))
 def _module_guard(module: torch.nn.Module) -> tuple:
     """What a recorded evaluation of ``module`` depends on besides tensor contents: per
     submodule its mode, the storage and layout of its tensors (parameters, buffers, attributes),
-    and its number and string attributes (private ones too, except torch.nn.Module's own)."""
+    and its number and string attributes, of the instance or its class (private ones too, except
+    torch.nn.Module's own)."""
     out = []
     for m in module.modules():
-        attributes = {k: v for k, v in vars(m).items() if k not in _MODULE_ATTRIBUTES}
+        attributes: Dict[str, Any] = {}
+        for cls in reversed(type(m).__mro__):         # the defaults the instance does not set
+            if cls not in (object, torch.nn.Module):
+                attributes.update(vars(cls))
+        attributes.update((k, v) for k, v in vars(m).items() if k not in _MODULE_ATTRIBUTES)
         tensors = tuple((n, t.data_ptr(), t.dtype, tuple(t.shape), t.stride())
                         for d in (m._parameters, m._buffers, attributes)
                         for n, t in d.items() if isinstance(t, torch.Tensor))

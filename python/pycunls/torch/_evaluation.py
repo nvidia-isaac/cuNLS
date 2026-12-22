@@ -58,7 +58,8 @@ def _compile_options() -> Optional[dict]:
     Inductor bug. A JVP makes zero tangents without storage (``_efficientzerotensor``), and
     Inductor may reuse one as the output buffer of a later kernel, which then writes to a null
     pointer (an illegal memory access on the GPU). The pass allocates these zeros. It applies to
-    the functions compiled here only, not to the user's."""
+    the functions compiled here only, not to the user's. The one use of PyTorch's private API
+    (AGENTS.md, rule 8): remove it when the oldest supported release is 2.14."""
     if torch.__version__ >= (2, 14):
         return None
     from torch._inductor.custom_graph_pass import CustomGraphPass   # slow import
