@@ -132,6 +132,20 @@ struct AugmentedLagrangianMinimizerOptions : LevenbergMarquardtMinimizerOptions 
   size_t max_bound_refinements = 3;
 };
 
+class AugmentedLagrangianMinimizer;
+
+namespace internal {
+/**
+ * @brief LinearizeAtSolution of the minimizer's inner solver, with its active
+ * bounds held (zero sensitivity at a bound): what SolutionGradient
+ * differentiates for an AugmentedLagrangianMinimizer (internal). Constraint
+ * batches stay in the system as their augmented-Lagrangian rows, with the
+ * multipliers and penalties of the last solve.
+ */
+SolutionLinearization LinearizeAtSolution(AugmentedLagrangianMinimizer &minimizer,
+                                          cudaStream_t stream, const Problem &problem);
+}  // namespace internal
+
 /**
  * @brief Solves problems with constraint factor batches
  * (ConstraintFactorBatchBase: ConstraintFactorBatch, BoundFactorBatch) or
@@ -285,6 +299,9 @@ class AugmentedLagrangianMinimizer : public Minimizer {
   bool HoldActiveBounds(cudaStream_t stream, const MinimizerState &state,
                         SystemModifications &modifications, dvector<float> &rhs,
                         const dvector<float> *step);
+
+  friend internal::SolutionLinearization internal::LinearizeAtSolution(
+      AugmentedLagrangianMinimizer &minimizer, cudaStream_t stream, const Problem &problem);
 
   // Implementation state; the behaviour lives in augmented_lagrangian_minimizer.cu.
   LevenbergMarquardtMinimizer minimizer_;  ///< The inner solver, built from the options.

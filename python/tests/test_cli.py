@@ -23,6 +23,8 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
 import pycunls
 from pycunls.__main__ import doctor, main
 
@@ -101,6 +103,14 @@ def test_doctor_reports_a_missing_native_module(tmp_path):
     assert described.returncode == 0 and "T_right^-1" in described.stdout
     plain = _run(["-c", "import pycunls"], [broken], tmp_path)
     assert plain.returncode != 0 and "_pycunls_core" in plain.stderr
+
+
+def test_doctor_rejects_a_nan_solution_from_torch(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import pycunls.torch as pt
+    monkeypatch.setattr(pt.SE3, "minus", lambda self, other: torch.full((1, 6), float("nan")))
+    (check,) = [r for r in doctor()[1] if r["check"] == "torch"]
+    assert not check["ok"] and "did not reach the target" in check["detail"], check
 
 
 def test_doctor_reports_missing_warp(tmp_path):

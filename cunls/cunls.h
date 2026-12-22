@@ -87,6 +87,7 @@
 #include "cunls/factor/se3_joint_axis_factor_batch.h"
 #include "cunls/factor/symmetric_point_to_plane_factor_batch.h"
 #include "cunls/factor/weighted_factor_batch.h"
+#include "cunls/minimizer/backward/solution_gradient.h"
 #include "cunls/minimizer/constrained/augmented_lagrangian_minimizer.h"
 #include "cunls/minimizer/constrained/sequential_quadratic_minimizer.h"
 #include "cunls/minimizer/minimizer.h"

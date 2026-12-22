@@ -254,6 +254,7 @@ if(BUILD_TESTING)
     tests/lie_map_accuracy_test.cpp
     tests/problem_partition_test.cpp
     tests/augmented_lagrangian_minimizer_test.cpp
+    tests/backward_test.cpp
     tests/projected_bounds_test.cpp
     tests/structure_reuse_test.cpp
     tests/block_tridiagonal_solver_test.cpp

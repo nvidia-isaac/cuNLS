@@ -16,6 +16,7 @@
 """The self-contained Python examples run (the ones that need datasets or a viewer are left out),
 so the examples the docs point to cannot rot."""
 
+import importlib.util
 import os
 import pathlib
 import subprocess
@@ -40,6 +41,8 @@ CASES = {
     "robot_custom_objective.py": [],
     "constrained_ik.py": [],
 }
+if importlib.util.find_spec("torch") is not None:   # the PyTorch layer's examples (optional extra)
+    CASES["torch_factors.py"] = []
 
 
 @pytest.mark.parametrize("script", sorted(CASES))

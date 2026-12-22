@@ -130,6 +130,28 @@ def doctor() -> Tuple[bool, List[dict]]:
                     needs=(gpu, module))
     results.append(solved)
     results.append(_check("fit", fit, "check the solve result above", needs=(solved,)))
+    def torch_layer():
+        import torch
+        import pycunls.torch as pt
+
+        class Prior(pt.Factor):
+            def residual(self, x: pt.SE3, target: pt.Data(pt.SE3)):
+                return x.minus(target)
+
+        target = pt.SE3.exp(rotation=torch.tensor([0.1, 0.2, 0.3], device="cuda"),
+                            translation=torch.tensor([1.0, 2.0, 3.0], device="cuda"))
+        p = pt.Problem()
+        x = p.add_state(pt.SE3, 1)
+        p.add_factor(Prior(), x, target=target)
+        sol = pt.Solver(compile=False)(p)[x]
+        if not float(sol.minus(target).abs().max()) <= 1e-4:    # (true for NaN)
+            raise RuntimeError("the solve did not reach the target")
+        return f"torch {torch.__version__} (CUDA {torch.version.cuda})"
+
+    results.append(_check("torch", torch_layer, "optional (pycunls.torch only): pip install torch "
+                          "--index-url https://download.pytorch.org/whl/cu130, then "
+                          "pip install \"pycunls-cu13[torch]\"", required=False,
+                          needs=(gpu, module)))
     results.append(_check("cudss", cudss, "optional (SparseLinearSolverType.cuDSS only): pip "
                           "install nvidia-cudss-cu13==0.8.*, or put a cuDSS 0.8 libcudss.so "
                           "on LD_LIBRARY_PATH", required=False,

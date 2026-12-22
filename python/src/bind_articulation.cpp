@@ -196,6 +196,28 @@ void bind_articulation(nb::module_ &m) {
                    "Lower limit per DOF (-inf: unbounded).")
       .def_prop_ro("upper_limits", &cunls::ArticulationTopology::UpperLimits,
                    "Upper limit per DOF (+inf: unbounded).")
+      .def_prop_ro("joint_types", &cunls::ArticulationTopology::JointTypes,
+                   "ArticulationJointType value of each joint, in the description's order.")
+      .def_prop_ro("joint_q_start", &cunls::ArticulationTopology::JointQStart,
+                   "First coordinate (joint_q) of each joint, then coord_count.")
+      .def_prop_ro("joint_qd_start", &cunls::ArticulationTopology::JointQdStart,
+                   "First DOF (tangent) of each joint, then dof_count.")
+      .def(
+          "ancestor_dofs",
+          [](const cunls::ArticulationTopology &self) {
+            const int links = self.LinkCount(), dofs = self.DofCount();
+            auto *out = new bool[size_t(links) * dofs];
+            for (int l = 0; l < links; ++l) {
+              for (int d = 0; d < dofs; ++d) out[size_t(l) * dofs + d] = self.MovesLink(d, l);
+            }
+            nb::capsule owner(out, [](void *p) noexcept { delete[] static_cast<bool *>(p); });
+            const size_t shape[2] = {size_t(links), size_t(dofs)};
+            return nb::ndarray<nb::numpy, bool, nb::ndim<2>>(out, 2, shape, owner);
+          },
+          "A link_count x dof_count numpy bool array: entry (l, j) is whether DOF j moves link "
+          "l (j belongs to a joint on the path from the root to l). The world velocity of link "
+          "l's frame along a tangent step d is the sum of the motion columns of these DOFs "
+          "times d.")
       .def("link_pose_offset", &cunls::ArticulationTopology::LinkPoseOffset, nb::arg("link"),
            "Offset of a link's world pose (row-major 3x4 [R | p], 12 floats) in an instance's "
            "storage.")
@@ -233,6 +255,23 @@ void bind_articulation(nb::module_ &m) {
               nb::arg("apply_joint_limits") = true, nb::keep_alive<1, 2>(), nb::keep_alive<1, 4>())
           .def_prop_ro("topology", &cunls::ArticulationStateBatch::Topology,
                        nb::rv_policy::reference_internal, "The kinematic tree of every instance.")
+          .def_prop_ro(
+              "storage",
+              [](cunls::ArticulationStateBatch &self) {
+                float *data = self.StateDevicePtr(0);
+                cudaPointerAttributes attributes{};
+                THROW_ON_CUDA_ERROR(cudaPointerGetAttributes(&attributes, data));
+                const size_t shape[2] = {self.Capacity(),
+                                         static_cast<size_t>(self.Topology().AmbientSize())};
+                return nb::ndarray<float, nb::ndim<2>, nb::device::cuda, nb::c_contig>(
+                    data, 2, shape, nb::find(&self), nullptr, nb::dtype<float>(),
+                    nb::device::cuda::value, attributes.device);
+              },
+              "The owned storage as a zero-copy CUDA array (DLPack) of capacity x "
+              "topology.ambient_size floats: per instance joint_q, the link poses (12 floats "
+              "each, row-major 3x4 world_from_link, at topology.link_pose_offset) and the DOF "
+              "motion columns (6 floats, at topology.dof_column_offset). Read it after a solve; "
+              "write coordinates with set_joint_q (it refreshes the cache).")
           .def(
               "set_joint_q",
               [](cunls::ArticulationStateBatch &self, nb::handle joint_q, size_t num_states,

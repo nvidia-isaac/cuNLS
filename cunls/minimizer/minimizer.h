@@ -470,6 +470,16 @@ namespace internal {
 class UnconstrainedMinimizer;
 
 /**
+ * @brief Removes unknowns from a linear system (InnerSolve::restrict_system):
+ * declares the mask that holds them (SystemModifications::mask) and zeroes
+ * their right-hand side entries. Called with `step` null before a solve; after
+ * a solve with the solved `step`, returning true asks for another solve.
+ */
+using SystemRestriction = std::function<bool(cudaStream_t stream, const MinimizerState &state,
+                                             SystemModifications &modifications,
+                                             dvector<float> &rhs, const dvector<float> *step)>;
+
+/**
  * @brief Settings of one inner solve of AugmentedLagrangianMinimizer (internal).
  *
  * Minimizer::Minimize() runs with the values of MinimizerOptions and no
@@ -499,10 +509,7 @@ struct InnerSolve {
   /// each solve with the solved `step`: returning true asks for another solve
   /// (it removed more unknowns), false keeps the step. `state` holds the
   /// current states. Empty: nothing is removed.
-  std::function<bool(cudaStream_t stream, const MinimizerState &state,
-                     SystemModifications &modifications, dvector<float> &rhs,
-                     const dvector<float> *step)>
-      restrict_system;
+  SystemRestriction restrict_system;
   /// Device array of Problem::NumProblems() ints, written: nonzero where a
   /// subproblem stopped at an iteration cap (max_num_iterations, or its own
   /// problem_iteration_cap) instead of converging.
@@ -523,6 +530,48 @@ struct InnerSolve {
 /** @brief Minimize() with the settings of `inner` (AugmentedLagrangianMinimizer, tests). */
 MinimizerSummary InnerMinimize(UnconstrainedMinimizer &minimizer, cudaStream_t stream,
                                Problem &problem, const InnerSolve &inner);
+
+/**
+ * @brief A minimizer's linear system built at the solution of its last solve
+ * (internal): what SolutionGradient differentiates. Pointers into the
+ * minimizer, valid until its next call.
+ */
+struct SolutionLinearization {
+  /// No free states: nothing to differentiate (the other fields are unset).
+  bool no_free_states = false;
+  /// MinimizerOptions::real_time: nothing may be read back.
+  bool real_time = false;
+  /// H at the solution (assembled, not factored).
+  LinearSystem *system = nullptr;
+  /// Its modifications: the column scale and the caller's mask (no damping).
+  SystemModifications *modifications = nullptr;
+  /// Scratch of the system's size (a right-hand side), overwritten.
+  dvector<float> *rhs = nullptr;
+  /// Scratch of the system's size (a solution), overwritten.
+  dvector<float> *step = nullptr;
+  /// The system's per-factor Jacobian blocks (loss-corrected), residual batches concatenated,
+  /// each in the order of JacobianLayout::evaluation_order.
+  const float *jacobians = nullptr;
+  /// The solution: the minimizer's copies of the states (their state pointers address them).
+  const MinimizerState *state = nullptr;
+  /// The subproblems of the system's rows.
+  ProblemPartition *partition = nullptr;
+  /// [p]: the TerminationReason of the last solve (the outer one of the augmented Lagrangian).
+  const int *termination = nullptr;
+};
+
+/**
+ * @brief Rebuilds `minimizer`'s linear system at the solution of its last
+ * Minimize(problem) (the problem's states) and applies `restriction` (empty:
+ * none) with the steepest-descent right-hand side, as an iteration would.
+ *
+ * @throws std::invalid_argument if the problem is not the one the minimizer
+ *         solved last (or its sizes changed), or `stream` is being captured
+ *         and the minimizer is not real time.
+ */
+SolutionLinearization LinearizeAtSolution(UnconstrainedMinimizer &minimizer, cudaStream_t stream,
+                                          const Problem &problem,
+                                          const SystemRestriction &restriction);
 
 /**
  * @brief Whether `stream` is being captured into a CUDA graph (also an
@@ -803,6 +852,9 @@ class UnconstrainedMinimizer : public Minimizer {
 
   friend MinimizerSummary InnerMinimize(UnconstrainedMinimizer &minimizer, cudaStream_t stream,
                                         Problem &problem, const internal::InnerSolve &inner);
+  friend SolutionLinearization LinearizeAtSolution(UnconstrainedMinimizer &minimizer,
+                                                   cudaStream_t stream, const Problem &problem,
+                                                   const SystemRestriction &restriction);
 
   // Implementation state; the behaviour lives in minimizer.cu.
   const std::string name_;  ///< The subclass's name, for errors.

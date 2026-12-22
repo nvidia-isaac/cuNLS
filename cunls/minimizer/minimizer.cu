@@ -875,4 +875,44 @@ MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cu
   return done();
 }
 
+internal::SolutionLinearization internal::LinearizeAtSolution(
+    UnconstrainedMinimizer &m, cudaStream_t stream, const Problem &problem,
+    const SystemRestriction &restriction) {
+  if (m.structure_.problem != &problem || StructureSignature(problem) != m.structure_.signature) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the problem is not the one the minimizer solved last, or its "
+        "sizes changed since (got another structure, expected that of the last Minimize call). "
+        "Fix: call Minimize(stream, problem) first, and SolutionGradient::Initialize after a "
+        "change of structure.");
+  }
+  SolutionLinearization at;
+  at.real_time = m.options_.real_time;
+  if (StreamIsCapturing(stream) && !at.real_time) {
+    throw std::invalid_argument(
+        "SolutionGradient::Backward: the stream is being captured into a CUDA graph, but the call "
+        "reads its statuses back (got real_time=false, expected true). Fix: set "
+        "MinimizerOptions::real_time, or call Backward outside the capture.");
+  }
+  if (m.state_ops_.NumReducedStates() == 0) {
+    at.no_free_states = true;
+    return at;
+  }
+  // The solution is the problem's states, as Minimize() left them.
+  MinimizerSystem &system = m.system_;
+  m.current_state_.Recreate(stream, problem);
+  BuildSystem(stream, problem, m.current_state_, m.options_, system, m.scratch_);
+  if (restriction) {
+    restriction(stream, m.current_state_, system.modifications, system.rhs, nullptr);
+  }
+  at.system = system.linear_system.get();
+  at.modifications = &system.modifications;
+  at.rhs = &system.rhs;
+  at.step = &system.step;
+  at.jacobians = system.factor_jacobians.data();
+  at.state = &m.current_state_;
+  at.partition = &m.partition_;
+  at.termination = m.partition_.Termination();
+  return at;
+}
+
 }  // namespace cunls

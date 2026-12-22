@@ -210,7 +210,27 @@ void bind_factor(nb::module_ &m) {
           "when jacobians_ptr is not 0, jacobians[(t * m + r) * J + c] (J = sum(state_sizes), "
           "derivative with respect to the tangent-space step). All pointers are ints; enqueue "
           "on stream_handle and return True. For one-call model fitting use pycunls.fit; check "
-          "a custom Jacobian with pycunls.check_jacobians.");
+          "a custom Jacobian with pycunls.check_jacobians.")
+      .def(
+          "register_graph",
+          [](PyFactorBatch &self, uintptr_t residuals_ptr, uintptr_t jacobians_ptr,
+             uintptr_t state_pointers_ptr, uintptr_t factor_ids_ptr, size_t num_items,
+             uintptr_t graph_exec) {
+            self.RegisterGraph(
+                PyFactorBatch::CallKey{residuals_ptr, jacobians_ptr, state_pointers_ptr,
+                                       factor_ids_ptr, num_items},
+                graph_exec);
+          },
+          nb::arg("residuals_ptr"), nb::arg("jacobians_ptr"), nb::arg("state_pointers_ptr"),
+          nb::arg("factor_ids_ptr"), nb::arg("num_items"), nb::arg("graph_exec"),
+          "Record that the evaluation with these arguments (as evaluate() receives them, "
+          "num_items resolved) is the CUDA graph graph_exec (a cudaGraphExec_t handle the caller "
+          "keeps alive): later evaluations with the same arguments launch it on the solver's "
+          "stream without calling Python. Call clear_graphs() before the recorded work changes.")
+      .def("clear_graphs", &PyFactorBatch::ClearGraphs,
+           "Forget every registered graph: the next evaluations call evaluate() again.")
+      .def_prop_ro("num_graph_launches", &PyFactorBatch::NumGraphLaunches,
+                   "Evaluations served by a registered graph (no Python call).");
 
   // --- Reprojection ---
   nb::class_<cunls::ReprojectionFactorBatch, cunls::FactorBatch>(

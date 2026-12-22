@@ -22,6 +22,7 @@
 ```bash
 pip install pycunls-cu13
 python -m pycunls doctor
+pip install "pycunls-cu13[torch]"     # optional: the PyTorch layer (a CUDA 13 build of torch)
 ```
 
 Wheels for x86_64 Linux, Python 3.10-3.14, CUDA 13 (R580+ driver). The C++ library builds with
@@ -50,6 +51,7 @@ than Ceres, GTSAM and g2o.<sup>1</sup>
 
 - **Python (`pycunls`)** works on [NVIDIA Warp](https://github.com/NVIDIA/warp) arrays (or any
   `__cuda_array_interface__` array); custom factors, states and `fit` models are Warp kernels.
+  **PyTorch (`pycunls.torch`)**: a solve as a differentiable layer, factors written in PyTorch.
   **C++ (`cunls`)**: shared or static library, x86_64 and Jetson.
 - **Agent-ready**: problems are checked before solving, every result carries a
   `termination_reason` and a `message` with the fix, and `python -m pycunls guide` prints the
@@ -69,7 +71,8 @@ than Ceres, GTSAM and g2o.<sup>1</sup>
 | **RANSAC** | Hundreds of hypotheses in parallel, any factor and state type (free dimension ≤ 64) |
 | **Robust losses** | Huber, Cauchy, Arctan, SoftL1, Tolerant, Tukey, Scaled |
 | **Linear solvers** | Supernodal block-sparse Cholesky (default, also for the Schur complement), block-sparse PCG, cuDSS, block-tridiagonal, dense LDLT / Cholesky / QR |
-| **Jacobians** | Analytic, Warp autodiff, or finite differences per factor |
+| **Jacobians** | Analytic, Warp autodiff, PyTorch autodiff, or finite differences per factor |
+| **Differentiable** | Gradients of a solution with respect to data, weights, fixed states and factor parameters (implicit differentiation); `pycunls.torch` layers |
 | **Real time** | Fully asynchronous on CUDA streams; fixed buffers re-solved with new data, no reallocation |
 
 ## Quick start
@@ -108,6 +111,36 @@ T = result[poses]       # solved poses
 conventions; `pycunls.catalog()` lists them all. Mistakes such as a missing anchor or a wrong state
 type are reported with the fix before solving: [Troubleshooting](docs/sphinx/troubleshooting.rst).
 
+### Train through a solve (PyTorch)
+
+`pip install "pycunls-cu13[torch]"`. Factors are PyTorch modules on typed manifold values; the
+solution is differentiable, so a solve is a layer of a model:
+
+```python
+import torch, pycunls.torch as pt
+
+class Odometry(pt.Factor):                             # an nn.Module: parameters train through the solve
+    def __init__(self):
+        super().__init__()
+        self.bias = torch.nn.Parameter(torch.zeros(6))  # a learned correction of the measurement
+
+    def residual(self, a: pt.SE3, b: pt.SE3, delta: pt.Data(pt.SE3)):
+        return (delta * a.between(b)).log() - self.bias   # [n, 6]
+
+odometry, solver = Odometry().cuda(), pt.Solver()
+opt = torch.optim.Adam(odometry.parameters(), lr=1e-2)
+for delta, init, truth in batches:                     # pt.SE3 [B, N-1], [B, N], [B, N]
+    p = pt.Problem(batch_size=B)                       # B pose chains, one GPU solve
+    x = p.add_state(pt.SE3, N, init=init, fixed=0)
+    p.add_factor(odometry, x[:-1], x[1:], delta=delta)
+    loss = solver(p)[x].minus(truth).square().mean()   # differentiable (implicit differentiation)
+    opt.zero_grad(); loss.backward(); opt.step()
+```
+
+Values (`pt.SO2` ... `pt.Sim3`, `pt.Vector(n)`, robots) are built from rotations, translations or
+quaternions; gradients reach factor parameters, data, weights and fixed states; Jacobians come
+from PyTorch autodiff. [PyTorch guide](docs/sphinx/pytorch.rst), [factor examples](python/examples/torch_factors.py).
+
 ### RANSAC
 
 Swap the minimizer; the problem stays the same. Sampled factor batches may contain outliers:
@@ -133,7 +166,7 @@ an **active count** that starts at zero (`set_num_active_states` / `set_num_acti
 ## More
 
 - [Python examples](python/examples/README.md) (fitting, pose graphs, bundle adjustment, RANSAC
-  PnP, visual-inertial odometry, batched MPC of a drone fleet, and
+  PnP, visual-inertial odometry, batched MPC of a drone fleet, learning through a solve, and
   [scientific agent harnesses](python/examples/scientific_agents/README.md) such as
   [Stargazer](python/examples/scientific_agents/stargazer/README.md)) and
   [C++ examples](examples/README.md).

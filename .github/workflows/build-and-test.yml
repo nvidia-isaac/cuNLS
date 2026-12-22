@@ -56,6 +56,10 @@ jobs:
       BASE_IMAGE: ${{ matrix.config.base_image }}
       UBUNTU_PORTS_MIRROR: ${{ matrix.config.ports_mirror }}
       WARP_REQUIREMENT: ${{ matrix.config.warp }}
+      # pycunls.torch: a cell with "torch" pins the release (e.g. the oldest supported,
+      # "torch==2.9.*"); "no_torch": true tests without PyTorch.
+      TORCH_REQUIREMENT: ${{ matrix.config.torch }}
+      WITH_TORCH: ${{ matrix.config.no_torch && '0' || '1' }}
 
     steps:
       - name: Verify GPU

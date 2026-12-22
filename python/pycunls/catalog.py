@@ -157,13 +157,16 @@ def _build() -> Dict[str, Union[StateInfo, FactorInfo]]:
     lie_label = {"SE3": "SE(3)", "SE2": "SE(2)", "SO3": "SO(3)", "SO2": "SO(2)",
                  "Similarity2": "Sim(2)", "Similarity3": "Sim(3)", "SL4": "SL(4)"}
     for group, (cls, amb, tan, layout, _order) in _POSE.items():
+        # The SO(3) kernel composes the other way round (so3_between_factor_batch.cu).
+        residual, delta = (("Log(T_left^-1 * T_right * Delta)", "Delta = T_right^-1 * T_left")
+                           if group == "SO3" else
+                           ("Log(Delta * T_left^-1 * T_right)", "Delta = T_right^-1 * T_left"))
         entries.append(FactorInfo(
-            f"{group}BetweenFactorBatch", [cls, cls], tan,
-            "Log(Delta * T_left^-1 * T_right)",
+            f"{group}BetweenFactorBatch", [cls, cls], tan, residual,
             {"deltas": f"Delta per factor: {layout}"}, True,
             f"Relative {lie_label[group]} measurement between two states (odometry, loop "
             "closures, pose graphs).",
-            "Delta = T_right^-1 * T_left (the inverse of the usual T_left^-1 * T_right). "
+            f"{delta} (the inverse of the usual T_left^-1 * T_right). "
             "Connect [left, right] per factor. Fix one state (constant id) or add a prior."))
         entries.append(FactorInfo(
             f"{group}PriorFactorBatch", [cls], tan, "Log(T_target^-1 * T)",
