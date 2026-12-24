@@ -294,11 +294,15 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
 
 We compare published CPU baselines from [Table 1](https://arxiv.org/html/2510.19970#S4.T1) of
 Secchin et al. ([arXiv:2510.19970](https://arxiv.org/abs/2510.19970)) (`MDjeep` and `MDGP.jl`
-[Algorithm 3](https://arxiv.org/html/2510.19970#S3.SS2.SSS3)) against our deterministic `cuNLS`
-coupled homotopy (`--mode fixed-workflow`) and agents running on the `cuNLS-MDGP` harness:
-zero-shot `NVIDIA-Nemotron-3-Nano-30B-A3B-FP8`, LoRA-adapted local `Nemotron-3-Nano` (detailed in
-[Section 5](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)), and
-`Nemotron-3.5-Super-VL` used as a reference teacher:
+[Algorithm 3](https://arxiv.org/html/2510.19970#S3.SS2.SSS3)) against two ways of driving `cuNLS`:
+1. **Deterministic `cuNLS` Coupled Homotopy (`--mode fixed-workflow`, no LLM):** executes a fixed
+   Cartesian continuation schedule (`8 → 24 → 60 → ∞`) followed by coupled NeRF refinement.
+2. **LLM agents orchestrating `cuNLS` via the 7-tool `cuNLS-MDGP` harness (`--mode llm`):** every
+   agent row below — zero-shot `NVIDIA-Nemotron-3-Nano-30B-A3B-FP8`, LoRA-adapted local
+   `Nemotron-3-Nano` ([Section 5](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)),
+   and `Nemotron-3.5-Super-VL` (reference teacher) — calls the exact same `cuNLS` GPU solver tools
+   rather than predicting coordinates directly; differences across agent rows reflect how well each
+   model schedules homotopy stages, diagnoses violations, and flips ambiguous chiral signs.
 
 <p align="center">
   <img src="assets/mdgp_benchmark_comparison.png" alt="30-Protein MDGP.jl Benchmark Solve Rates and Per-Protein LDE" width="100%">
@@ -315,10 +319,10 @@ restraint violations by 3–5 orders of magnitude below `MDGP.jl` Algorithm 3.
 | --- | --- | :---: | :---: | :---: | :---: | :---: | ---: |
 | **`MDjeep`** *(Branch-and-Prune, Paper Table 1)* | CPU (`7,200 s` cap; 11 timeouts) | 19/30 (63.3%) | 19/30 (63.3%) | 3/30 (10.0%) | 0/6 (0.0%) | 0/6 (0.0%) | $2.49 \times 10^{-2}$ |
 | **`MDGP.jl` Algorithm 3** *(Julia SPG, 50 starts, Paper Table 1)* | CPU constructive multi-start | 30/30 (100%) | 24/30 (80.0%) | 1/30 (3.3%) | 0/6 (0.0%) | 0/6 (0.0%) | $3.77 \times 10^{-2}$ |
-| **`cuNLS` Coupled Homotopy** *(`--mode fixed-workflow`)* | Deterministic GPU (`146.9 s` total) | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%)\* | **$6.23 \times 10^{-6}$** |
-| **Local `Nemotron-3-Nano-30B-A3B-FP8` (Zero-Shot)** | Local 3B-active MoE | **30/30 (100%)** | 29/30 (96.7%) | 13/30 (43.3%) | **6/6 (100%)** | 0/6 (0.0%) | $2.43 \times 10^{-2}$ |
-| **Local `Nemotron-3-Nano-30B-A3B-FP8` + Synthetic LoRA** | Local 3B-active MoE + `1.87M` LoRA | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%) | **$7.67 \times 10^{-6}$** |
-| **Cloud `Nemotron-3.5-Super-VL` (Frontier Reference)** | Cloud API + GPU harness | **30/30 (100%)** | **30/30 (100%)** | **28/30 (93.3%)** | **6/6 (100%)** | **5/6 (83.3%)** | **$6.52 \times 10^{-6}$** |
+| **`cuNLS` Coupled Homotopy** *(`--mode fixed-workflow`)* | Fixed GPU schedule (no LLM, `146.9 s`) | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%)\* | **$6.23 \times 10^{-6}$** |
+| **Local `Nemotron-3-Nano-30B-A3B-FP8` (Zero-Shot)** | Local LLM + `cuNLS` harness | **30/30 (100%)** | 29/30 (96.7%) | 13/30 (43.3%) | **6/6 (100%)** | 0/6 (0.0%) | $2.43 \times 10^{-2}$ |
+| **Local `Nemotron-3-Nano-30B-A3B-FP8` + Synthetic LoRA** | Local LLM (LoRA) + `cuNLS` harness | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%) | **$7.67 \times 10^{-6}$** |
+| **Cloud `Nemotron-3.5-Super-VL` (Reference Teacher)** | Cloud LLM + `cuNLS` harness | **30/30 (100%)** | **30/30 (100%)** | **28/30 (93.3%)** | **6/6 (100%)** | **5/6 (83.3%)** | **$6.52 \times 10^{-6}$** |
 
 *\*Across single-sweep and two-sweep coupled NeRF configurations, pure `cuNLS` reaches strict
 $\mathrm{LDE} \le 10^{-2}$ Å on **5 of the 6** paper-unsolved proteins (`2VB5`, `1A66`, `1JCU`,
@@ -479,12 +483,12 @@ head-to-head)**.
 | --- | --- | :---: | :---: | :---: | ---: | ---: |
 | **Blind #1: 16 All-Pairs VdW PDBs** *(arXiv:2508.09143, up to 20,301 edges)* | `iABP` *(Published 12h CPU)* | 14/16 (87.5%) | 14/16 (87.5%) | 0/16 (0.0%) | `4.19e-5` | `1.13e-1` |
 | | `iTBP` *(Published 12h CPU)* | **16/16 (100%)** | **16/16 (100%)** | 0/16 (0.0%) | `4.54e-5` | `1.07e-1` |
-| | `Nemotron-3-Nano` *(Zero-Shot)* | 10/16 (62.5%) | 0/16 (0.0%) | 0/16 (0.0%) | `7.56e-4` | `2.74e-1` |
-| | **`Nemotron-3-Nano + Frozen LoRA`** | **15/16 (93.8%)** | **11/16 (68.8%)** | **4/16 (25.0%)** | **`1.10e-5`** | **`5.64e-2`** |
-| | `cuNLS` Coupled Fixed *(`28.4 s` total)* | **16/16 (100%)** | 12/16 (75.0%) | **5/16 (31.2%)** | `1.09e-5` | `4.50e-2` |
-| **Blind #2: 8 Large RCSB NMR PDBs** *(`537–1,107` atoms, all $\gt 502$)* | `Nemotron-3-Nano` *(Zero-Shot)* | 6/8 (75.0%) | 2/8 (25.0%) | 1/8 (12.5%) | `3.31e-4` | `1.68e-1` |
-| | **`Nemotron-3-Nano + Frozen LoRA`** | **8/8 (100%)** | **7/8 (87.5%)** | **6/8 (75.0%)** | **`2.30e-8`** | **`9.38e-6`** |
-| | `cuNLS` Coupled Fixed *(`144.0 s` total)* | **8/8 (100%)** | **7/8 (87.5%)** | **7/8 (87.5%)** | `1.55e-8` | `8.72e-6` |
+| | `Nemotron-3-Nano` *(Zero-Shot + `cuNLS` harness)* | 10/16 (62.5%) | 0/16 (0.0%) | 0/16 (0.0%) | `7.56e-4` | `2.74e-1` |
+| | **`Nemotron-3-Nano + Frozen LoRA`** *(`cuNLS` harness)* | **15/16 (93.8%)** | **11/16 (68.8%)** | **4/16 (25.0%)** | **`1.10e-5`** | **`5.64e-2`** |
+| | `cuNLS` Coupled Fixed *(no LLM, `28.4 s`)* | **16/16 (100%)** | 12/16 (75.0%) | **5/16 (31.2%)** | `1.09e-5` | `4.50e-2` |
+| **Blind #2: 8 Large RCSB NMR PDBs** *(`537–1,107` atoms, all $\gt 502$)* | `Nemotron-3-Nano` *(Zero-Shot + `cuNLS` harness)* | 6/8 (75.0%) | 2/8 (25.0%) | 1/8 (12.5%) | `3.31e-4` | `1.68e-1` |
+| | **`Nemotron-3-Nano + Frozen LoRA`** *(`cuNLS` harness)* | **8/8 (100%)** | **7/8 (87.5%)** | **6/8 (75.0%)** | **`2.30e-8`** | **`9.38e-6`** |
+| | `cuNLS` Coupled Fixed *(no LLM, `144.0 s`)* | **8/8 (100%)** | **7/8 (87.5%)** | **7/8 (87.5%)** | `1.55e-8` | `8.72e-6` |
 
 ---
 
