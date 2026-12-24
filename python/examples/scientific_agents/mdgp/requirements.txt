@@ -1,0 +1,6 @@
+numpy>=1.26
+scipy>=1.11
+warp-lang>=1.10
+openai>=1.40
+certifi>=2026.10.19
+pytest>=8.0

@@ -1,0 +1,17 @@
+# Markdown formatting standard for cuNLS (aligned with Google Style / .clang-format ColumnLimit: 100)
+default: true
+
+# MD013: Hard-wrap prose at 100 columns; exempt tables, fenced code blocks, headings, and long URLs/math.
+MD013:
+  line_length: 100
+  code_blocks: false
+  tables: false
+  headings: false
+  stern: false
+
+# MD024: Allow identical subsection headings under distinct parent sections.
+MD024:
+  siblings_only: true
+
+# MD033: Allow <p align="center">, <picture>, and <details>/<summary> blocks in READMEs.
+MD033: false

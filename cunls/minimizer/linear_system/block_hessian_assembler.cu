@@ -16,6 +16,7 @@
  */
 
 #include <algorithm>
+#include <cstdint>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -200,12 +201,106 @@ __global__ void AssembleBlockHessianKernel(
 }
 
 /**
- * Picks the largest warp count that fits the per-warp staging arena in shared
- * memory, capped at kMaxWarpsPerBlock; throws if not even one warp fits (residual
- * batch `batch`, for the message).
+ * One thread block per factor, without shared-memory staging.
+ *
+ * Used automatically when a factor's Jacobian or column-pair table does not
+ * fit inside the 48 KiB shared-memory arena of AssembleBlockHessianKernel
+ * (for example, high-DOF articulations or wide vector states).  All threads of
+ * the block cooperate on the single factor `blockIdx.x`, reading `J_f`, `r_f`,
+ * and `triangular_pairs` from global memory (L1-cached across the CTA) and
+ * scattering into the exact same CSR or BSR offsets.  Supports `residuals ==
+ * nullptr` for `AssembleValues()` (SQP constraint Hessian terms).
  */
-int PickWarpsPerBlock(size_t batch, int residual_dim, int tangent_dim, int num_blocks,
-                      size_t &shared_bytes) {
+template <bool kBlockStorage>
+__global__ void AssembleDirectBlockHessianKernel(
+    int num_factors, int residual_dim, int tangent_dim, int num_blocks, int block_size,
+    const float *__restrict__ jacobians, const float *__restrict__ residuals,
+    const int *__restrict__ block_of_col, const int *__restrict__ offset_in_block,
+    const int *__restrict__ tile_of_col, const int *__restrict__ sub_of_col,
+    const int *__restrict__ triangular_pairs, const int *__restrict__ factor_cols,
+    const int *__restrict__ write_offsets, const int *__restrict__ row_offsets,
+    float *__restrict__ hessian_values, float *__restrict__ rhs) {
+  const int factor = blockIdx.x;
+  if (factor >= num_factors) {
+    return;
+  }
+
+  const float *j_src = jacobians + static_cast<size_t>(factor) * residual_dim * tangent_dim;
+  const int *wo_src = write_offsets + static_cast<size_t>(factor) * num_blocks * num_blocks;
+  const int *cols_src = factor_cols + static_cast<size_t>(factor) * num_blocks;
+  const size_t num_pairs =
+      static_cast<size_t>(tangent_dim) * static_cast<size_t>(tangent_dim + 1) / 2;
+
+  if (residuals != nullptr) {
+    const float *r_src = residuals + static_cast<size_t>(factor) * residual_dim;
+    for (int p = threadIdx.x; p < tangent_dim; p += blockDim.x) {
+      const int col = cols_src[block_of_col[p]];
+      if (col < 0) {
+        continue;
+      }
+      float acc = 0.f;
+      for (int k = 0; k < residual_dim; k++) {
+        acc = fmaf(j_src[static_cast<size_t>(k) * tangent_dim + p], r_src[k], acc);
+      }
+      atomicAdd(&rhs[col + offset_in_block[p]], -acc);
+    }
+  }
+
+  for (size_t idx = threadIdx.x; idx < num_pairs; idx += blockDim.x) {
+    const uint32_t packed = static_cast<uint32_t>(triangular_pairs[idx]);
+    const int p = static_cast<int>(packed >> 16);
+    const int q = static_cast<int>(packed & 0xFFFFu);
+    const int block_p = block_of_col[p];
+    const int block_q = block_of_col[q];
+    const int col_p = cols_src[block_p];
+    const int col_q = cols_src[block_q];
+    if (col_p < 0 || col_q < 0) {
+      continue;
+    }
+    float acc = 0.f;
+    for (int k = 0; k < residual_dim; k++) {
+      const size_t row = static_cast<size_t>(k) * tangent_dim;
+      acc = fmaf(j_src[row + p], j_src[row + q], acc);
+    }
+    if (kBlockStorage) {
+      const int row_start_p = row_offsets[col_p / block_size + tile_of_col[p]];
+      const int row_start_q = row_offsets[col_q / block_size + tile_of_col[q]];
+      const int tile_area = block_size * block_size;
+      atomicAdd(&hessian_values[static_cast<size_t>(row_start_p +
+                                                    wo_src[block_p * num_blocks + block_q] +
+                                                    tile_of_col[q]) *
+                                    tile_area +
+                                sub_of_col[p] * block_size + sub_of_col[q]],
+                acc);
+      if (p != q) {
+        atomicAdd(&hessian_values[static_cast<size_t>(row_start_q +
+                                                      wo_src[block_q * num_blocks + block_p] +
+                                                      tile_of_col[p]) *
+                                      tile_area +
+                                  sub_of_col[q] * block_size + sub_of_col[p]],
+                  acc);
+      }
+    } else {
+      const int row_start_p = row_offsets[col_p + offset_in_block[p]];
+      const int row_start_q = row_offsets[col_q + offset_in_block[q]];
+      atomicAdd(&hessian_values[row_start_p + wo_src[block_p * num_blocks + block_q] +
+                                offset_in_block[q]],
+                acc);
+      if (p != q) {
+        atomicAdd(&hessian_values[row_start_q + wo_src[block_q * num_blocks + block_p] +
+                                  offset_in_block[p]],
+                  acc);
+      }
+    }
+  }
+}
+
+/**
+ * Picks the largest warp count that fits the per-warp staging arena in shared
+ * memory, capped at kMaxWarpsPerBlock; returns 0 (with `shared_bytes = 0`) when
+ * not even one warp fits, selecting `AssembleDirectBlockHessianKernel`.
+ */
+int PickWarpsPerBlock(int residual_dim, int tangent_dim, int num_blocks, size_t &shared_bytes) {
   const size_t block_ints = static_cast<size_t>(4) * tangent_dim +
                             static_cast<size_t>(tangent_dim) * (tangent_dim + 1) / 2;
   const size_t warp_ints = static_cast<size_t>(residual_dim) * tangent_dim + residual_dim +
@@ -220,13 +315,8 @@ int PickWarpsPerBlock(size_t batch, int residual_dim, int tangent_dim, int num_b
     warps = static_cast<int>(std::min<size_t>(warps, budget));
   }
   if (warps < 1) {
-    throw std::runtime_error(internal::Format(
-        "BlockHessianAssembler::Initialize: the factors of residual batch {} are too large for "
-        "shared-memory assembly ({} residuals over {} state components in {} states need {} "
-        "bytes, expected at most {}). Fix: split them over states of fewer components (e.g. "
-        "two vector states of 80 instead of one of 160): a prior on one vector state fits up "
-        "to 88 components, a between factor of two vector states up to 53.",
-        batch, residual_dim, tangent_dim, num_blocks, block_bytes + warp_bytes, kMaxSharedBytes));
+    shared_bytes = 0;
+    return 0;
   }
   shared_bytes = block_bytes + static_cast<size_t>(warps) * warp_bytes;
   return warps;
@@ -264,10 +354,17 @@ void BlockHessianAssembler::BuildPlans(const Problem &problem) {
   for (size_t i = 0; i < layout.size(); i++) {
     BatchPlan &plan = plans_[i];
     plan.layout = layout[i];
-    if (plan.layout.tangent_dim > 0) {  // the staging must fit (throws with the fix otherwise)
-      size_t shared_bytes = 0;
-      PickWarpsPerBlock(i, plan.layout.residual_dim, plan.layout.tangent_dim,
-                        plan.layout.num_blocks, shared_bytes);
+
+    // Upper-triangle enumeration of H_f, packed as (p << 16) | q.
+    if (plan.layout.tangent_dim > 0xFFFF) {
+      throw std::runtime_error(internal::Format(
+          "BlockHessianAssembler::Initialize: factor tangent dimension exceeds 16-bit pair "
+          "packing (got {}, expected <= 65535). Fix: split the factor across smaller StateBatches.",
+          plan.layout.tangent_dim));
+    }
+    if (plan.layout.tangent_dim > 0) {
+      plan.warps = PickWarpsPerBlock(plan.layout.residual_dim, plan.layout.tangent_dim,
+                                     plan.layout.num_blocks, plan.shared_bytes);
     }
 
     auto block_sizes = problem.GetResidualBatches()[i].GetFactorBatch()->StateSizes();
@@ -288,16 +385,13 @@ void BlockHessianAssembler::BuildPlans(const Problem &problem) {
     plan.offset_in_block.resize(offset_in_block.size());
     plan.offset_in_block.CopyFromHost(offset_in_block.data(), offset_in_block.size());
 
-    // Upper-triangle enumeration of H_f, packed as (p << 16) | q.
-    if (plan.layout.tangent_dim > 0xFFFF) {
-      throw std::runtime_error("BlockHessianAssembler: factor tangent dimension exceeds 65535");
-    }
     std::vector<int> triangular;
     triangular.reserve(static_cast<size_t>(plan.layout.tangent_dim) *
                        (plan.layout.tangent_dim + 1) / 2);
     for (int p = 0; p < plan.layout.tangent_dim; p++) {
       for (int q = p; q < plan.layout.tangent_dim; q++) {
-        triangular.push_back((p << 16) | q);
+        triangular.push_back(
+            static_cast<int>((static_cast<uint32_t>(p) << 16) | static_cast<uint32_t>(q)));
       }
     }
     plan.triangular_pairs.resize(triangular.size());
@@ -374,26 +468,42 @@ void BlockHessianAssembler::LaunchAssembly(cudaStream_t stream, const float *jac
     const float *batch_residuals =
         residuals != nullptr ? residuals + layout.residual_offset : nullptr;
 
-    size_t shared_bytes = 0;
-    int warps = PickWarpsPerBlock(i, layout.residual_dim, layout.tangent_dim, layout.num_blocks,
-                                  shared_bytes);
-    int threads = warps * kWarpSize;
-    int grid = (layout.num_factors + warps - 1) / warps;
-
-    if (block_storage) {
-      AssembleBlockHessianKernel<true><<<grid, threads, shared_bytes, stream>>>(
-          layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks,
-          block_size_, jacobian_values + layout.jacobian_offset, batch_residuals,
-          plan.block_of_col.data(), plan.offset_in_block.data(), plan.tile_of_col.data(),
-          plan.sub_of_col.data(), plan.triangular_pairs.data(), factor_cols + layout.col_offset,
-          write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
+    if (plan.warps > 0) {
+      const int threads = plan.warps * kWarpSize;
+      const int grid = (layout.num_factors + plan.warps - 1) / plan.warps;
+      if (block_storage) {
+        AssembleBlockHessianKernel<true><<<grid, threads, plan.shared_bytes, stream>>>(
+            layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks,
+            block_size_, jacobian_values + layout.jacobian_offset, batch_residuals,
+            plan.block_of_col.data(), plan.offset_in_block.data(), plan.tile_of_col.data(),
+            plan.sub_of_col.data(), plan.triangular_pairs.data(), factor_cols + layout.col_offset,
+            write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
+      } else {
+        AssembleBlockHessianKernel<false><<<grid, threads, plan.shared_bytes, stream>>>(
+            layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks, 1,
+            jacobian_values + layout.jacobian_offset, batch_residuals, plan.block_of_col.data(),
+            plan.offset_in_block.data(), plan.tile_of_col.data(), plan.sub_of_col.data(),
+            plan.triangular_pairs.data(), factor_cols + layout.col_offset,
+            write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
+      }
     } else {
-      AssembleBlockHessianKernel<false><<<grid, threads, shared_bytes, stream>>>(
-          layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks, 1,
-          jacobian_values + layout.jacobian_offset, batch_residuals, plan.block_of_col.data(),
-          plan.offset_in_block.data(), plan.tile_of_col.data(), plan.sub_of_col.data(),
-          plan.triangular_pairs.data(), factor_cols + layout.col_offset,
-          write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
+      const int threads = kMaxWarpsPerBlock * kWarpSize;
+      const int grid = layout.num_factors;
+      if (block_storage) {
+        AssembleDirectBlockHessianKernel<true><<<grid, threads, 0, stream>>>(
+            layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks,
+            block_size_, jacobian_values + layout.jacobian_offset, batch_residuals,
+            plan.block_of_col.data(), plan.offset_in_block.data(), plan.tile_of_col.data(),
+            plan.sub_of_col.data(), plan.triangular_pairs.data(), factor_cols + layout.col_offset,
+            write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
+      } else {
+        AssembleDirectBlockHessianKernel<false><<<grid, threads, 0, stream>>>(
+            layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks, 1,
+            jacobian_values + layout.jacobian_offset, batch_residuals, plan.block_of_col.data(),
+            plan.offset_in_block.data(), plan.tile_of_col.data(), plan.sub_of_col.data(),
+            plan.triangular_pairs.data(), factor_cols + layout.col_offset,
+            write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
+      }
     }
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }

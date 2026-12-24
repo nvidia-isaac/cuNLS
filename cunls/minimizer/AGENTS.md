@@ -91,9 +91,9 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   the modifications, each `Solve` forms the reduced system of N with its right-hand side, writes it
   into the solver's storage, factors and solves (no constraint term).
 - `linear_system/hessian_structure.h` (GPU sparsity), `linear_system/block_hessian_assembler.h`
-  (one kernel for H and rhs), `linear_system/bsr_matrix.h`, `linear_system/sparse_matrix.h` (CSR
-  diagonal positions / extraction, SpMV, element-wise ops), `problem/minimizer_state.h`
-  (snapshots).
+  (staged shared-memory kernel up to 48 KiB, direct per-factor global-memory fallback beyond),
+  `linear_system/bsr_matrix.h`, `linear_system/sparse_matrix.h` (CSR diagonal positions /
+  extraction, SpMV, element-wise ops), `problem/minimizer_state.h` (snapshots).
 - `ransac/ransac_minimizer.h`: RANSAC over an ordinary `Problem` (free tangent <= 64), a
   `Minimizer` (one subproblem; `Minimize` returns the refinement's summary, `Statistics()` the
   rounds and inliers, `Initialize` runs `Prepare`; it always synchronizes, so a capturing stream

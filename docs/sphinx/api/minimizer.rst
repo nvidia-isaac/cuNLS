@@ -1583,10 +1583,14 @@ a 64-bit key, then sorts and segments. It also returns, for each
 starts — the map the assembler scatters through.
 
 :code:`BlockHessianAssembler` (``cunls/minimizer/linear_system/block_hessian_assembler.h``)
-runs one kernel per residual batch, one warp per factor. Each warp stages
-:math:`J_f` and :math:`r_f` in shared memory, forms
-:math:`H_f = J_f^T J_f` and :math:`b_f = -J_f^T r_f`, and scatter-adds both into
-the global system.
+runs one kernel per residual batch. When a factor's staging fits in 48 KiB dynamic
+shared memory (up to 88 components for a 1-slot prior or 53 for a 2-slot between
+factor), it launches one warp per factor in shared memory to form
+:math:`H_f = J_f^T J_f` and :math:`b_f = -J_f^T r_f` and scatter-add both into
+the global system; wider factors (up to ``tangent_dim = 65535``) fall back
+automatically per residual batch to one thread block per factor reading
+:math:`J_f` and :math:`r_f` from global memory with zero overhead on smaller
+batches.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Hessian storage

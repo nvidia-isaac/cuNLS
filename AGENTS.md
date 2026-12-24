@@ -59,7 +59,9 @@ CI runs the same four commands, parameterized by `CUDA_VERSION` / `UBUNTU_VERSIO
    what every subclass shares.
 7. No automatic backend switching: the linear solver is an explicit choice.
 8. Docs stay consistent: `python/tests/test_docs_consistency.py` checks paths and `pycunls.X`
-   names in docs and `AGENTS.md`; the Sphinx build has no warnings; `llms.txt` is generated.
+   names in docs and `AGENTS.md`; the Sphinx build has no warnings; `llms.txt` is generated. Wrap
+   Markdown and reST prose at 100 columns (`.markdownlint.yaml`, exempting tables, code blocks,
+   headings, and atomic links or `$...$` math spans).
 9. Agent-facing doc or API changes must not lower the pass rate of `scripts/run_agent_eval.sh`
    (tasks in `python/agent_tasks`).
 
