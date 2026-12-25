@@ -1,4 +1,4 @@
-# Solving Protein Molecular Distance Geometry with cuNLS and Local Scientific Agents
+# Solving Protein Molecular Distance Geometry with cuNLS and Scientific Agents
 
 **Technical Report & User Guide · cuNLS-MDGP Scientific Agent Harness**
 
@@ -12,8 +12,8 @@ spanning 87 to 1,347 backbone and $\mathrm{H}^{\mathrm{N}} / \mathrm{H}^{\alpha}
 
 This directory provides a self-contained pure-Python + NVIDIA Warp **cuNLS** solver (`cunls_mdgp`),
 a 7-tool scientific agent harness, and a reproducible **synthetic + DAGGER LoRA post-training
-recipe** that turns a compact local model
-([`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8))
+recipe** (guided by `Nemotron 3.5 Super VL` as a teacher reference) that turns **Nemotron 3 Nano
+30B** ([`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8))
 into a high-precision protein structure solver that generalizes zero-shot across unseen NMR
 benchmarks.
 
@@ -23,16 +23,17 @@ benchmarks.
   (502–1,347 atoms) unsolved in the original paper:** Pairing batched sparse 3D Cartesian
   sequence-separation homotopy with coupled NeRF internal-torsion refinement satisfies the official
   `MDGP.jl` feasibility gate ($\mathrm{MDE} \le 10^{-3}$ with valid stereochemistry) on every
-  instance, and reaches strict sub-$0.01$ Å accuracy on 27/30 proteins.
-* **Synthetic LoRA post-training more than doubles local model strict accuracy (`43.3% → 90.0%`):**
-  Zero-shot `NVIDIA-Nemotron-3-Nano-30B-A3B-FP8` reaches strict feasibility on only 13/30 proteins
-  (`0/6` paper-unsolved). Fine-tuning a lightweight rank-16 LoRA adapter solely on procedural
-  synthetic folds (70–1,350 atoms, zero real PDBs) lifts strict accuracy to 27/30 and strictly
-  solves 3 of the 6 previously unsolved large proteins.
+  instance, and reaches strict accuracy below $0.01$ Å on 27/30 proteins (`cuNLS`) and 28/30
+  (`Nemotron 3.5 Super VL`).
+* **Synthetic LoRA post-training more than doubles Nemotron 3 Nano strict accuracy
+  (`43.3% → 90.0%`):** Zero-shot `Nemotron 3 Nano` reaches strict feasibility on only 13/30
+  proteins (`0/6` paper-unsolved). Fine-tuning a lightweight rank-16 LoRA adapter solely on
+  procedural synthetic folds (70–1,350 atoms, zero real PDBs) lifts `Nemotron 3 Nano LoRA` to 27/30
+  strict and solves 3 of the 6 previously unsolved large proteins strictly.
 * **Strong zero-retraining generalization across two unseen NMR benchmarks:** Evaluated frozen
-  without retraining or prompt changes, the synthetic LoRA adapter lifts local `Nemotron-3-Nano`
-  from `62.5% → 93.8%` official on unseen dense all-pairs van der Waals PDB proteins
-  ([da Rocha et al.](https://arxiv.org/abs/2508.09143);
+  without retraining or prompt changes, `Nemotron 3 Nano LoRA` improves over zero-shot
+  `Nemotron 3 Nano` from `62.5% → 93.8%` official on unseen dense all-pairs van der Waals PDB
+  proteins ([da Rocha et al.](https://arxiv.org/abs/2508.09143);
   [`wdarocha/benchmarks`](https://github.com/wdarocha/benchmarks/tree/main/ibp-iabp-itbp)) and from
   `12.5% → 75.0%` strict (`100%` official) on unseen large [RCSB PDB](https://www.rcsb.org/)
   solution-NMR proteins built with [`wdarocha/pdb-parser`](https://github.com/wdarocha/pdb-parser).
@@ -64,17 +65,17 @@ anchored to three kinematic predecessors $(p_1(i), p_2(i), p_3(i))$ with known c
 $r_i = \lVert x_i - x_{p_1(i)} \rVert_2$ and planar bond angles $\theta_i \in (0, \pi)$. Each MDGP
 instance specifies:
 
-1. **Distance restraint graph $\mathcal{E}$ ($M$ edges):** Lower and upper interatomic bounds
+1. **Distance restraint graph** ($\mathcal{E}$, $M$ edges): Lower and upper interatomic bounds
    $[l_{uv}, u_{uv}]$ ($0 \lt l_{uv} \le u_{uv} \le \infty$) combining exact covalent distances
    ($l_{uv} = u_{uv}$), van der Waals steric lower bounds ($u_{uv} = \infty$), and noisy short- and
    long-range NOE intervals ($l_{uv} \lt u_{uv} \lt \infty$).
-2. **Dihedral torsion apertures and partial chiral signs ($i \ge 3$):** For the 4-atom dihedral
+2. **Dihedral torsion apertures and partial chiral signs** ($i \ge 3$): For the 4-atom dihedral
    $\omega_i = \mathrm{dihedral}(x_{p_3(i)}, x_{p_2(i)}, x_{p_1(i)}, x_i) \in (-\pi, \pi]$, each
    atom provides an aperture center $c_i \in [0, 180^\circ]$, half-width $w_i \ge 0$, and sign
    $s_i \in \lbrace -1, 0, +1\rbrace$:
-   * **Assigned sign ($s_i = \pm 1$):** $\omega_i$ belongs to the single circular arc
+   * **Assigned sign** ($s_i = \pm 1$): $\omega_i$ belongs to the single circular arc
      $s_i [c_i - w_i, c_i + w_i]$.
-   * **Unassigned / ambiguous sign ($s_i = 0$):** Only
+   * **Unassigned / ambiguous sign** ($s_i = 0$): Only
      $\vert \omega_i \vert \in [\max(c_i - w_i, 0), \min(c_i + w_i, 180^\circ)]$ is known (typical
      of achiral NOE magnitude restraints), inducing discrete $\pm 1$ mirror-image chirality branches
      along the backbone.
@@ -130,11 +131,11 @@ representations on the GPU:
   <img src="assets/cunls_mdgp_architecture.png" alt="cuNLS-MDGP Dual-Manifold Scientific Agent Architecture" width="100%">
 </p>
 
-**Figure 1.** Information and decision flow in **`cuNLS-MDGP`**. Along the bottom pipeline, NMR
-restraints pass through **Parity Pre-Pass (§2.1)**, **Stage A: Cartesian homotopy (§2.2)**, **Stage
-B: Coupled NeRF refinement (§2.3)**, and the **Structure Verifier (§1.2)**. Above, the **Nemotron
-Agent & 7-Tool Candidate Ledger (§3.1)** observes graph/strain diagnostics, dispatches continuation
-and chiral-flip actions, and recovers from unsolved submissions via residual feedback.
+> **Figure 1 — Dual-Manifold Architecture.** Along the bottom pipeline, NMR restraints pass through
+> **Parity Pre-Pass (§2.1)**, **Stage A: Cartesian homotopy (§2.2)**, **Stage B: Coupled NeRF
+> refinement (§2.3)**, and the **Structure Verifier (§1.2)**. Above, the **Nemotron Agent & 7-Tool
+> Candidate Ledger (§3.1)** observes graph and strain diagnostics, dispatches continuation and
+> chiral-flip actions, and recovers from unsolved submissions via residual feedback.
 
 ### 2.1 Exact 4-Clique Rigid-Pocket Parity Deduction
 
@@ -164,12 +165,12 @@ the $D_{\mathrm{var}} \le N - 3$ variable torsions ($w_k \gt 0$), parameterized 
 offsets $\delta_k \in [-w_k, +w_k]$ (`pycunls.VectorStateBatch` `set_bounds`) and solved jointly via
 `pycunls.AugmentedLagrangianMinimizer` with `BlockSparseCholesky`:
 
-* **Forward Lever-Arm Pass ($O(B \cdot N)$ in `float64`):** Reconstructs exact covalent atomic
+* **Forward Lever-Arm Pass** ($O(B \cdot N)$ in `float64`): Reconstructs exact covalent atomic
   coordinates $x_v$ together with every variable torsion's unit bond-rotation axis $\hat u_k$ and
   pivot $p_k$ once per evaluation.
-* **Exact $O(1)$ Cross-Product Jacobian Pass (`pycunls.warp.WarpFactorBatch`):** Evaluates all
-  non-predecessor distance residuals and exact lever-arm derivatives across the full coupled torsion
-  vector without finite differences or per-edge tree walks.
+* **Exact Cross-Product Jacobian Pass** ($O(1)$ per edge, `pycunls.warp.WarpFactorBatch`): Evaluates
+  all non-predecessor distance residuals and exact lever-arm derivatives across the full coupled
+  torsion vector without finite differences or per-edge tree walks.
 
 <details>
 <summary><strong>Click to expand: Blondel–Karplus Cartesian Dihedrals and O(1) NeRF Lever-Arm Jacobians</strong></summary>
@@ -194,8 +195,8 @@ $[\cos(c_i + w_i), \cos(c_i - w_i)]$ via the chain rule
 $\nabla_x (\cos\omega_i) = -\sin\omega_i \thinspace \nabla_x \omega_i$, preserving both mirror
 basins smoothly until global tertiary NOEs break the symmetry.
 
-**2. Exact $O(1)$ lever-arm cross-product Jacobians (Stage B).** Along a DMDGP chain where atom $k$
-rotates around unit bond axis
+**2. Exact lever-arm cross-product Jacobians** ($O(1)$ per edge, Stage B). Along a DMDGP chain where
+atom $k$ rotates around unit bond axis
 $\hat u_k = (x_{p_1(k)} - x_{p_2(k)}) / \lVert x_{p_1(k)} - x_{p_2(k)} \rVert_2$ anchored at pivot
 $p_k = x_{p_1(k)}$, rotating variable torsion $\omega_k$ rigidly rotates the downstream subtree
 $\lbrace v \ge k\rbrace$ while leaving $\lbrace u \lt k\rbrace$ fixed. Consequently, for any
@@ -233,7 +234,7 @@ ensembles and `cand-*` conformations):
 ### 3.2 Quickstart: Classic `cuNLS` Solves and Agent Evaluation
 
 `cunls_mdgp` runs on any CUDA-capable NVIDIA GPU (`cuda:0` by default) and connects to any
-OpenAI-compatible `vLLM` or remote inference server for agent evaluation.
+OpenAI-compatible `vLLM` or inference endpoint for agent evaluation.
 
 #### 1. Install Requirements and Run Self-Contained Unit & Analytic Jacobian Tests
 
@@ -260,10 +261,10 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
     --output ./outputs/mdgp_fixed_coupled
 ```
 
-#### 3. Run Local OpenAI-Compatible Scientific Agents
+#### 3. Run OpenAI-Compatible Scientific Agents
 
 ```bash
-# Serve NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 locally via vLLM (adjust --tensor-parallel-size to your GPU setup)
+# Serve Nemotron 3 Nano 30B via vLLM (adjust --tensor-parallel-size to your GPU setup)
 vllm serve nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 \
     --served-model-name nemotron3-nano \
     --api-key token-local \
@@ -274,7 +275,7 @@ vllm serve nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 \
     --enable-auto-tool-choice --tool-call-parser qwen3_coder \
     --reasoning-parser nemotron_v3
 
-# Evaluate the zero-shot agent across all 30 MDGP.jl proteins
+# Evaluate zero-shot Nemotron 3 Nano across all 30 MDGP.jl proteins
 PYTHONPATH=python/examples/scientific_agents/mdgp \
     python -m cunls_mdgp.evaluate \
     --dataset-root ./MDGP.jl/data \
@@ -294,40 +295,38 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
 
 We compare published CPU baselines from [Table 1](https://arxiv.org/html/2510.19970#S4.T1) of
 Secchin et al. ([arXiv:2510.19970](https://arxiv.org/abs/2510.19970)) (`MDjeep` and `MDGP.jl`
-[Algorithm 3](https://arxiv.org/html/2510.19970#S3.SS2.SSS3)) against two ways of driving `cuNLS`:
-1. **Deterministic `cuNLS` Coupled Homotopy (`--mode fixed-workflow`, no LLM):** executes a fixed
-   Cartesian continuation schedule (`8 → 24 → 60 → ∞`) followed by coupled NeRF refinement.
-2. **LLM agents orchestrating `cuNLS` via the 7-tool `cuNLS-MDGP` harness (`--mode llm`):** every
-   agent row below — zero-shot `NVIDIA-Nemotron-3-Nano-30B-A3B-FP8`, LoRA-adapted local
-   `Nemotron-3-Nano` ([Section 5](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)),
-   and `Nemotron-3.5-Super-VL` (reference teacher) — calls the exact same `cuNLS` GPU solver tools
-   rather than predicting coordinates directly; differences across agent rows reflect how well each
-   model schedules homotopy stages, diagnoses violations, and flips ambiguous chiral signs.
+[Algorithm 3](https://arxiv.org/html/2510.19970#S3.SS2.SSS3)) against deterministic `cuNLS` coupled
+homotopy and Nemotron agents running on the `cuNLS-MDGP` harness: `Nemotron 3.5 Super VL` (used as
+the teacher reference for post-training design), zero-shot `Nemotron 3 Nano`, and
+`Nemotron 3 Nano LoRA` (detailed in
+[Section 5](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)).
 
 <p align="center">
   <img src="assets/mdgp_benchmark_comparison.png" alt="30-Protein MDGP.jl Benchmark Solve Rates and Per-Protein LDE" width="100%">
 </p>
 
-**Figure 2.** **(a)** Official ($\mathrm{MDE} \le 10^{-3}$), overall Strict
-($\mathrm{MDE} \le 10^{-4}$ and $\mathrm{LDE} \le 10^{-2}$ Å), and 6-Paper-Unsolved Strict pass
-rates across all 30 [MDGP benchmark](https://arxiv.org/html/2510.19970#S4.T1) proteins. **(b)**
-Log-scale Largest Distance Error (`LDE`, Å) across all 30 proteins ordered by atom count
-($N = 87 \to 1{,}347$), showing `cuNLS` and LoRA-adapted local `Nemotron-3-Nano` reducing worst-case
-restraint violations by 3–5 orders of magnitude below `MDGP.jl` Algorithm 3.
+> **Figure 2 — 30-Protein Benchmark Comparison.** **(a)** Official ($\mathrm{MDE} \le 10^{-3}$),
+> overall Strict ($\mathrm{MDE} \le 10^{-4}$ and $\mathrm{LDE} \le 10^{-2}$ Å), and
+> 6-Paper-Unsolved Strict pass rates across all 30
+> [MDGP benchmark](https://arxiv.org/html/2510.19970#S4.T1) proteins. **(b)** Log-scale Largest
+> Distance Error (`LDE`, Å) across all 30 proteins ordered by atom count ($N = 87 \to 1{,}347$),
+> showing `cuNLS`, `Nemotron 3.5 Super VL`, and `Nemotron 3 Nano LoRA` reducing worst-case restraint
+> violations by 3–5 orders of magnitude below `MDGP.jl` Algorithm 3.
 
 | Method / Agent Workflow | Regime | Valid Submissions | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$ Å) | Paper-Unsolved Official (`6` cases) | Paper-Unsolved Strict (`6` cases) | Median `LDE` (Å) |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | ---: |
-| **`MDjeep`** *(Branch-and-Prune, Paper Table 1)* | CPU (`7,200 s` cap; 11 timeouts) | 19/30 (63.3%) | 19/30 (63.3%) | 3/30 (10.0%) | 0/6 (0.0%) | 0/6 (0.0%) | $2.49 \times 10^{-2}$ |
-| **`MDGP.jl` Algorithm 3** *(Julia SPG, 50 starts, Paper Table 1)* | CPU constructive multi-start | 30/30 (100%) | 24/30 (80.0%) | 1/30 (3.3%) | 0/6 (0.0%) | 0/6 (0.0%) | $3.77 \times 10^{-2}$ |
-| **`cuNLS` Coupled Homotopy** *(`--mode fixed-workflow`)* | Fixed GPU schedule (no LLM, `146.9 s`) | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%)\* | **$6.23 \times 10^{-6}$** |
-| **Local `Nemotron-3-Nano-30B-A3B-FP8` (Zero-Shot)** | Local LLM + `cuNLS` harness | **30/30 (100%)** | 29/30 (96.7%) | 13/30 (43.3%) | **6/6 (100%)** | 0/6 (0.0%) | $2.43 \times 10^{-2}$ |
-| **Local `Nemotron-3-Nano-30B-A3B-FP8` + Synthetic LoRA** | Local LLM (LoRA) + `cuNLS` harness | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%) | **$7.67 \times 10^{-6}$** |
-| **Cloud `Nemotron-3.5-Super-VL` (Reference Teacher)** | Cloud LLM + `cuNLS` harness | **30/30 (100%)** | **30/30 (100%)** | **28/30 (93.3%)** | **6/6 (100%)** | **5/6 (83.3%)** | **$6.52 \times 10^{-6}$** |
+| **`MDjeep`** *(Branch-and-Prune)* | CPU (`7,200 s` cap; 11 timeouts) | 19/30 (63.3%) | 19/30 (63.3%) | 3/30 (10.0%) | 0/6 (0.0%) | 0/6 (0.0%) | $2.49 \times 10^{-2}$ |
+| **`MDGP.jl` Algorithm 3** *(Julia SPG, 50 starts)* | CPU constructive multi-start | 30/30 (100%) | 24/30 (80.0%) | 1/30 (3.3%) | 0/6 (0.0%) | 0/6 (0.0%) | $3.77 \times 10^{-2}$ |
+| **`cuNLS`** *(Coupled Homotopy)* | Deterministic GPU (`146.9 s` total) | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%)\* | $\mathbf{6.23 \times 10^{-6}}$ |
+| **`Nemotron 3.5 Super VL`** *(Teacher)* | `cuNLS` harness (Zero-Shot) | **30/30 (100%)** | **30/30 (100%)** | **28/30 (93.3%)** | **6/6 (100%)** | **5/6 (83.3%)** | $\mathbf{6.52 \times 10^{-6}}$ |
+| **`Nemotron 3 Nano`** *(Zero-Shot)* | `cuNLS` harness (30B MoE) | **30/30 (100%)** | 29/30 (96.7%) | 13/30 (43.3%) | **6/6 (100%)** | 0/6 (0.0%) | $2.43 \times 10^{-2}$ |
+| **`Nemotron 3 Nano LoRA`** | `cuNLS` harness (30B MoE + rank-16 LoRA) | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%) | $\mathbf{7.67 \times 10^{-6}}$ |
 
-*\*Across single-sweep and two-sweep coupled NeRF configurations, pure `cuNLS` reaches strict
-$\mathrm{LDE} \le 10^{-2}$ Å on **5 of the 6** paper-unsolved proteins (`2VB5`, `1A66`, `1JCU`,
-`1EZA`, and 1,347-atom `1AH2` at $\mathrm{LDE} = 3.25 \times 10^{-3}$ Å), while the
-hypothesis-driven agents uniquely solve the 6th (`1AP8`, $\mathrm{LDE} = 1.12 \times 10^{-5}$ Å).*
+> **\*Footnote:** Across single-sweep and two-sweep coupled NeRF configurations, pure `cuNLS`
+> reaches strict $\mathrm{LDE} \le 10^{-2}$ Å on **5 of the 6** paper-unsolved proteins (`2VB5`,
+> `1A66`, `1JCU`, `1EZA`, and 1,347-atom `1AH2` at $\mathrm{LDE} = 3.25 \times 10^{-3}$ Å), while
+> the hypothesis-driven agents uniquely solve the 6th (`1AP8`,
+> $\mathrm{LDE} = 1.12 \times 10^{-5}$ Å).
 
 ### 4.2 Per-Protein Breakdown on the 6 Paper-Unsolved Large Proteins (502–1,347 Atoms)
 
@@ -336,14 +335,14 @@ Every instance below failed `MDGP.jl` [Algorithm 3](https://arxiv.org/html/2510.
 in `MDjeep` in [Table 1](https://arxiv.org/html/2510.19970#S4.T1) of Secchin et al.
 ([arXiv:2510.19970](https://arxiv.org/abs/2510.19970)):
 
-| PDB ID | Atoms ($N$) | Edges ($M$) | Var. Torsions ($D_{\mathrm{var}}$) | `MDGP.jl` Alg. 3 (`MDE` / `LDE` / Time) | `cuNLS` Coupled Fixed (`MDE` / `LDE` / Time) | Local `Nano + LoRA` (`MDE` / `LDE` / Outcome) | Cloud `3.5-Super-VL` (`MDE` / `LDE` / Outcome) |
-| --- | ---: | ---: | ---: | --- | --- | --- | --- |
-| **`2VB5`** | 502 | 2,268 | 199 | `1.06e-3` / `5.10e-2` / `149.3 s` *(Fail)* | **`6.76e-7` / `9.31e-4` / `5.2 s`** *(Strict ✓)* | **`1.50e-8` / `9.75e-6`** *(Strict ✓)* | **`1.60e-8` / `9.75e-6`** *(Strict ✓)* |
-| **`1A66`** | 892 | 4,023 | 355 | `1.70e-3` / `4.59e-2` / `214.4 s` *(Fail)* | **`2.70e-8` / `7.49e-6` / `11.3 s`** *(Strict ✓)* | `6.14e-5` / `2.17e-2` *(Official ✓)* | **`3.60e-8` / `1.61e-5`** *(Strict ✓)* |
-| **`1JCU`** | 1,042 | 4,774 | 415 | `1.71e-3` / `5.93e-2` / `220.4 s` *(Fail)* | `3.99e-5` / `3.02e-2` / `14.7 s` *(Official ✓; `9.70e-6` 1-pass)* | `1.58e-4` / `4.56e-2` *(Official ✓)* | **`3.60e-8` / `1.60e-5`** *(Strict ✓)* |
-| **`1AP8`** | 1,067 | 5,047 | 425 | `1.93e-3` / `7.94e-2` / `182.6 s` *(Fail)* | `4.27e-5` / `3.78e-2` / `15.1 s` *(Official ✓)* | **`1.90e-8` / `1.12e-5`** *(Strict ✓)* | **`1.77e-6` / `4.84e-3`** *(Strict ✓)* |
-| **`1EZA`** | 1,297 | 6,138 | 517 | `1.29e-3` / `4.99e-2` / `332.3 s` *(Fail)* | **`1.70e-8` / `9.03e-6` / `23.3 s`** *(Strict ✓)* | **`1.70e-8` / `9.03e-6`** *(Strict ✓, `35.6 s`)* | **`1.50e-8` / `9.28e-6`** *(Strict ✓)* |
-| **`1AH2`** | 1,347 | 6,427 | 537 | `3.65e-3` / `8.41e-2` / `277.8 s` *(Fail)* | `2.13e-4` / `1.44e-1` / `25.0 s` *(Official ✓; `3.25e-3` 1-step)* | `1.39e-4` / `7.53e-2` *(Official ✓)* | `1.20e-4` / `4.07e-2` *(Official ✓)* |
+| PDB ID | Atoms ($N$) | Edges ($M$) | Torsions ($D_{\mathrm{var}}$) | `MDGP.jl` Alg. 3 (`MDE` / `LDE`) | `cuNLS` (`MDE` / `LDE`) | `Nemotron 3.5 Super VL` (`MDE` / `LDE`) | `Nemotron 3 Nano` (`MDE` / `LDE`) | `Nemotron 3 Nano LoRA` (`MDE` / `LDE`) |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |
+| **`2VB5`** | 502 | 2,268 | 199 | `1.06e-3` / `5.10e-2` *(Fail)* | **`6.76e-7` / `9.31e-4`** *(Strict ✓)* | **`1.60e-8` / `9.75e-6`** *(Strict ✓)* | `9.55e-5` / `4.37e-2` *(Official ✓)* | **`1.50e-8` / `9.75e-6`** *(Strict ✓)* |
+| **`1A66`** | 892 | 4,023 | 355 | `1.70e-3` / `4.59e-2` *(Fail)* | **`2.70e-8` / `7.49e-6`** *(Strict ✓)* | **`3.60e-8` / `1.61e-5`** *(Strict ✓)* | `8.59e-4` / `3.36e-1` *(Official ✓)* | `6.14e-5` / `2.17e-2` *(Official ✓)* |
+| **`1JCU`** | 1,042 | 4,774 | 415 | `1.71e-3` / `5.93e-2` *(Fail)* | `3.99e-5` / `3.02e-2` *(Official ✓)* | **`3.60e-8` / `1.60e-5`** *(Strict ✓)* | `6.43e-4` / `1.42e-1` *(Official ✓)* | `1.58e-4` / `4.56e-2` *(Official ✓)* |
+| **`1AP8`** | 1,067 | 5,047 | 425 | `1.93e-3` / `7.94e-2` *(Fail)* | `4.27e-5` / `3.78e-2` *(Official ✓)* | **`1.77e-6` / `4.84e-3`** *(Strict ✓)* | `1.45e-4` / `5.47e-2` *(Official ✓)* | **`1.90e-8` / `1.12e-5`** *(Strict ✓)* |
+| **`1EZA`** | 1,297 | 6,138 | 517 | `1.29e-3` / `4.99e-2` *(Fail)* | **`1.70e-8` / `9.03e-6`** *(Strict ✓)* | **`1.50e-8` / `9.28e-6`** *(Strict ✓)* | `2.26e-4` / `1.62e-1` *(Official ✓)* | **`1.70e-8` / `9.03e-6`** *(Strict ✓)* |
+| **`1AH2`** | 1,347 | 6,427 | 537 | `3.65e-3` / `8.41e-2` *(Fail)* | `2.13e-4` / `1.44e-1` *(Official ✓)* | `1.20e-4` / `4.07e-2` *(Official ✓)* | `9.71e-4` / `2.61e-1` *(Official ✓)* | `1.39e-4` / `7.53e-2` *(Official ✓)* |
 
 ---
 
@@ -351,30 +350,29 @@ in `MDjeep` in [Table 1](https://arxiv.org/html/2510.19970#S4.T1) of Secchin et 
 
 ### 5.1 Why Zero-Shot Small Agents Struggle — and How Synthetic + DAGGER SFT Fixes Them
 
-Transcript inspection reveals two failure modes in zero-shot `NVIDIA-Nemotron-3-Nano-30B-A3B-FP8`
-(~3B active parameters per token):
+Comparing zero-shot `Nemotron 3 Nano 30B` transcripts against the `Nemotron 3.5 Super VL` teacher
+trajectories reveals two failure modes in the unadapted 30B MoE model:
 1. **Skipping multi-scale Cartesian homotopy:** Jumping directly from `sample_conformations` into
    `solve_torsion_stage(flip_atoms=[...])` traps large backbones in tangled local minima
    ($\mathrm{LDE} \sim 2\text{-}8 \times 10^{-2}$ Å).
 2. **Stagnant post-submission retries:** Re-submitting the same trapped conformation instead of
    calling `inspect_candidate` and running targeted torsion/sign refinement.
 
-To eliminate both failure modes **without publishing model weights or touching a single real PDB
-structure**, `cunls_mdgp/synthetic.py` and `cunls_mdgp/sft.py` provide an end-to-end synthetic
-post-training pipeline:
+To eliminate both failure modes, `cunls_mdgp/synthetic.py` and `cunls_mdgp/sft.py` provide an
+end-to-end synthetic post-training pipeline **without touching a single real PDB structure**:
 
 * **Strictly Disjoint Procedural Fold Generator (`cunls_mdgp/synthetic.py`):** Synthesizes realistic
   $\alpha$-helical, $\beta$-hairpin, and mixed $\alpha / \beta$ tertiary backbones from `70` to
   `1,350` atoms (`SYNTH_*` identifiers; `sft.py` hard-asserts zero overlap with all benchmark PDB
   IDs).
-* **Clean Homotopy + DAGGER Recovery Rollouts (`data/sample_sft_trajectories.jsonl`):** Pairs clean
-  multi-scale continuation episodes with **DAGGER recovery prefixes** in which an injected premature
-  torsion projection leaves $\mathrm{LDE} \gt 10^{-2}$ Å, and cross-entropy loss is masked
-  exclusively onto `target_assistant_indices` (the expert recovery tool calls that diagnose,
-  untangle, and pass `strict_pass`). We bundle 4 representative GPU-verified synthetic trajectories
-  in `data/sample_sft_trajectories.jsonl` (`SYNTH_R14_S1017`, `SYNTH_R56_S1068`, `SYNTH_R195_S1136`,
-  and DAGGER recovery `SYNTH_R150_S1119`) so users can inspect the exact message/tool-call schema
-  before collecting a full training set.
+* **Clean Homotopy + DAGGER Recovery Rollouts (`data/sample_sft_trajectories.jsonl`):** Mirrors the
+  multi-scale continuation and post-submission recovery patterns observed in
+  `Nemotron 3.5 Super VL`, pairing clean continuation episodes with **DAGGER recovery prefixes** in
+  which an injected premature torsion projection leaves $\mathrm{LDE} \gt 10^{-2}$ Å and
+  cross-entropy loss is masked exclusively onto `target_assistant_indices`. We bundle 4
+  representative GPU-verified synthetic trajectories in `data/sample_sft_trajectories.jsonl`
+  (`SYNTH_R14_S1017`, `SYNTH_R56_S1068`, `SYNTH_R195_S1136`, and DAGGER recovery `SYNTH_R150_S1119`)
+  so users can inspect the exact supervision schema before collecting a full training set.
 * **Native-FP8 MoE LoRA Trainer (`FP8NemotronHExperts` in `cunls_mdgp/sft.py`):** Standard Hugging
   Face / PEFT loaders dequantize all `5,888` routed MoE expert matrices to BF16 (`~61 GiB`).
   `sft.py` streams safetensor shards directly into native 1-byte `float8_e4m3fn` (`~31.5 GiB` total
@@ -428,40 +426,42 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
   <img src="assets/nano_lora_training_and_ablation.png" alt="Disjoint Synthetic LoRA Training Curve and Post-Training Ablation" width="100%">
 </p>
 
-**Figure 3.** **(a)** Supervised action cross-entropy loss across 80 optimizer steps of rank-16 LoRA
-fine-tuning on `380` synthetic training actions (`78` held-out validation actions, `0` real PDBs),
-reducing held-out validation loss by **`18.6×` (`0.2058 → 0.01105`)**. **(b)** Ablation across
-post-training stages on all 30 `MDGP.jl` proteins: adding full-scale synthetic folds (`70–1,350`
-atoms) and DAGGER recovery prefixes lifts local `Nemotron-3-Nano` strict accuracy from
-**`43.3% → 90.0%` (`+46.7 pp`)** and solves **`3/6` paper-unsolved large proteins strictly** (`100%`
-officially).
+> **Figure 3 — Synthetic LoRA Training & Post-Training Ablation.** **(a)** Supervised action
+> cross-entropy loss across 80 optimizer steps of rank-16 LoRA fine-tuning on `380` synthetic
+> training actions (`78` held-out validation actions, `0` real PDBs), reducing validation loss from
+> `0.2058 → 0.01105`. **(b)** Comparison of `cuNLS` and `Nemotron 3.5 Super VL` (teacher) against
+> `Nemotron 3 Nano` post-training stages on all 30 `MDGP.jl` proteins: adding full-scale synthetic
+> folds (`70–1,350` atoms) and DAGGER recovery prefixes lifts `Nemotron 3 Nano LoRA` strict accuracy
+> from `43.3% → 90.0%` and solves `3/6` paper-unsolved large proteins strictly (`100%` officially).
 
-| Local `Nemotron-3-Nano-30B-A3B-FP8` Stage | Synthetic Training Mix (`0` Real PDBs) | Held-Out `val_loss` | Official Pass (`30`) | Strict Pass (`30`) | Paper-Unsolved Strict (`6`) |
+| Method / Post-Training Stage | Synthetic Training Mix (`0` Real PDBs) | Held-Out `val_loss` | Official Pass (`30`) | Strict Pass (`30`) | Paper-Unsolved Strict (`6`) |
 | --- | --- | ---: | :---: | :---: | :---: |
-| **Stage 0: Base Zero-Shot** (`--thinking off`) | None | `0.20579` | 29/30 (96.7%) | 13/30 (43.3%) | 0/6 (0.0%) |
-| **Stage 1: Rank-8 Clean-Homotopy LoRA** | Synthetic $\le 875$ atoms (clean trajectories only) | `0.02410` | 29/30 (96.7%) | 25/30 (83.3%) | 1/6 (16.7%) |
-| **Stage 2: Rank-16 Full-Scale + DAGGER LoRA** | Synthetic `70–1,350` atoms + DAGGER recovery prefixes | **`0.01105`** | **30/30 (100.0%)** | **27/30 (90.0%)** | **3/6 (50.0%)** |
+| **`cuNLS`** *(Coupled Homotopy)* | — | — | **30/30 (100.0%)** | **27/30 (90.0%)** | 3/6 (50.0%) |
+| **`Nemotron 3.5 Super VL`** *(Teacher)* | — | — | **30/30 (100.0%)** | **28/30 (93.3%)** | **5/6 (83.3%)** |
+| **`Nemotron 3 Nano`** *(Zero-Shot)* | None | `0.20579` | 29/30 (96.7%) | 13/30 (43.3%) | 0/6 (0.0%) |
+| **`Nemotron 3 Nano LoRA`** *(Rank-8, Stage 1)* | Synthetic $\le 875$ atoms (clean trajectories only) | `0.02410` | 29/30 (96.7%) | 25/30 (83.3%) | 1/6 (16.7%) |
+| **`Nemotron 3 Nano LoRA`** *(Rank-16, Stage 2)* | Synthetic `70–1,350` atoms + DAGGER recovery prefixes | **`0.01105`** | **30/30 (100.0%)** | **27/30 (90.0%)** | 3/6 (50.0%) |
 
 ### 5.3 Zero-Retraining Generalization on Two Blind NMR Benchmarks (28 Unseen Proteins)
 
 Because `SYNTH_*` training proteins were procedurally generated, a critical scientific question is
 whether the frozen rank-16 LoRA adapter genuinely learned generalizable **homotopy +
 chirality-recovery reasoning** rather than overfitting `MDGP.jl`'s restraint density. We evaluated
-the **exact same frozen adapter** (`val_loss = 0.01105`, zero re-training, zero hyperparameter or
-prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
+the **exact same frozen `Nemotron 3 Nano LoRA` adapter** (`val_loss = 0.01105`, zero retraining,
+zero hyperparameter or prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
 
-1. **Blind OOD Benchmark #1 — 16 Unseen All-Pairs VdW PDB Proteins
+1. **Blind OOD Benchmark #1 — 16 Unseen All-Pairs VdW PDB Proteins**
    ([`wdarocha/benchmarks`](https://github.com/wdarocha/benchmarks/tree/main/ibp-iabp-itbp), da
-   Rocha et al., [arXiv:2508.09143](https://arxiv.org/abs/2508.09143)):** `52–202` atoms (`1N9U`,
+   Rocha et al., [arXiv:2508.09143](https://arxiv.org/abs/2508.09143)): `52–202` atoms (`1N9U`,
    `2M6C`, `2RLG`, `2JMY`, `2M4K`, `1KUW`, `1KZS`, `2O3P`, `1UAO`, `1ID6`, `1O53`, `2JPK`, `1K43`,
-   `1BA4`, `2JOF`, `1TOS`) featuring **dense all-pairs $\binom{N}{2}$ van der Waals lower bounds**
-   (up to `20,301` edges per protein — 3–10× denser than `MDGP.jl`), N-terminal tri-protonated
-   `H1`/`H2`/`H3` topology, and ~80% unassigned chiral signs ($s_i = 0$), compared directly against
-   published **12-hour (`43,200 s` CPU/protein)** Interval Branch-and-Prune baselines (`iABP` and
-   `iTBP`).
-2. **Blind OOD Benchmark #2 — 8 Unseen Large [RCSB PDB](https://www.rcsb.org/) Solution-NMR Proteins
-   (`537–1,107` Atoms, `ddgpHCorder1` via
-   [`wdarocha/pdb-parser`](https://github.com/wdarocha/pdb-parser)):** Experimental NMR depositions
+   `1BA4`, `2JOF`, `1TOS`) featuring **dense all-pairs van der Waals lower bounds** ($\binom{N}{2}$
+   pairs, up to `20,301` edges per protein — 3–10× denser than `MDGP.jl`), N-terminal
+   tri-protonated `H1`/`H2`/`H3` topology, and ~80% unassigned chiral signs ($s_i = 0$), compared
+   directly against published **12-hour (`43,200 s` CPU/protein)** Interval Branch-and-Prune
+   baselines (`iABP` and `iTBP`).
+2. **Blind OOD Benchmark #2 — 8 Unseen Large [RCSB PDB](https://www.rcsb.org/) Solution-NMR
+   Proteins** (`537–1,107` atoms, `ddgpHCorder1` via
+   [`wdarocha/pdb-parser`](https://github.com/wdarocha/pdb-parser)): Experimental NMR depositions
    parsed directly from RCSB PDB (`1F40`, `1JWE`, `1E8L`, `1CFE`, `1SGO`, `1RCH`, `1OCA`, `2M8P`),
    **every single one above `MDGP.jl`'s 502-atom failure threshold**.
 
@@ -469,26 +469,24 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
   <img src="assets/mdgp_blind_generalization.png" alt="Blind Out-of-Distribution Generalization on 24 Unseen NMR Proteins" width="100%">
 </p>
 
-**Figure 4.** Zero-retraining blind out-of-distribution generalization of the frozen synthetic LoRA
-adapter. **(a)** On 16 unseen All-Pairs VdW PDB proteins
-([arXiv:2508.09143](https://arxiv.org/abs/2508.09143)), frozen LoRA lifts `Nemotron-3-Nano` from
-`62.5% → 93.8%` official (`15/15` submitted pass officially), `0.0% → 68.8%` at
-$\mathrm{MDE} \le 10^{-4}$, and `0.0% → 25.0%` strict (`68.7×` lower median `MDE`, winning `15/16`
-head-to-head), whereas 12-hour CPU `iABP` and `iTBP` reach `0.0%` strict. **(b)** On 8 unseen large
-RCSB NMR proteins (`537–1,107` atoms), frozen LoRA lifts `Nemotron-3-Nano` from **`75.0% → 100.0%`
-official and `12.5% → 75.0%` strict (`6.0×` lift, `17,910×` lower median `LDE`, winning `8/8`
-head-to-head)**.
+> **Figure 4 — Blind Out-of-Distribution Generalization.** **(a)** On 16 unseen All-Pairs VdW PDB
+> proteins ([arXiv:2508.09143](https://arxiv.org/abs/2508.09143)), `Nemotron 3 Nano LoRA` improves
+> over zero-shot `Nemotron 3 Nano` from `62.5% → 93.8%` official, `0.0% → 68.8%` at
+> $\mathrm{MDE} \le 10^{-4}$, and `0.0% → 25.0%` strict, whereas 12-hour CPU `iABP` and `iTBP` reach
+> `0.0%` strict. **(b)** On 8 unseen large RCSB NMR proteins (`537–1,107` atoms),
+> `Nemotron 3 Nano LoRA` lifts solve rates from `75.0% → 100.0%` official and `12.5% → 75.0%`
+> strict.
 
 | Blind Out-of-Distribution Benchmark | Method / Workflow | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | High-Precision ($\mathrm{MDE} \le 10^{-4}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$ Å) | Median `MDE` | Median `LDE` (Å) |
 | --- | --- | :---: | :---: | :---: | ---: | ---: |
 | **Blind #1: 16 All-Pairs VdW PDBs** *(arXiv:2508.09143, up to 20,301 edges)* | `iABP` *(Published 12h CPU)* | 14/16 (87.5%) | 14/16 (87.5%) | 0/16 (0.0%) | `4.19e-5` | `1.13e-1` |
 | | `iTBP` *(Published 12h CPU)* | **16/16 (100%)** | **16/16 (100%)** | 0/16 (0.0%) | `4.54e-5` | `1.07e-1` |
-| | `Nemotron-3-Nano` *(Zero-Shot + `cuNLS` harness)* | 10/16 (62.5%) | 0/16 (0.0%) | 0/16 (0.0%) | `7.56e-4` | `2.74e-1` |
-| | **`Nemotron-3-Nano + Frozen LoRA`** *(`cuNLS` harness)* | **15/16 (93.8%)** | **11/16 (68.8%)** | **4/16 (25.0%)** | **`1.10e-5`** | **`5.64e-2`** |
-| | `cuNLS` Coupled Fixed *(no LLM, `28.4 s`)* | **16/16 (100%)** | 12/16 (75.0%) | **5/16 (31.2%)** | `1.09e-5` | `4.50e-2` |
-| **Blind #2: 8 Large RCSB NMR PDBs** *(`537–1,107` atoms, all $\gt 502$)* | `Nemotron-3-Nano` *(Zero-Shot + `cuNLS` harness)* | 6/8 (75.0%) | 2/8 (25.0%) | 1/8 (12.5%) | `3.31e-4` | `1.68e-1` |
-| | **`Nemotron-3-Nano + Frozen LoRA`** *(`cuNLS` harness)* | **8/8 (100%)** | **7/8 (87.5%)** | **6/8 (75.0%)** | **`2.30e-8`** | **`9.38e-6`** |
-| | `cuNLS` Coupled Fixed *(no LLM, `144.0 s`)* | **8/8 (100%)** | **7/8 (87.5%)** | **7/8 (87.5%)** | `1.55e-8` | `8.72e-6` |
+| | **`cuNLS`** *(`28.4 s` total)* | **16/16 (100%)** | 12/16 (75.0%) | **5/16 (31.2%)** | `1.09e-5` | `4.50e-2` |
+| | `Nemotron 3 Nano` *(Zero-Shot)* | 10/16 (62.5%) | 0/16 (0.0%) | 0/16 (0.0%) | `7.56e-4` | `2.74e-1` |
+| | **`Nemotron 3 Nano LoRA`** | **15/16 (93.8%)** | **11/16 (68.8%)** | **4/16 (25.0%)** | **`1.10e-5`** | **`5.64e-2`** |
+| **Blind #2: 8 Large RCSB NMR PDBs** (`537–1,107` atoms, all $\gt 502$) | **`cuNLS`** *(`144.0 s` total)* | **8/8 (100%)** | **7/8 (87.5%)** | **7/8 (87.5%)** | `1.55e-8` | `8.72e-6` |
+| | `Nemotron 3 Nano` *(Zero-Shot)* | 6/8 (75.0%) | 2/8 (25.0%) | 1/8 (12.5%) | `3.31e-4` | `1.68e-1` |
+| | **`Nemotron 3 Nano LoRA`** | **8/8 (100%)** | **7/8 (87.5%)** | **6/8 (75.0%)** | **`2.30e-8`** | **`9.38e-6`** |
 
 ---
 
@@ -500,27 +498,27 @@ head-to-head)**.
   <img src="assets/mdgp_trajectory_case_studies.png" alt="Recorded Tool-Step LDE Trajectories on 1AP8 and 1EZA" width="100%">
 </p>
 
-**Figure 5.** Recorded best-candidate `LDE` (Å, log scale) across issued tool calls on two
-paper-unsolved 1,000+ atom proteins. **(a) `1AP8` ($N = 1{,}067$, $M = 5{,}047$):** Zero-shot Nano
-skips Cartesian homotopy and stalls on `cand-2` ($\mathrm{LDE} = 5.47 \times 10^{-2}$ Å, Fail
-strict). LoRA-adapted Nano executes a 4-stage Cartesian continuation (`Steps 3–6`), submits `cand-6`
-($\mathrm{LDE} = 4.58 \times 10^{-2}$ Å, Official Pass / Strict Fail) at `Step 9`, then
-**self-corrects via iterative coupled NeRF torsion refinement (`Steps 10–15`)** down to **`cand-9`
-($\mathrm{MDE} = 1.90 \times 10^{-8}$, $\mathrm{LDE} = 1.12 \times 10^{-5}$ Å, Strict Pass)** —
-outperforming both deterministic `cuNLS` homotopy ($3.78 \times 10^{-2}$ Å) and
-`Nemotron-3.5-Super-VL` ($4.84 \times 10^{-3}$ Å). **(b) `1EZA` ($N = 1{,}297$, $M = 6{,}138$):**
-LoRA Nano inspects `cand-5` ($\mathrm{LDE} = 6.01 \times 10^{-2}$ Å) at `Step 7`, withholds
-premature submission, runs one additional coupled torsion stage to **`cand-6`
-($\mathrm{MDE} = 1.70 \times 10^{-8}$, $\mathrm{LDE} = 9.03 \times 10^{-6}$ Å)**, and passes
-strictly on its first submission (`Step 10`).
+> **Figure 5 — Recorded Tool-Step Trajectories.** Best-candidate `LDE` (Å, log scale) across issued
+> tool calls on two paper-unsolved 1,000+ atom proteins. **(a) `1AP8`** ($N = 1{,}067$,
+> $M = 5{,}047$): Zero-shot `Nemotron 3 Nano` skips Cartesian homotopy and stalls on `cand-2`
+> ($\mathrm{LDE} = 5.47 \times 10^{-2}$ Å, Fail strict). `Nemotron 3 Nano LoRA` executes a 4-stage
+> Cartesian continuation (`Steps 3–6`), submits `cand-6` ($\mathrm{LDE} = 4.58 \times 10^{-2}$ Å,
+> Official Pass / Strict Fail) at `Step 9`, then **self-corrects via iterative coupled NeRF torsion
+> refinement** (`Steps 10–15`) down to **`cand-9`** ($\mathrm{MDE} = 1.90 \times 10^{-8}$,
+> $\mathrm{LDE} = 1.12 \times 10^{-5}$ Å, Strict Pass) — outperforming both deterministic `cuNLS`
+> ($3.78 \times 10^{-2}$ Å) and `Nemotron 3.5 Super VL` ($4.84 \times 10^{-3}$ Å). **(b) `1EZA`**
+> ($N = 1{,}297$, $M = 6{,}138$): `Nemotron 3 Nano LoRA` inspects `cand-5`
+> ($\mathrm{LDE} = 6.01 \times 10^{-2}$ Å) at `Step 7`, withholds premature submission, runs one
+> additional coupled torsion stage to **`cand-6`** ($\mathrm{MDE} = 1.70 \times 10^{-8}$,
+> $\mathrm{LDE} = 9.03 \times 10^{-6}$ Å), and passes strictly on its first submission (`Step 10`).
 
 ### 6.2 Continuous-vs.-Combinatorial Boundary (`ddgpHCorder9`) and Future Directions
 
 Alongside the 8 large `ddgpHCorder1` RCSB proteins above, we also tested 4 alternate-ordering
-`ddgpHCorder9` stress instances (`1P7E`, `1D3Z`, `1GHH`, `1X0O`, `282–597` atoms). While the frozen
-LoRA adapter still cuts `MDE` roughly $2\times$ below zero-shot Nano on every submitted instance
-(e.g., `1D3Z`: `7.92e-3 → 2.56e-3`; `1GHH`: `5.91e-3 → 3.20e-3`), all continuous workflows (`cuNLS`
-Fixed, Zero-Shot Nano, and Frozen LoRA Nano) plateau at
+`ddgpHCorder9` stress instances (`1P7E`, `1D3Z`, `1GHH`, `1X0O`, `282–597` atoms). While
+`Nemotron 3 Nano LoRA` still cuts `MDE` roughly $2\times$ below zero-shot `Nemotron 3 Nano` on every
+submitted instance (e.g., `1D3Z`: `7.92e-3 → 2.56e-3`; `1GHH`: `5.91e-3 → 3.20e-3`), all continuous
+workflows (`cuNLS`, `Nemotron 3 Nano`, and `Nemotron 3 Nano LoRA`) plateau at
 $\mathrm{MDE} \approx 2.6\text{-}5.5 \times 10^{-3}$ (`0/4` official). Root-cause kinematic
 inspection explains why: in `ddgpHCorder9`, rigid zero-width torsions ($C_r^{\alpha}$ at
 $c_i \approx 177.3^\circ, w_i = 0$ and $N_r$ at $c_i \approx 2\text{-}6^\circ, w_i = 0$) step
@@ -553,9 +551,8 @@ This clean separation highlights three natural extensions on top of `cunls_mdgp`
   (`pycunls.AugmentedLagrangianMinimizer` + `BlockSparseCholesky`).
 * `cunls_mdgp/harness.py` — Stateful 7-tool scientific episode ledger with zero benchmark-threshold
   leakage and explicit-submission grading.
-* `cunls_mdgp/evaluate.py` — Multi-worker CLI benchmark runner supporting OpenAI-compatible
-  local/cloud LLM endpoints (`--mode llm`) and deterministic non-LLM ablation
-  (`--mode fixed-workflow`).
+* `cunls_mdgp/evaluate.py` — Multi-worker CLI benchmark runner supporting OpenAI-compatible LLM
+  endpoints (`--mode llm`) and deterministic non-LLM ablation (`--mode fixed-workflow`).
 * `cunls_mdgp/synthetic.py` & `cunls_mdgp/sft.py` — Disjoint procedural tertiary protein generator
   (`70–1,350` atoms), DAGGER recovery trajectory collector (`collect`), and hardware-adaptive
   native-FP8 MoE LoRA trainer (`train`).
