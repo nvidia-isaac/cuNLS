@@ -182,13 +182,13 @@ Chem.*, 1996), the exact Cartesian gradients of
 $\omega = \mathrm{atan2}\bigl(-(A \times B)\cdot \hat g, \thinspace A \cdot B\bigr)$ are free of
 trigonometric singularities:
 
-$$
-\nabla_{x_a}\omega = -\frac{\lVert g \rVert}{\lVert A \rVert^2} A, \qquad \nabla_{x_d}\omega = \frac{\lVert g \rVert}{\lVert B \rVert^2} B,
-$$
+<div align="center">
 
-$$
-\nabla_{x_b}\omega = \left(\frac{f \cdot g}{\lVert g \rVert^2} - 1\right)\nabla_{x_a}\omega - \frac{h \cdot g}{\lVert g \rVert^2}\nabla_{x_d}\omega, \qquad \nabla_{x_c}\omega = -\left(\nabla_{x_a}\omega + \nabla_{x_b}\omega + \nabla_{x_d}\omega\right).
-$$
+$\displaystyle \nabla_{x_a}\omega = -\frac{\lVert g \rVert}{\lVert A \rVert^2} A, \qquad \nabla_{x_d}\omega = \frac{\lVert g \rVert}{\lVert B \rVert^2} B,$
+
+$\displaystyle \nabla_{x_b}\omega = \left(\frac{f \cdot g}{\lVert g \rVert^2} - 1\right)\nabla_{x_a}\omega - \frac{h \cdot g}{\lVert g \rVert^2}\nabla_{x_d}\omega, \qquad \nabla_{x_c}\omega = -\left(\nabla_{x_a}\omega + \nabla_{x_b}\omega + \nabla_{x_d}\omega\right).$
+
+</div>
 
 When $s_i = 0$ (unassigned chiral sign), Stage A penalizes $\cos\omega_i$ outside
 $[\cos(c_i + w_i), \cos(c_i - w_i)]$ via the chain rule
@@ -202,9 +202,11 @@ $p_k = x_{p_1(k)}$, rotating variable torsion $\omega_k$ rigidly rotates the dow
 $\lbrace v \ge k\rbrace$ while leaving $\lbrace u \lt k\rbrace$ fixed. Consequently, for any
 restraint edge $e = (u, v)$ with $u \lt v$ and $r_{uv} = \lVert x_u - x_v \rVert_2$:
 
-$$
-\frac{\partial (x_u - x_v)}{\partial \omega_k} = -\mathbf{1}[u \lt k \le v]\thinspace \bigl(\hat u_k \times (x_v - p_k)\bigr), \qquad \frac{\partial r_{uv}}{\partial \omega_k} = \frac{(x_u - x_v)^\top}{r_{uv}}\thinspace \frac{\partial (x_u - x_v)}{\partial \omega_k}.
-$$
+<div align="center">
+
+$\displaystyle \frac{\partial (x_u - x_v)}{\partial \omega_k} = -\mathbf{1}[u \lt k \le v]\thinspace \bigl(\hat u_k \times (x_v - p_k)\bigr), \qquad \frac{\partial r_{uv}}{\partial \omega_k} = \frac{(x_u - x_v)^\top}{r_{uv}}\thinspace \frac{\partial (x_u - x_v)}{\partial \omega_k}.$
+
+</div>
 
 Precomputing ancestor membership intervals once per protein reduces each nonzero Jacobian entry in
 `_nerf_edge_residual_jac_kernel` (`cunls_mdgp/gpu_solver.py`) to a single 3D cross product and dot
