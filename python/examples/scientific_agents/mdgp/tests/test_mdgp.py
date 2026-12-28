@@ -217,21 +217,39 @@ def test_bundled_sft_shards_and_synthetic_protein_export(tmp_path):
     saved_dir = save_mdgp_instance(inst, tmp_path)
     reloaded = load_mdgp_instance(saved_dir)
     assert evaluate_conformation(coords_gt, reloaded)["strict_pass"] is True
+    assert np.array_equal(reloaded.edges, inst.edges)
+    assert np.array_equal(reloaded.is_predecessor_edge, inst.is_predecessor_edge)
+    assert np.allclose(reloaded.bounds[:, 0], inst.bounds[:, 0], atol=1.0e-6)
+    finite_hi = np.isfinite(inst.bounds[:, 1])
+    assert np.array_equal(np.isfinite(reloaded.bounds[:, 1]), finite_hi)
+    assert np.allclose(reloaded.bounds[finite_hi, 1], inst.bounds[finite_hi, 1], atol=1.0e-6)
+    _, _, _, _, refs_orig = build_torsion_problem(inst, coords_gt[None, :, :])
+    _, _, _, _, refs_reload = build_torsion_problem(reloaded, coords_gt[None, :, :])
+    assert refs_reload["active_edges"] == refs_orig["active_edges"]
+
+    # Zero-width synthetic torsions normalize sampled dihedrals cleanly across seeds
+    for z_seed in (3, 17, 42, 108):
+        inst_z, coords_z = make_synthetic_mdgp_instance(
+            n_residues=8, seed=z_seed, fold_family="globular_coil", torsion_width_deg=0.0
+        )
+        assert evaluate_conformation(coords_z, inst_z)["strict_pass"] is True
+
     for sub in sorted((data_root / "synthetic_proteins").iterdir()):
         if sub.is_dir():
             loaded_ex = load_mdgp_instance(sub)
             assert loaded_ex.n_atoms >= 90
 
-    # filter_sft_episode rejects benchmark PDBs
-    with pytest.raises(ValueError, match="forbidden"):
-        filter_sft_episode(
-            instance_name="1EZA",
-            n_atoms=1297,
-            n_residues=259,
-            outcome={"strict_pass": True, "mde": 0.0, "lde": 0.0},
-            raw_messages=[],
-            tool_schemas=[],
-        )
+    # filter_sft_episode rejects both MDGP-30 and documented OOD benchmark PDBs (bare & _HC1)
+    for forbidden_id in ("1EZA", "1F40", "1JWE", "1E8L", "1F40_HC1", "1N9U"):
+        with pytest.raises(ValueError, match="forbidden"):
+            filter_sft_episode(
+                instance_name=forbidden_id,
+                n_atoms=647,
+                n_residues=129,
+                outcome={"strict_pass": True, "mde": 0.0, "lde": 0.0},
+                raw_messages=[],
+                tool_schemas=[],
+            )
 
 
 def test_torsion_problem_retains_third_predecessor_edges():
@@ -331,8 +349,8 @@ def test_official_and_strict_grading_gates():
     inst_hi_mde = replace(inst, bounds=tweaked_bounds2)
     ev_hi_mde = evaluate_conformation(coords_gt, inst_hi_mde)
     assert ev_hi_mde["lde"] <= 1.0e-2
-    if ev_hi_mde["mde"] > 1.0e-3:
-        assert ev_hi_mde["official_pass"] is False
+    assert ev_hi_mde["mde"] > 1.0e-3
+    assert ev_hi_mde["official_pass"] is False
 
 
 def test_filter_sft_episode_handles_malformed_json_gracefully():
@@ -401,25 +419,101 @@ def test_disjoint_sft_splits_and_directory_resolution(tmp_path):
             if not line.strip():
                 continue
             row = json.loads(line)
-            for m in row["messages"]:
+            for i_m, m in enumerate(row["messages"]):
                 if m.get("role") == "tool" and m.get("name") == "submit_conformation":
                     payload = json.loads(m["content"])
                     for leak_k in ("official_pass", "joint_distance_pass", "strict_pass"):
                         assert leak_k not in payload
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    tcalls = m["tool_calls"]
+                    tslice = []
+                    j_m = i_m + 1
+                    while j_m < len(row["messages"]) and row["messages"][j_m].get("role") == "tool":
+                        tslice.append(row["messages"][j_m])
+                        j_m += 1
+                    assert len(tslice) == len(tcalls)
+                    for tc_m, tm_m in zip(tcalls, tslice):
+                        assert tm_m.get("tool_call_id") == tc_m.get("id")
+                        if tc_m["function"]["name"] == "solve_cartesian_stage":
+                            a_m = json.loads(tc_m["function"]["arguments"])
+                            out_m = json.loads(tm_m["content"])
+                            assert int(out_m["solver"]["iterations"]) <= int(
+                                a_m.get("max_iterations", 220)
+                            )
 
-    # Cross-split file passing and duplicate instance leakage must raise ValueError immediately
+    # Cross-split file passing, duplicate instance leakage, and torn/mismatched collector manifests fail fast
     with pytest.raises(ValueError, match="validation file"):
         _resolve_jsonl_shards(sft_dir / "val.jsonl", split="train")
     with pytest.raises(ValueError, match="training file"):
         _resolve_jsonl_shards(sft_dir / "train_part1.jsonl", split="val")
 
-    dup_tr = tmp_path / "train.jsonl"
-    dup_va = tmp_path / "val.jsonl"
+    dup_tr = tmp_path / "train_custom.jsonl"
+    dup_va = tmp_path / "val_custom.jsonl"
     dup_tr.write_text('{"instance": "SYNTH_DUP_1", "split": "train", "messages": [], "tools": []}\n', encoding="utf-8")
     dup_va.write_text('{"instance": "SYNTH_DUP_1", "split": "validation", "messages": [], "tools": []}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="instance leakage"):
-        _assert_disjoint_train_val_shards(tmp_path, tmp_path)
+        _assert_disjoint_train_val_shards(dup_tr, dup_va)
+
+    torn_dir = tmp_path / "torn_collect"
+    torn_dir.mkdir()
+    (torn_dir / "train.jsonl").write_text('{"instance": "SYNTH_A", "split": "train", "messages": [], "tools": []}\n', encoding="utf-8")
+    (torn_dir / "val.jsonl").write_text('{"instance": "SYNTH_B", "split": "validation", "messages": [], "tools": []}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="dataset_manifest.json"):
+        _assert_disjoint_train_val_shards(torn_dir, torn_dir)
+    (torn_dir / "dataset_manifest.json").write_text(
+        '{"generation_id": "gen1", "train_sha256": "deadbeef", "val_sha256": "deadbeef"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="SHA-256"):
+        _assert_disjoint_train_val_shards(torn_dir, torn_dir)
 
     # Teacher/hybrid collection without --teacher-model must fail fast before creating files
     with pytest.raises(ValueError, match="teacher-model"):
         collect_synthetic_sft_dataset(tmp_path / "unused_out", source="teacher", teacher_model=None)
+
+
+def test_nonfinite_evaluation_and_cost_helper_parity(tmp_path):
+    """Non-finite coordinates return full schema & serialize cleanly; _eval_problem_cost matches cuNLS."""
+    import json
+
+    import pycunls
+    from cunls_mdgp.gpu_solver import _eval_problem_cost, build_cartesian_problem
+    from cunls_mdgp.harness import _json_safe
+
+    inst, coords_gt = make_synthetic_mdgp_instance(n_residues=6, seed=13)
+    ev_fin = evaluate_conformation(coords_gt, inst)
+    nan_coords = np.full_like(coords_gt, np.nan)
+    ev_nan = evaluate_conformation(nan_coords, inst)
+    assert set(ev_nan.keys()) == set(ev_fin.keys())
+    assert ev_nan["finite"] is False
+
+    audit_file = tmp_path / "audit.jsonl"
+    harness = MDGPHarness(inst, audit_path=audit_file)
+    reg = harness._register_ensemble_and_best_candidate(
+        nan_coords[None, :, :], "nan_stage", {"iterations": 0}
+    )
+    dumped = json.dumps(_json_safe(reg), allow_nan=False)
+    parsed = json.loads(dumped)
+    assert parsed["best_candidate"]["mde"] is None
+    assert parsed["ensemble_median_mde"] is None
+    sub_nan = harness.execute("submit_conformation", {"candidate_id": reg["best_candidate_id"]})
+    assert sub_nan["mde"] is None
+    assert audit_file.is_file()
+
+    # Verify _eval_problem_cost matches MinimizerResult.initial_cost across L2, Huber, Cauchy, Trivial
+    perturbed = coords_gt.copy()
+    perturbed[3:, 0] += 0.35
+    stream = pycunls.CudaStream()
+    for loss_name in ("l2", "huber", "cauchy", "trivial"):
+        prob, _coords_wp, _refs = build_cartesian_problem(
+            inst, perturbed[None, :, :], loss=loss_name, loss_scale=0.05
+        )
+        helper_cost = _eval_problem_cost(prob, stream, loss_name, 0.05)
+        opts = pycunls.LevenbergMarquardtMinimizerOptions()
+        opts.base_options.max_num_iterations = 1
+        solver_initial_cost = float(
+            pycunls.LevenbergMarquardtMinimizer(opts).minimize(stream, prob).initial_cost
+        )
+        assert np.isclose(helper_cost, solver_initial_cost, rtol=1.0e-5, atol=1.0e-7), (
+            f"loss={loss_name}: helper={helper_cost} vs solver={solver_initial_cost}"
+        )

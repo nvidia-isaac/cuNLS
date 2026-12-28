@@ -23,6 +23,7 @@ from cunls_mdgp.kinematics import (
     _build_rigid_pocket_rules,
     _compute_descendant_mask,
     _compute_rigid_edge_mask,
+    _tighten_third_predecessor_bounds,
 )
 
 
@@ -140,6 +141,12 @@ def make_synthetic_mdgp_instance(
                 phi = float(rng.normal(-66.0, 16.0))
                 psi = float(rng.normal(-32.0, 16.0))
 
+        phi = ((phi + 180.0) % 360.0) - 180.0
+        if phi <= -180.0:
+            phi = 180.0
+        psi = ((psi + 180.0) % 360.0) - 180.0
+        if psi <= -180.0:
+            psi = 180.0
         if abs(phi) < 15.0:
             phi = -35.0
         if abs(psi) < 15.0:
@@ -291,7 +298,7 @@ def make_synthetic_mdgp_instance(
         is_pred_list.append(pred_flag)
         is_vdw_list.append(vdw_flag)
 
-    # 1. Exact base triangle + predecessor frame edges (l1, v), (l2, v), and rigid (l3, v) when width == 0
+    # 1. Exact base triangle + immediate predecessor edges (p1, v), (p2, v), and zero-width (p3, v)
     for a, b in ((0, 1), (0, 2), (1, 2)):
         d_exact = float(np.linalg.norm(coords_gt[a] - coords_gt[b]))
         pred_pairs.add((a, b))
@@ -299,7 +306,8 @@ def make_synthetic_mdgp_instance(
 
     seen_pairs = set(pred_pairs)
     for v in range(3, n_atoms):
-        for p_col in (0, 1):
+        p_cols = (0, 1, 2) if widths_deg[v] == 0.0 else (0, 1)
+        for p_col in p_cols:
             p = int(predecessors[v, p_col])
             key = (min(p, v), max(p, v))
             if key not in seen_pairs:
@@ -371,21 +379,36 @@ def make_synthetic_mdgp_instance(
 
     base_edges = np.asarray(edges_list, dtype=np.int32)
     base_bounds = np.asarray(bounds_list, dtype=np.float64)
-    edges = np.concatenate([base_edges, edges_noe, edges_vdw], axis=0)
-    bounds = np.concatenate([base_bounds, bounds_noe, bounds_vdw], axis=0)
-    is_pred = np.concatenate(
-        [
-            np.asarray(is_pred_list, dtype=bool),
-            np.zeros(len(edges_noe) + len(edges_vdw), dtype=bool),
-        ]
+    unsorted_edges = np.concatenate([base_edges, edges_noe, edges_vdw], axis=0)
+    unsorted_bounds = np.concatenate([base_bounds, bounds_noe, bounds_vdw], axis=0)
+
+    # Partition & sort edges and tighten (p3, v) bounds identically to load_mdgp_instance
+    p1_sets: list[set[int]] = [set(), {0}, {0, 1}] + [
+        {int(predecessors[i, 0]), int(predecessors[i, 1]), int(predecessors[i, 2])}
+        for i in range(3, n_atoms)
+    ]
+    group_pred, group_nonpred, group_vdw = [], [], []
+    for k in range(len(unsorted_edges)):
+        u_k, v_k = int(unsorted_edges[k, 0]), int(unsorted_edges[k, 1])
+        lo_k, hi_k = float(unsorted_bounds[k, 0]), float(unsorted_bounds[k, 1])
+        if (v_k in p1_sets[u_k]) or (u_k in p1_sets[v_k]):
+            group_pred.append((v_k, u_k, k, u_k, v_k, lo_k, hi_k))
+        elif math.isfinite(hi_k):
+            group_nonpred.append((v_k, u_k, k, u_k, v_k, lo_k, hi_k))
+        else:
+            group_vdw.append((v_k, u_k, k, u_k, v_k, lo_k, math.inf))
+    ordered_rows = sorted(group_pred) + sorted(group_nonpred) + sorted(group_vdw)
+
+    edges = np.array([(r[3], r[4]) for r in ordered_rows], dtype=np.int32)
+    raw_bounds = np.array([(r[5], r[6]) for r in ordered_rows], dtype=np.float64)
+    bounds = _tighten_third_predecessor_bounds(
+        inst_name, edges, predecessors, raw_bounds, DEFAULT_TOL_EXACT
     )
-    is_vdw = np.concatenate(
-        [
-            np.asarray(is_vdw_list, dtype=bool),
-            np.zeros(len(edges_noe), dtype=bool),
-            np.ones(len(edges_vdw), dtype=bool),
-        ]
+    is_pred = np.array(
+        [(int(v) in p1_sets[int(u)]) or (int(u) in p1_sets[int(v)]) for u, v in edges],
+        dtype=bool,
     )
+    is_vdw = ~np.isfinite(bounds[:, 1])
     is_exact = (bounds[:, 1] - bounds[:, 0]) <= DEFAULT_TOL_EXACT
     edge_seq_sep = np.abs(residue_ids[edges[:, 0]] - residue_ids[edges[:, 1]]).astype(np.int32)
 
@@ -419,7 +442,7 @@ def make_synthetic_mdgp_instance(
         n_edges=len(edges),
         edges=edges,
         bounds=bounds,
-        raw_bounds=bounds.copy(),
+        raw_bounds=raw_bounds,
         is_predecessor_edge=is_pred,
         is_vdw_edge=is_vdw,
         is_exact_edge=is_exact,

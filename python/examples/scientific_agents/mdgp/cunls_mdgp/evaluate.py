@@ -35,7 +35,13 @@ from typing import Any
 
 from openai import OpenAI
 
-from cunls_mdgp.harness import HARNESS_NAME, SYSTEM_PROMPT, MDGPHarness, tools
+from cunls_mdgp.harness import (
+    HARNESS_NAME,
+    SYSTEM_PROMPT,
+    MDGPHarness,
+    _json_safe,
+    tools,
+)
 from cunls_mdgp.kinematics import MDGPInstance, load_mdgp_instance
 
 _DUMMY_API_KEYS = {"", "empty", "none", "token-local", "dummy", "local"}
@@ -270,36 +276,38 @@ def run_llm_episode(
         tcalls = msg.tool_calls or []
 
         if tcalls:
-            assistant_entry["tool_calls"] = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    },
-                }
-                for tc in tcalls
-            ]
-            messages.append(assistant_entry)
-
+            executed_tcalls: list[dict[str, Any]] = []
+            tool_messages: list[dict[str, Any]] = []
             for tc in tcalls:
                 tool_calls_count += 1
+                executed_tcalls.append(
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                )
                 if gpu_lock is not None:
                     with gpu_lock:
                         res = harness.execute(tc.function.name, tc.function.arguments)
                 else:
                     res = harness.execute(tc.function.name, tc.function.arguments)
-                messages.append(
+                tool_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "name": tc.function.name,
-                        "content": json.dumps(res, allow_nan=False),
+                        "content": json.dumps(_json_safe(res), allow_nan=False),
                     }
                 )
                 if harness.done:
                     break
+            assistant_entry["tool_calls"] = executed_tcalls
+            messages.append(assistant_entry)
+            messages.extend(tool_messages)
             if turn == max_turns - 1 and not harness.submissions and not harness.done:
                 messages.append(
                     {
@@ -456,7 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "episodes": records,
             }
             (args.output / "summary.json").write_text(
-                json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+                json.dumps(_json_safe(summary), indent=2, allow_nan=False) + "\n", encoding="utf-8"
             )
     else:
         order_map = {inst.name: i for i, inst in enumerate(instances)}
@@ -489,7 +497,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "episodes": records,
                 }
                 (args.output / "summary.json").write_text(
-                    json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+                    json.dumps(_json_safe(summary), indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8",
                 )
 
     return 0

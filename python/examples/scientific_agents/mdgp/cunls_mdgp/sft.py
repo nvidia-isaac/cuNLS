@@ -30,6 +30,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import time
 import uuid
 from collections.abc import Sequence
@@ -38,6 +39,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+from cunls_mdgp.kinematics import OFFICIAL_TOL_LDE, STRICT_TOL_MDE
 
 if TYPE_CHECKING:
     from cunls_mdgp.harness import MDGPHarness
@@ -52,17 +55,43 @@ MDGP_BENCHMARK_PDB_IDS = frozenset(
     }
 )
 
-# Blind out-of-distribution PDB identifiers (wdarocha all-pairs VdW + RCSB NMR HC1/HC9) — also forbidden.
-OOD_BENCHMARK_PDB_IDS = frozenset(
+# All held-out out-of-distribution PDB identifiers (16 All-Pairs VdW + 8 Large RCSB NMR + HC9 stress
+# + additional wdarocha/RCSB benchmark depositions, both bare and _HC1/_HC9 suffixed) — forbidden.
+_OOD_BASE_PDB_IDS = frozenset(
     {
-        "1FW5", "1L2Y", "1UAO", "1W4E", "1DEC", "1ID6", "1AGG", "1ACW",
-        "1PNH", "1Q2K", "1AML", "1A11", "1BA4", "1DX0", "1FVL", "1B4G",
-        "2JMY_HC1", "2K42_HC1", "2K5V_HC1", "2L2P_HC1", "2L6B_HC1", "2LOJ_HC1", "2M2J_HC1", "2M8P_HC1",
-        "2JMY_HC9", "2K42_HC9", "2L2P_HC9", "2LOJ_HC9",
+        # Blind #1: 16 All-Pairs VdW PDBs (arXiv:2508.09143 / wdarocha/benchmarks)
+        "1N9U", "2M6C", "2RLG", "2JMY", "2M4K", "1KUW", "1KZS", "2O3P",
+        "1UAO", "1DNG", "1ID6", "1O53", "2JPK", "1CKZ", "2JOF", "1TOS",
+        # Blind #2: 8 Large RCSB NMR PDBs (ddgpHCorder1)
+        "1F40", "1JWE", "1E8L", "1CFE", "1SGO", "1RCH", "1OCA", "2M8P",
+        # Section 6.2 ddgpHCorder9 stress instances + additional wdarocha/RCSB depositions
+        "1P7E", "1D3Z", "1GHH", "1X0O",
+        "1FW5", "1L2Y", "1W4E", "1DEC", "1AGG", "1ACW", "1PNH", "1Q2K",
+        "1AML", "1A11", "1BA4", "1DX0", "1FVL", "1B4G",
+        "2K42", "2K5V", "2L2P", "2L6B", "2LOJ", "2M2J",
     }
+)
+OOD_BENCHMARK_PDB_IDS = frozenset(
+    _OOD_BASE_PDB_IDS
+    | {f"{pdb}_HC1" for pdb in _OOD_BASE_PDB_IDS}
+    | {f"{pdb}_HC9" for pdb in _OOD_BASE_PDB_IDS}
 )
 
 ALL_FORBIDDEN_EVAL_PDB_IDS = MDGP_BENCHMARK_PDB_IDS | OOD_BENCHMARK_PDB_IDS
+
+
+def _is_forbidden_benchmark_id(instance_name: str) -> bool:
+    """Return ``True`` if ``instance_name`` matches any benchmark PDB ID (exact or ``<PDB>_*``)."""
+    norm = str(instance_name or "").strip().upper()
+    if not norm:
+        return False
+    if norm in ALL_FORBIDDEN_EVAL_PDB_IDS:
+        return True
+    if not norm.startswith("SYNTH_"):
+        base = norm.split("_", 1)[0]
+        if base in ALL_FORBIDDEN_EVAL_PDB_IDS:
+            return True
+    return False
 
 
 def _utc_now() -> str:
@@ -593,15 +622,15 @@ def run_synthetic_expert_episode(
                 harness,
                 "solve_torsion_stage",
                 {
-                    "source_id": best_cid,
-                    "top_k": 1,
+                    "source_id": tor["ensemble_id"],
+                    "top_k": 4,
                     "flip_atoms": top_flip,
                     "loss": "huber",
                     "max_inner_iterations": 70,
                     "window_sweeps": 3,
                 },
                 reasoning=(
-                    f"LDE={cur_lde:.2e} exceeds 0.01 A and coupled_ambiguous_sign_atoms={top_flip} show "
+                    f"LDE={cur_lde:.2e} exceeds 0.01 and coupled_ambiguous_sign_atoms={top_flip} show "
                     "non-trivial kinematic violation coupling. Testing targeted sign-flip Huber torsion polish."
                 ),
             )
@@ -634,7 +663,7 @@ def run_synthetic_expert_episode(
                     "max_iterations": 280,
                 },
                 reasoning=(
-                    f"Residual LDE={cur_lde:.2e} > 0.01 A indicates local NeRF basin strain. "
+                    f"Residual LDE={cur_lde:.2e} > 0.01 indicates local NeRF basin strain. "
                     f"Executing cross-manifold bounce: relaxing torsion ensemble '{tor['ensemble_id']}' "
                     f"in Cartesian space with loss='{bounce_loss}', pred_weight=16.0, dihedral_weight=3.0."
                 ),
@@ -676,7 +705,7 @@ def run_synthetic_expert_episode(
             {"candidate_id": best_cid},
             reasoning=(
                 f"Candidate '{best_cid}' is stereochemically valid with MDE={final_ev['mde']:.2e} "
-                f"and LDE={final_ev['lde']:.2e} <= 0.01 A. Submitting '{best_cid}' as final conformation."
+                f"and LDE={final_ev['lde']:.2e} <= 0.01. Submitting '{best_cid}' as final conformation."
             ),
         )
     return harness.episode_outcome(), messages, skip_supervision_before_msg_idx
@@ -716,7 +745,9 @@ def _normalize_messages_for_thinking(
                     rc = raw_content
                     raw_content = ""
             if not rc and entry.get("tool_calls"):
-                tc0 = entry["tool_calls"][0]["function"]["name"]
+                first_tc = entry["tool_calls"][0]
+                fn0 = first_tc.get("function") if isinstance(first_tc, dict) else None
+                tc0 = str(fn0.get("name") if isinstance(fn0, dict) and fn0.get("name") else "tool")
                 rc = f"Proceeding with {tc0} based on current restraint diagnostics."
             if len(rc) > max_reasoning_chars:
                 half = (max_reasoning_chars - 12) // 2
@@ -751,11 +782,16 @@ def filter_sft_episode(
     lacks bounded ``<think>`` reasoning (when ``enable_thinking=True``), or performs
     redundant solver calls after convergence.
     """
-    if instance_name in ALL_FORBIDDEN_EVAL_PDB_IDS:
+    if _is_forbidden_benchmark_id(instance_name):
         raise ValueError(
             f"filter_sft_episode: benchmark PDB ID {instance_name} is forbidden in SFT data."
         )
-    if not outcome.get("strict_pass", False):
+    if not (
+        outcome.get("strict_pass", False)
+        and outcome.get("stereochemical_valid", True)
+        and float(outcome.get("mde", math.inf)) <= STRICT_TOL_MDE
+        and float(outcome.get("lde", math.inf)) <= OFFICIAL_TOL_LDE
+    ):
         return None
     clean_msgs = (
         _normalize_messages_for_thinking(raw_messages)
@@ -774,6 +810,78 @@ def filter_sft_episode(
         for idx in range(assistant_indices[0], len(clean_msgs))
     ):
         return None
+
+    # Validate turn-budget warnings and 1-to-1 executed tool-call alignment across the full transcript.
+    warn_indices = [
+        idx
+        for idx, m in enumerate(clean_msgs)
+        if m.get("role") == "user"
+        and "1 turn remaining" in str(m.get("content") or "").lower()
+    ]
+    if len(warn_indices) > 1:
+        return None
+    if len(warn_indices) == 1:
+        w_idx = warn_indices[0]
+        later_asst = [
+            idx
+            for idx in range(w_idx + 1, len(clean_msgs))
+            if clean_msgs[idx].get("role") == "assistant"
+        ]
+        if len(later_asst) != 1:
+            return None
+        w_calls = clean_msgs[later_asst[0]].get("tool_calls") or []
+        if not any(
+            isinstance(tc, dict)
+            and isinstance(tc.get("function"), dict)
+            and tc["function"].get("name") == "submit_conformation"
+            for tc in w_calls
+        ):
+            return None
+
+    for m_idx, m_chk in enumerate(clean_msgs):
+        if m_chk.get("role") != "assistant":
+            continue
+        tcs_chk = m_chk.get("tool_calls") or []
+        if not tcs_chk:
+            continue
+        tool_slice: list[dict[str, Any]] = []
+        j_chk = m_idx + 1
+        while j_chk < len(clean_msgs) and clean_msgs[j_chk].get("role") == "tool":
+            tool_slice.append(clean_msgs[j_chk])
+            j_chk += 1
+        if len(tool_slice) != len(tcs_chk):
+            return None
+        for tc_chk, tm_chk in zip(tcs_chk, tool_slice):
+            fn_chk = tc_chk.get("function") if isinstance(tc_chk, dict) else None
+            if not isinstance(fn_chk, dict) or not isinstance(fn_chk.get("name"), str):
+                return None
+            tc_id = tc_chk.get("id")
+            if tc_id is not None and tm_chk.get("tool_call_id") not in (None, tc_id):
+                return None
+            raw_args_chk = fn_chk.get("arguments", {})
+            if isinstance(raw_args_chk, str):
+                try:
+                    raw_args_chk = json.loads(raw_args_chk) if raw_args_chk.strip() else {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    return None
+            if not isinstance(raw_args_chk, dict):
+                return None
+            try:
+                tout_chk = json.loads(tm_chk.get("content", ""))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
+            if not isinstance(tout_chk, dict):
+                return None
+            if fn_chk["name"] == "solve_cartesian_stage":
+                solver_chk = tout_chk.get("solver")
+                if isinstance(solver_chk, dict):
+                    try:
+                        req_iters = int(raw_args_chk.get("max_iterations", 220))
+                        rep_iters = int(solver_chk.get("iterations", 0))
+                    except (TypeError, ValueError):
+                        return None
+                    if rep_iters > req_iters:
+                        return None
 
     prev_fsig: tuple[Any, ...] | None = None
     prev_cart_lde: float | None = None
@@ -833,8 +941,11 @@ def filter_sft_episode(
                         return None
                     if "seed" in args_i and int(args_i["seed"]) < 1:
                         return None
-                if fn_i == "solve_torsion_stage" and int(args_i.get("top_k", 6)) < 4:
-                    return None
+                if fn_i == "solve_torsion_stage":
+                    has_targeted_flip = bool(args_i.get("flip_atoms"))
+                    min_top_k = 1 if has_targeted_flip else 4
+                    if int(args_i.get("top_k", 6)) < min_top_k:
+                        return None
             except (TypeError, ValueError):
                 return None
             if fn_i in ("solve_cartesian_stage", "solve_torsion_stage"):
@@ -874,7 +985,11 @@ def filter_sft_episode(
                         prev_cart_was_global = True
                     elif lde_j < 5e-5:
                         converged_finite_cart_seen = True
-                if s_ok_j and lde_j < 1e-2:
+                if (
+                    s_ok_j
+                    and float(bc_j.get("mde", math.inf)) <= STRICT_TOL_MDE
+                    and lde_j <= OFFICIAL_TOL_LDE
+                ):
                     strict_valid_hit = True
             j_t += 1
     if not has_submit or extra_after_strict >= 2:
@@ -973,7 +1088,7 @@ def collect_synthetic_sft_dataset(
             ambiguous_sign_prob=amb_prob,
             torsion_width_deg=t_width,
         )
-        if inst.name in ALL_FORBIDDEN_EVAL_PDB_IDS:
+        if _is_forbidden_benchmark_id(inst.name):
             raise AssertionError(f"Forbidden benchmark ID collision: {inst.name}")
         return inst, n_res
 
@@ -1070,8 +1185,7 @@ def collect_synthetic_sft_dataset(
                     continue
                 split_i = "validation" if is_v_i else "train"
                 if is_v_i and len(val_rows) >= target_llm_val:
-                    split_i = "train"
-                    is_v_i = False
+                    continue
                 if not is_v_i and len(train_rows) >= target_llm_train:
                     continue
                 row_i = _format_row(inst_i, n_res_i, split_i, orig_i, rec_i, msgs_i, 0)
@@ -1172,7 +1286,10 @@ def collect_synthetic_sft_dataset(
         "train_sha256": hashlib.sha256(train_payload).hexdigest(),
         "val_sha256": hashlib.sha256(val_payload).hexdigest(),
     }
-    tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    tmp_manifest.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    # Remove any prior manifest before replacing shards so an interrupted retry leaves no committed
+    # manifest until both train.jsonl and val.jsonl from this generation are in place.
+    manifest_path.unlink(missing_ok=True)
     os.replace(tmp_train, train_path)
     os.replace(tmp_val, val_path)
     os.replace(tmp_manifest, manifest_path)
@@ -1237,11 +1354,22 @@ def _resolve_jsonl_shards(
     return resolved
 
 
-def _assert_disjoint_train_val_shards(
+def _load_verified_split_snapshot(
     train_jsonl: Path | Sequence[Path],
     val_jsonl: Path | Sequence[Path],
-) -> tuple[list[Path], list[Path]]:
-    """Verify resolved train and validation JSONL shards share neither file paths nor instance IDs."""
+) -> tuple[list[Path], list[Path], list[str], list[str]]:
+    """Read and pin exact train/val JSONL shard bytes while verifying manifest & split invariants.
+
+    Ensures:
+    1. Resolved training and validation shards share neither file paths nor synthetic instance IDs.
+    2. No benchmark PDB ID appears in either split.
+    3. If any shard directory comes from ``collect_synthetic_sft_dataset`` (contains
+       ``dataset_manifest.json`` or staged ``.*.tmp`` files, or holds both ``train.jsonl`` and
+       ``val.jsonl``), no incomplete ``.*.tmp`` files remain, ``dataset_manifest.json`` is present,
+       each shard's SHA-256 matches the committed manifest, and train/val share the same
+       ``generation_id``.
+    4. Exact verified lines are returned in memory so tokenization never re-opens files from disk.
+    """
     train_shards = _resolve_jsonl_shards(train_jsonl, split="train")
     val_shards = _resolve_jsonl_shards(val_jsonl, split="val")
     shared_files = {p.resolve() for p in train_shards} & {p.resolve() for p in val_shards}
@@ -1251,15 +1379,58 @@ def _assert_disjoint_train_val_shards(
             "Fix: provide disjoint train and validation shard paths."
         )
 
-    def _instances_in(shards: Sequence[Path], expected_row_split: str) -> set[str]:
+    def _read_and_verify_shards(
+        shards: Sequence[Path], expected_row_split: str, manifest_hash_key: str
+    ) -> tuple[set[str], list[str], set[str]]:
         insts: set[str] = set()
+        pinned_lines: list[str] = []
+        gen_ids: set[str] = set()
         for shard in shards:
-            for line in shard.read_text(encoding="utf-8").splitlines():
+            parent = shard.parent
+            if parent.is_dir():
+                stale_tmps = (
+                    list(parent.glob(".train.*.tmp"))
+                    + list(parent.glob(".val.*.tmp"))
+                    + list(parent.glob(".dataset_manifest.*.tmp"))
+                )
+                if stale_tmps:
+                    raise ValueError(
+                        f"sft::train: incomplete collection staging file(s) in {parent}: "
+                        f"{sorted(p.name for p in stale_tmps)}. "
+                        "Fix: re-run 'python -m cunls_mdgp.sft collect' into a clean directory."
+                    )
+            raw_bytes = shard.read_bytes()
+            manifest_file = parent / "dataset_manifest.json"
+            looks_like_collector_dir = (
+                shard.name in ("train.jsonl", "val.jsonl")
+                and (parent / "train.jsonl").exists()
+                and (parent / "val.jsonl").exists()
+            )
+            if manifest_file.exists():
+                manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                expected_sha = manifest.get(manifest_hash_key)
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if shard.name in ("train.jsonl", "val.jsonl") and expected_sha != actual_sha:
+                    raise ValueError(
+                        f"sft::train: {shard} SHA-256 ({actual_sha[:12]}...) does not match "
+                        f"{manifest_file} {manifest_hash_key} ({str(expected_sha)[:12]}...). "
+                        "Fix: ensure collection completed cleanly without partial overwrites."
+                    )
+                if manifest.get("generation_id"):
+                    gen_ids.add(str(manifest["generation_id"]))
+            elif looks_like_collector_dir:
+                raise ValueError(
+                    f"sft::train: collector directory {parent} has both train.jsonl and val.jsonl "
+                    "without a committed dataset_manifest.json (possible interrupted overwrite). "
+                    "Fix: complete 'python -m cunls_mdgp.sft collect' in a clean directory."
+                )
+
+            for line in raw_bytes.decode("utf-8").splitlines():
                 if not line.strip():
                     continue
                 row = json.loads(line)
                 inst_name = str(row.get("instance") or "")
-                if inst_name in ALL_FORBIDDEN_EVAL_PDB_IDS:
+                if _is_forbidden_benchmark_id(inst_name):
                     raise ValueError(
                         f"sft::train: benchmark PDB ID {inst_name} detected in SFT data ({shard})! "
                         "Fix: train strictly on synthetic polypeptide trajectories."
@@ -1272,16 +1443,36 @@ def _assert_disjoint_train_val_shards(
                     )
                 if inst_name:
                     insts.add(inst_name)
-        return insts
+                pinned_lines.append(line)
+        return insts, pinned_lines, gen_ids
 
-    train_instances = _instances_in(train_shards, "train")
-    val_instances = _instances_in(val_shards, "validation")
+    train_instances, train_lines, train_gens = _read_and_verify_shards(
+        train_shards, "train", "train_sha256"
+    )
+    val_instances, val_lines, val_gens = _read_and_verify_shards(
+        val_shards, "validation", "val_sha256"
+    )
+    if train_gens and val_gens and train_gens != val_gens:
+        raise ValueError(
+            f"sft::train: train generation_id {sorted(train_gens)} does not match validation "
+            f"generation_id {sorted(val_gens)}. "
+            "Fix: select train.jsonl and val.jsonl from the same completed collection run."
+        )
     overlap_instances = sorted(train_instances & val_instances)
     if overlap_instances:
         raise ValueError(
             f"sft::train: train/val instance leakage detected ({len(overlap_instances)} shared instances, "
             f"e.g. {overlap_instances[:5]}). Fix: regenerate disjoint train/val synthetic splits."
         )
+    return train_shards, val_shards, train_lines, val_lines
+
+
+def _assert_disjoint_train_val_shards(
+    train_jsonl: Path | Sequence[Path],
+    val_jsonl: Path | Sequence[Path],
+) -> tuple[list[Path], list[Path]]:
+    """Verify resolved train and validation JSONL shards share neither file paths nor instance IDs."""
+    train_shards, val_shards, _, _ = _load_verified_split_snapshot(train_jsonl, val_jsonl)
     return train_shards, val_shards
 
 
@@ -1292,18 +1483,22 @@ def _prepare_action_examples(
     *,
     enable_thinking: bool = False,
     split: str | None = None,
+    preloaded_lines: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Tokenize multi-turn tool episodes (across one or more JSONL shards) with prefix-verified masks."""
     examples: list[dict[str, Any]] = []
     dropped = 0
-    raw_lines: list[str] = []
-    for shard in _resolve_jsonl_shards(jsonl_path, split=split):
-        raw_lines.extend(shard.read_text(encoding="utf-8").splitlines())
+    if preloaded_lines is not None:
+        raw_lines = list(preloaded_lines)
+    else:
+        raw_lines = []
+        for shard in _resolve_jsonl_shards(jsonl_path, split=split):
+            raw_lines.extend(shard.read_text(encoding="utf-8").splitlines())
     for line in raw_lines:
         if not line.strip():
             continue
         row = json.loads(line)
-        if row.get("instance") in ALL_FORBIDDEN_EVAL_PDB_IDS:
+        if _is_forbidden_benchmark_id(str(row.get("instance") or "")):
             raise ValueError(
                 f"sft::train: benchmark PDB ID {row.get('instance')} detected in SFT data! "
                 "Fix: train strictly on synthetic polypeptide trajectories."
@@ -1311,6 +1506,7 @@ def _prepare_action_examples(
         messages = copy.deepcopy(row["messages"])
         if enable_thinking:
             messages = _normalize_messages_for_thinking(messages)
+        malformed_row = False
         for m_item in messages:
             if m_item.get("role") == "assistant" and m_item.get("content") is None:
                 m_item["content"] = ""
@@ -1318,9 +1514,20 @@ def _prepare_action_examples(
                 fn = tc.get("function") or {}
                 raw_args = fn.get("arguments", {})
                 if isinstance(raw_args, str):
-                    raw_args = json.loads(raw_args) if raw_args.strip() else {}
-                if isinstance(raw_args, dict):
-                    fn["arguments"] = {k: raw_args[k] for k in sorted(raw_args)}
+                    try:
+                        raw_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        malformed_row = True
+                        break
+                if not isinstance(raw_args, dict):
+                    malformed_row = True
+                    break
+                fn["arguments"] = {k: raw_args[k] for k in sorted(raw_args)}
+            if malformed_row:
+                break
+        if malformed_row:
+            dropped += 1
+            continue
         tool_defs = row["tools"]
         target_set = set(row.get("target_assistant_indices", range(len(messages))))
         for idx, msg in enumerate(messages):
@@ -1636,17 +1843,32 @@ def train_nemotron_lora(
     import torch.nn.functional as F
     from transformers import AutoTokenizer
 
-    train_shards, val_shards = _assert_disjoint_train_val_shards(train_jsonl, val_jsonl)
+    train_shards, val_shards, train_lines, val_lines = _load_verified_split_snapshot(
+        train_jsonl, val_jsonl
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
+    run_id = uuid.uuid4().hex[:12]
+    staging_best_dir = output_dir / f".adapter-best.{run_id}.tmp"
+    staging_final_dir = output_dir / f".adapter-final.{run_id}.tmp"
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
     train_examples, train_dropped = _prepare_action_examples(
-        train_shards, tokenizer, max_length, enable_thinking=enable_thinking, split="train"
+        train_shards,
+        tokenizer,
+        max_length,
+        enable_thinking=enable_thinking,
+        split="train",
+        preloaded_lines=train_lines,
     )
     val_examples, val_dropped = _prepare_action_examples(
-        val_shards, tokenizer, max_length, enable_thinking=enable_thinking, split="val"
+        val_shards,
+        tokenizer,
+        max_length,
+        enable_thinking=enable_thinking,
+        split="val",
+        preloaded_lines=val_lines,
     )
     if not train_examples:
         raise ValueError("sft::train: 0 usable assistant-action examples in train_jsonl.")
@@ -1716,7 +1938,7 @@ def train_nemotron_lora(
     v0 = _eval_val(0)
     history["validations"].append(v0)
     history["best_val_loss"] = v0["val_loss"]
-    model.save_pretrained(output_dir / "adapter-best")
+    model.save_pretrained(staging_best_dir)
     print(f"[sft::val step 0] {json.dumps(v0)}", flush=True)
 
     order: list[int] = []
@@ -1770,15 +1992,28 @@ def train_nemotron_lora(
             if vm["val_loss"] < history["best_val_loss"]:
                 history["best_val_loss"] = vm["val_loss"]
                 history["best_val_step"] = step
-                model.save_pretrained(output_dir / "adapter-best")
+                model.save_pretrained(staging_best_dir)
 
-        (output_dir / "training_log.json").write_text(
-            json.dumps(history, indent=2) + "\n", encoding="utf-8"
-        )
+        tmp_log = output_dir / f".training_log.{run_id}.tmp"
+        tmp_log.write_text(json.dumps(history, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        os.replace(tmp_log, output_dir / "training_log.json")
 
-    model.save_pretrained(output_dir / "adapter-final")
-    tokenizer.save_pretrained(output_dir / "adapter-best")
-    tokenizer.save_pretrained(output_dir / "adapter-final")
+    model.save_pretrained(staging_final_dir)
+    tokenizer.save_pretrained(staging_best_dir)
+    tokenizer.save_pretrained(staging_final_dir)
+
+    for staged_dir, target_dir in (
+        (staging_best_dir, output_dir / "adapter-best"),
+        (staging_final_dir, output_dir / "adapter-final"),
+    ):
+        prev_dir = output_dir / f".{target_dir.name}.{run_id}.prev"
+        if prev_dir.exists():
+            shutil.rmtree(prev_dir)
+        if target_dir.exists():
+            os.replace(target_dir, prev_dir)
+        os.replace(staged_dir, target_dir)
+        if prev_dir.exists():
+            shutil.rmtree(prev_dir)
     return history
 
 

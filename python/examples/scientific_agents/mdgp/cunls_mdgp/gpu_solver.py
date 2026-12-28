@@ -1477,16 +1477,19 @@ def _eval_problem_cost(
     d = max(float(loss_scale), 1.0e-12)
     d2 = d * d
     total = 0.0
-    for b in ev.batches:
+    for idx, b in enumerate(ev.batches):
         r = np.asarray(b.residuals, dtype=np.float64).ravel()
         r = r[np.isfinite(r)]
         s = r * r
-        if loss_norm == "huber":
-            total += float(np.sum(np.where(s <= d2, s, 2.0 * d * np.abs(r) - d2)))
+        if problem.loss_function(idx) is None:
+            rho = s
+        elif loss_norm == "huber":
+            rho = np.where(s <= d2, s, 2.0 * d * np.abs(r) - d2)
         elif loss_norm == "cauchy":
-            total += float(np.sum(d2 * np.log1p(s / d2)))
+            rho = np.log1p(d * s)
         else:
-            total += float(np.sum(s))
+            rho = s
+        total += 0.5 * float(np.sum(rho))
     return total
 
 

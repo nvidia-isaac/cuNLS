@@ -254,18 +254,39 @@ def tools() -> list[dict[str, Any]]:
     ]
 
 
+def _json_safe(obj: Any) -> Any:
+    """Recursively convert non-finite floats (``NaN``, ``+-Inf``) to ``None`` for strict JSON."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def _round_or_none(val: Any, ndigits: int) -> float | None:
+    fval = float(val)
+    return round(fval, ndigits) if math.isfinite(fval) else None
+
+
 def _public_candidate_metrics(ev: dict[str, Any]) -> dict[str, Any]:
     """Filter candidate evaluation to strictly physical/geometric observables (no pass booleans)."""
     return {
-        "mde": round(float(ev["mde"]), 9),
-        "lde": round(float(ev["lde"]), 9),
-        "rms_relative_strain": round(float(ev["rms_relative_strain"]), 9),
+        "mde": _round_or_none(ev["mde"], 9),
+        "lde": _round_or_none(ev["lde"], 9),
+        "rms_relative_strain": _round_or_none(ev["rms_relative_strain"], 9),
         "violated_edges": int(ev["violated_edges"]),
         "stereochemical_valid": bool(ev["stereochemical_valid"]),
         "chirality_flips": int(ev["chirality_flips"]),
-        "max_bond_error_angstrom": round(float(ev["max_bond_error_angstrom"]), 7),
-        "max_torsion_excess_deg": round(float(ev["max_torsion_excess_deg"]), 5),
-        "rigid_chart_lde_floor": round(float(ev["rigid_chart_lde_floor"]), 9),
+        "max_bond_error_angstrom": _round_or_none(ev["max_bond_error_angstrom"], 7),
+        "max_torsion_excess_deg": _round_or_none(ev["max_torsion_excess_deg"], 5),
+        "rigid_chart_lde_floor": _round_or_none(ev["rigid_chart_lde_floor"], 9),
     }
 
 
@@ -351,8 +372,8 @@ class MDGPHarness:
             "ensemble_size": B,
             "best_candidate_id": best_cand_id,
             "best_candidate": _public_candidate_metrics(ordered_evals[0]),
-            "ensemble_median_mde": round(float(np.median(mdes)), 8),
-            "ensemble_median_lde": round(float(np.median(ldes)), 8),
+            "ensemble_median_mde": _round_or_none(np.median(mdes), 8),
+            "ensemble_median_lde": _round_or_none(np.median(ldes), 8),
             "stereochemical_valid_count": int(sum(1 for e in ordered_evals if e["stereochemical_valid"])),
             "solver": solver_meta,
         }
@@ -387,7 +408,13 @@ class MDGPHarness:
         if self.audit_path is not None:
             self.audit_path.parent.mkdir(parents=True, exist_ok=True)
             with self.audit_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"tool": name, "arguments": args, "result": result}, allow_nan=False) + "\n")
+                f.write(
+                    json.dumps(
+                        _json_safe({"tool": name, "arguments": args, "result": result}),
+                        allow_nan=False,
+                    )
+                    + "\n"
+                )
         return result
 
     def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -628,15 +655,15 @@ class MDGPHarness:
                 "submission_index": len(self.submissions) + 1,
                 "candidate_id": cid,
                 "stage": rec["stage"],
-                "mde": round(float(ev["mde"]), 9),
-                "lde": round(float(ev["lde"]), 9),
+                "mde": float(ev["mde"]),
+                "lde": float(ev["lde"]),
                 "official_pass": bool(ev["official_pass"]),
                 "joint_distance_pass": bool(ev["joint_distance_pass"]),
                 "stereochemical_valid": bool(ev["stereochemical_valid"]),
                 "strict_pass": bool(ev["strict_pass"]),
                 "chirality_flips": int(ev["chirality_flips"]),
-                "max_bond_error_angstrom": round(float(ev["max_bond_error_angstrom"]), 7),
-                "max_torsion_excess_deg": round(float(ev["max_torsion_excess_deg"]), 5),
+                "max_bond_error_angstrom": float(ev["max_bond_error_angstrom"]),
+                "max_torsion_excess_deg": float(ev["max_torsion_excess_deg"]),
             }
             self.submissions.append(sub_record)
             if ev["strict_pass"] or len(self.submissions) >= self.max_submissions:
@@ -645,12 +672,12 @@ class MDGPHarness:
                 "submission_index": sub_record["submission_index"],
                 "candidate_id": sub_record["candidate_id"],
                 "stage": sub_record["stage"],
-                "mde": sub_record["mde"],
-                "lde": sub_record["lde"],
+                "mde": _round_or_none(sub_record["mde"], 9),
+                "lde": _round_or_none(sub_record["lde"], 9),
                 "stereochemical_valid": sub_record["stereochemical_valid"],
                 "chirality_flips": sub_record["chirality_flips"],
-                "max_bond_error_angstrom": sub_record["max_bond_error_angstrom"],
-                "max_torsion_excess_deg": sub_record["max_torsion_excess_deg"],
+                "max_bond_error_angstrom": _round_or_none(sub_record["max_bond_error_angstrom"], 7),
+                "max_torsion_excess_deg": _round_or_none(sub_record["max_torsion_excess_deg"], 5),
                 "remaining_submissions": self.max_submissions - len(self.submissions),
                 "done": self.done,
             }

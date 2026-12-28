@@ -23,7 +23,8 @@ across unseen NMR benchmarks.
   (502–1,347 atoms) unsolved in the [original paper](https://arxiv.org/abs/2510.19970):** Pairing
   batched sparse 3D Cartesian sequence-separation homotopy with coupled NeRF internal-torsion
   refinement ([Section 2](#2-dual-manifold-cunls-formulation)) satisfies `30/30` official
-  feasibility and exceeds `86%` strict sub-0.01 Å solve rate across `cuNLS`-based workflows (vs.
+  feasibility and exceeds `86%` strict solve rate ($\mathrm{MDE} \le 10^{-4}$,
+  $\mathrm{LDE} \le 10^{-2}$) across `cuNLS`-based workflows (vs.
   `80.0%` official and `3.3%` strict for `MDGP.jl`,
   [Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)).
 * **Agentic Nemotron workflows on the `cuNLS-MDGP` harness surpass fixed-schedule `cuNLS` on both
@@ -150,14 +151,16 @@ representations on the GPU:
 > Candidate Ledger (§6.3)** observes graph and strain diagnostics, dispatches continuation and
 > chiral-flip actions, and recovers from unsolved submissions via residual feedback.
 
-### 2.1 Exact 4-Clique Rigid-Pocket Parity Deduction
+### 2.1 Rigid-Pocket Parity Pre-Pass (`deduce_rigid_pocket_signs`)
 
-Whenever an atom $i \ge 3$ has zero torsion aperture width ($w_i = 0$, such as planar peptide bonds
-$\omega \approx 180^\circ$ or rigid $\mathrm{H}^{\alpha}$ impropers) and shares a 4-clique distance
-restraint with its immediate kinematic predecessors, its sign $s_i \in \lbrace -1, +1\rbrace$ is
-uniquely determined by local Euclidean tetrahedron parity (`cunls_mdgp/kinematics.py`). Locking
-these deterministic rigid signs upfront eliminates spurious local chirality inversions before
-continuous optimization begins.
+A 4-clique of distances over $(p_1, p_2, p_3, i)$ alone still admits reflection of atom $i$ across
+the $(p_1, p_2, p_3)$ plane ($s_i \mapsto -s_i$). Whenever an atom $i \ge 3$ has zero torsion
+aperture width ($w_i = 0$, such as planar peptide bonds $\omega \approx 180^\circ$ or rigid
+$\mathrm{H}^{\alpha}$ impropers) and **additional non-predecessor rigid distance constraints**
+distinguish the two reflection branches, `deduce_rigid_pocket_signs` (`cunls_mdgp/kinematics.py`)
+locks its sign $s_i \in \lbrace -1, +1\rbrace$ deterministically (making no deduction when no
+qualifying non-predecessor rigid edges exist). Locking these rigid signs upfront eliminates
+resolvable local chirality inversions before continuous optimization begins.
 
 ### 2.2 Stage A: Batched Sparse 3D Cartesian Sequence-Separation Homotopy
 
@@ -316,11 +319,12 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 > [MDGP benchmark](https://arxiv.org/html/2510.19970#S4.T1) proteins. **(b)** Log-scale Largest
 > Distance Error (`LDE`, relative) across all 30 proteins ordered by atom count ($N = 87 \to 1{,}347$),
 > showing `cuNLS`, `Nemotron 3.5 Super VL`, and `Nemotron Cascade 3 LoRA` reducing worst-case
-> restraint violations by 3–5 orders of magnitude below `MDGP.jl` Algorithm 3 across the first
-> 25 proteins (`87–1,002` atoms) and solving all 6 paper-unsolved large cases officially.
+> restraint violations by 3–5 orders of magnitude below `MDGP.jl` Algorithm 3 across all 24
+> paper-solved proteins (`87–1,002` atoms, through `1BC9`) and solving all 6 paper-unsolved large
+> cases officially.
 
 <!-- markdownlint-disable-next-line MD013 -->
-| Method / Agent Workflow | Regime | Valid Submissions | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$) | Paper-Unsolved Official (`6` cases) | Paper-Unsolved Strict (`6` cases) | Median `LDE` |
+| Method / Agent Workflow | Regime | Valid Submissions | Official Pass (Valid Stereo, $\mathrm{MDE} \le 10^{-3}$) | Strict Pass (Valid Stereo, $\mathrm{MDE} \le 10^{-4}$, $\mathrm{LDE} \le 10^{-2}$) | Paper-Unsolved Official (`6` cases) | Paper-Unsolved Strict (`6` cases) | Median `LDE` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | ---: |
 | `MDjeep` *(Branch-and-Prune)* | CPU (`7,200 s` cap; 11 timeouts) | 19/30 (63.3%) | 19/30 (63.3%) | 3/30 (10.0%) | 0/6 (0.0%) | 0/6 (0.0%) | $2.49 \times 10^{-2}$ |
 | `MDGP.jl` Algorithm 3 *(Julia SPG, 50 starts)* | CPU constructive multi-start | **30/30 (100%)** | 24/30 (80.0%) | 1/30 (3.3%) | 0/6 (0.0%) | 0/6 (0.0%) | $3.77 \times 10^{-2}$ |
@@ -333,9 +337,9 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 > reaches strict $\mathrm{LDE} \le 10^{-2}$ on **5 of the 6** paper-unsolved proteins (`2VB5`,
 > `1A66`, `1JCU`, `1EZA`, and 1,347-atom `1AH2` at $\mathrm{LDE} = 3.25 \times 10^{-3}$), while
 > `Nemotron 3.5 Super VL` solves `5/6` strictly including `1AP8`
-> ($\mathrm{LDE} = 4.84 \times 10^{-3}$), and `Nemotron Cascade 3 LoRA` solves all **`25/25`
-> proteins up to `1,002` atoms (`1BC9`)** plus `2VB5` and `1,297`-atom `1EZA` (`LDE = 9.03e-6`)
-> strictly (`30/30` officially).
+> ($\mathrm{LDE} = 4.84 \times 10^{-3}$), and `Nemotron Cascade 3 LoRA` solves all **`24/24`
+> paper-solved proteins strictly**, plus `2VB5` and `1,297`-atom `1EZA` (`LDE = 9.03e-6`),
+> for `26/30` strict (`30/30` officially).
 
 ### 4.2 Per-Protein Breakdown on the 6 Paper-Unsolved Large Proteins (502–1,347 Atoms)
 
@@ -418,7 +422,8 @@ import json, os
 from pathlib import Path
 from openai import OpenAI
 from cunls_mdgp import filter_sft_episode, make_synthetic_mdgp_instance, save_mdgp_instance
-from cunls_mdgp.harness import MDGPHarness, SYSTEM_PROMPT, tools
+from cunls_mdgp.evaluate import _validate_endpoint_security
+from cunls_mdgp.harness import MDGPHarness, SYSTEM_PROMPT, _json_safe, tools
 
 # (a) Generate a procedural polypeptide MDGP instance and optionally export I_*.dat / T_*.dat files
 inst, _coords_gt = make_synthetic_mdgp_instance(
@@ -427,10 +432,10 @@ inst, _coords_gt = make_synthetic_mdgp_instance(
 save_mdgp_instance(inst, Path("./outputs/custom_synthetic_proteins"))
 
 # (b) Solve the synthetic instance via any OpenAI-compatible chat-completions endpoint
-client = OpenAI(
-    base_url=os.environ.get("OPENAI_BASE_URL", "https://api.example.com/v1"),
-    api_key=os.environ["OPENAI_API_KEY"],
-)
+base_url = os.environ.get("OPENAI_BASE_URL", "https://api.example.com/v1")
+api_key = os.environ.get("OPENAI_API_KEY", "token-local")
+_validate_endpoint_security(base_url, api_key)
+client = OpenAI(base_url=base_url, api_key=api_key)
 harness = MDGPHarness(inst, device="cuda:0")
 tool_schemas = tools()
 messages = [
@@ -463,18 +468,25 @@ for _turn in range(16):
     reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
     if isinstance(reasoning, str) and reasoning.strip():
         entry["reasoning_content"] = reasoning
-    if msg.tool_calls:
-        entry["tool_calls"] = [tc.model_dump() for tc in msg.tool_calls]
-    messages.append(entry)
-
+    executed_calls = []
+    tool_msgs = []
     for tc in msg.tool_calls or []:
+        executed_calls.append(tc.model_dump())
+        result = harness.execute(tc.function.name, tc.function.arguments or "{}")
+        tool_msgs.append(
+            {
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "name": tc.function.name,
+                "content": json.dumps(_json_safe(result), allow_nan=False),
+            }
+        )
         if harness.done:
             break
-        args = json.loads(tc.function.arguments or "{}")
-        result = harness.execute(tc.function.name, args)
-        messages.append(
-            {"role": "tool", "tool_call_id": tc.id, "name": tc.function.name, "content": json.dumps(result)}
-        )
+    if executed_calls:
+        entry["tool_calls"] = executed_calls
+    messages.append(entry)
+    messages.extend(tool_msgs)
 
 # (c) Validate and format for SFT (returns None if unsolved or redundant; else JSONL-ready dict)
 sft_row = filter_sft_episode(
@@ -601,7 +613,7 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
 > `2M8P` to $\mathrm{LDE} = 7.66 \times 10^{-6}$ in 6 turns).
 
 <!-- markdownlint-disable-next-line MD013 -->
-| Blind Out-of-Distribution Benchmark | Method / Workflow | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | High-Precision ($\mathrm{MDE} \le 10^{-4}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$) | Median `MDE` | Median `LDE` |
+| Blind Out-of-Distribution Benchmark | Method / Workflow | Official Pass (Valid Stereo, $\mathrm{MDE} \le 10^{-3}$) | High-Precision ($\mathrm{MDE} \le 10^{-4}$) | Strict Pass (Valid Stereo, $\mathrm{MDE} \le 10^{-4}$, $\mathrm{LDE} \le 10^{-2}$) | Median `MDE` | Median `LDE` |
 | --- | --- | :---: | :---: | :---: | ---: | ---: |
 | **Blind #1: 16 All-Pairs VdW PDBs** *(arXiv:2508.09143, up to 20,301 edges)* | `iABP` *(Published 12h CPU)* | 14/16 (87.5%) | 14/16 (87.5%) | 0/16 (0.0%) | `4.19e-5` | `1.13e-1` |
 | | `iTBP` *(Published 12h CPU)* | **16/16 (100%)** | **16/16 (100%)** | 0/16 (0.0%) | `4.54e-5` | `1.07e-1` |

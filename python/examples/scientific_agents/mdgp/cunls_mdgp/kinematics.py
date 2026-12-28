@@ -154,6 +154,53 @@ def _compute_rigid_edge_mask(
     return np.array([bool(memberships[int(u)] & memberships[int(v)]) for u, v in edges], dtype=bool)
 
 
+def _tighten_third_predecessor_bounds(
+    name: str,
+    edges: np.ndarray,
+    predecessors: np.ndarray,
+    raw_bounds: np.ndarray,
+    tol_exact: float = DEFAULT_TOL_EXACT,
+) -> np.ndarray:
+    """Apply MDGP.jl ``tight_bounds!`` kinematic triangle-inequality tightening on ``(p3, i)``."""
+    bounds = np.array(raw_bounds, dtype=np.float64, copy=True)
+    pair_to_idx = {(int(u), int(v)): idx for idx, (u, v) in enumerate(edges)}
+
+    def edge_idx(a: int, b: int) -> int:
+        return pair_to_idx[(min(a, b), max(a, b))]
+
+    n_atoms = len(predecessors)
+    modified = True
+    while modified:
+        modified = False
+        for i in range(3, n_atoms):
+            i1, i2, i3 = int(predecessors[i, 0]), int(predecessors[i, 1]), int(predecessors[i, 2])
+            k_opt = pair_to_idx.get((min(i3, i), max(i3, i)))
+            if k_opt is None:
+                continue
+            if bounds[k_opt, 1] - bounds[k_opt, 0] > tol_exact:
+                d10 = bounds[edge_idx(i1, i), 0]
+                d20 = bounds[edge_idx(i2, i), 0]
+                d21 = bounds[edge_idx(i2, i1), 0]
+                d31 = bounds[edge_idx(i3, i1), 0]
+                d32 = bounds[edge_idx(i3, i2), 0]
+                d30_m1 = _d30_from_cos_omega(d10, d32, d31, d21, d20, -1.0)
+                d30_p1 = _d30_from_cos_omega(d10, d32, d31, d21, d20, 1.0)
+                d30_lo, d30_hi = min(d30_m1, d30_p1), max(d30_m1, d30_p1)
+                if bounds[k_opt, 0] < d30_lo:
+                    bounds[k_opt, 0] = d30_lo
+                    modified = True
+                if bounds[k_opt, 1] > d30_hi:
+                    bounds[k_opt, 1] = d30_hi
+                    modified = True
+                if bounds[k_opt, 0] > bounds[k_opt, 1]:
+                    raise ValueError(f"load_mdgp_instance({name}): inconsistent bounds on ({i3}, {i}).")
+                if bounds[k_opt, 1] - bounds[k_opt, 0] <= tol_exact:
+                    mid = 0.5 * (bounds[k_opt, 0] + bounds[k_opt, 1])
+                    bounds[k_opt, 0] = mid
+                    bounds[k_opt, 1] = mid
+    return bounds
+
+
 def load_mdgp_instance(
     path_or_dir: str | Path,
     p_file: str | Path | None = None,
@@ -292,33 +339,7 @@ def load_mdgp_instance(
 
     # Apply data.jl tight_bounds!
     if tighten_bounds:
-        modified = True
-        while modified:
-            modified = False
-            for i in range(3, n_atoms):
-                i1, i2, i3 = int(predecessors[i, 0]), int(predecessors[i, 1]), int(predecessors[i, 2])
-                k = edge_idx(i3, i)
-                if bounds[k, 1] - bounds[k, 0] > tol_exact:
-                    d10 = bounds[edge_idx(i1, i), 0]
-                    d20 = bounds[edge_idx(i2, i), 0]
-                    d21 = bounds[edge_idx(i2, i1), 0]
-                    d31 = bounds[edge_idx(i3, i1), 0]
-                    d32 = bounds[edge_idx(i3, i2), 0]
-                    d30_m1 = _d30_from_cos_omega(d10, d32, d31, d21, d20, -1.0)
-                    d30_p1 = _d30_from_cos_omega(d10, d32, d31, d21, d20, 1.0)
-                    d30_lo, d30_hi = min(d30_m1, d30_p1), max(d30_m1, d30_p1)
-                    if bounds[k, 0] < d30_lo:
-                        bounds[k, 0] = d30_lo
-                        modified = True
-                    if bounds[k, 1] > d30_hi:
-                        bounds[k, 1] = d30_hi
-                        modified = True
-                    if bounds[k, 0] > bounds[k, 1]:
-                        raise ValueError(f"load_mdgp_instance({name}): inconsistent bounds on ({i3}, {i}).")
-                    if bounds[k, 1] - bounds[k, 0] <= tol_exact:
-                        mid = 0.5 * (bounds[k, 0] + bounds[k, 1])
-                        bounds[k, 0] = mid
-                        bounds[k, 1] = mid
+        bounds = _tighten_third_predecessor_bounds(name, edges, predecessors, raw_bounds, tol_exact)
 
     n_edges = len(edges)
     is_predecessor_edge = np.array(
@@ -558,10 +579,18 @@ def evaluate_conformation(coords: np.ndarray, instance: MDGPInstance) -> dict[st
             "raw_mde": math.inf,
             "raw_lde": math.inf,
             "rms_relative_strain": math.inf,
+            "violated_edges": int(instance.n_edges),
             "official_pass": False,
             "joint_distance_pass": False,
+            "chirality_flips": 0,
+            "degenerate_torsions": max(0, int(instance.n_atoms - 3)),
+            "max_torsion_excess_deg": math.inf,
+            "max_bond_error_angstrom": math.inf,
             "stereochemical_valid": False,
             "strict_pass": False,
+            "rigid_chart_mde_floor": math.inf,
+            "rigid_chart_lde_floor": math.inf,
+            "violated_rigid_edges": int(np.sum(instance.rigid_edge_mask)),
         }
 
     diffs = x[instance.edges[:, 0]] - x[instance.edges[:, 1]]

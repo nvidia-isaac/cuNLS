@@ -1711,6 +1711,62 @@ TEST(BlockHessianAssemblerTest, MatchesReferenceBeyondSharedMemoryLimit) {
     ASSERT_TRUE(problem.CheckConsistency());
     EXPECT_EQ(ChooseHessianBlockSize(problem), 16);
     ExpectMatchesReference(problem);
+
+    // Dense non-symmetric Jacobian blocks on the direct >48 KiB path: exercises off-diagonal
+    // in-tile `(r, c)` vs `(c, r)` indexing in both CSR and 16x16 BSR layouts.
+    ReferenceStructure structure = BuildReferenceStructure(problem);
+    CudaStream stream;
+    CSRSparseMatrix csr;
+    BlockHessianAssembler csr_assembler;
+    csr_assembler.Initialize(stream.GetStream(), problem, structure.num_cols, csr);
+
+    std::vector<float> dense_jac(csr_assembler.JacobianValuesSize());
+    for (float &v : dense_jac) v = dist(rng);
+    const size_t res_size = prior.NumActiveFactors() * prior.ResidualsSize() +
+                            between.NumActiveFactors() * between.ResidualsSize();
+    std::vector<float> dense_res(res_size);
+    for (float &v : dense_res) v = dist(rng);
+
+    dvector<float> d_jac(dense_jac.size()), d_res(dense_res.size()), d_rhs;
+    d_jac.CopyFromHost(dense_jac.data(), dense_jac.size());
+    d_res.CopyFromHost(dense_res.data(), dense_res.size());
+
+    std::vector<float> expected_values, expected_rhs;
+    ComputeReferenceSystem(problem, dense_jac, dense_res, structure, expected_values, expected_rhs);
+    const float h_tol = 1e-5f * std::max(MaxAbs(expected_values), 1e-6f);
+    const float b_tol = 1e-5f * std::max(MaxAbs(expected_rhs), 1e-6f);
+
+    csr_assembler.Assemble(stream.GetStream(), d_jac.data(), d_res.data(), csr, d_rhs);
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    std::vector<float> csr_vals(csr.values.size()), csr_rhs(d_rhs.size());
+    csr.values.CopyToHost(csr_vals.data(), csr_vals.size());
+    d_rhs.CopyToHost(csr_rhs.data(), csr_rhs.size());
+    ASSERT_EQ(expected_values.size(), csr_vals.size());
+    for (size_t i = 0; i < expected_values.size(); i++) {
+      ASSERT_NEAR(expected_values[i], csr_vals[i], h_tol) << "Dense CSR mismatch at nnz " << i;
+    }
+    for (size_t i = 0; i < expected_rhs.size(); i++) {
+      ASSERT_NEAR(expected_rhs[i], csr_rhs[i], b_tol) << "Dense CSR RHS mismatch at " << i;
+    }
+
+    BSRSparseMatrix bsr;
+    BlockHessianAssembler bsr_assembler;
+    bsr_assembler.Initialize(stream.GetStream(), problem, structure.num_cols, 16, bsr);
+    bsr_assembler.Assemble(stream.GetStream(), d_jac.data(), d_res.data(), bsr, d_rhs);
+    CSRSparseMatrix bsr_expanded;
+    dvector<int> expand_scratch;
+    test_utils::ExpandBSRToCSR(stream.GetStream(), bsr, bsr_expanded, expand_scratch);
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    std::vector<float> bsr_vals(bsr_expanded.values.size()), bsr_rhs(d_rhs.size());
+    bsr_expanded.values.CopyToHost(bsr_vals.data(), bsr_vals.size());
+    d_rhs.CopyToHost(bsr_rhs.data(), bsr_rhs.size());
+    ASSERT_EQ(expected_values.size(), bsr_vals.size());
+    for (size_t i = 0; i < expected_values.size(); i++) {
+      ASSERT_NEAR(expected_values[i], bsr_vals[i], h_tol) << "Dense BSR mismatch at nnz " << i;
+    }
+    for (size_t i = 0; i < expected_rhs.size(); i++) {
+      ASSERT_NEAR(expected_rhs[i], bsr_rhs[i], b_tol) << "Dense BSR RHS mismatch at " << i;
+    }
   }
 }
 
