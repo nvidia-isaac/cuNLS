@@ -9,7 +9,7 @@ on NVIDIA GPUs without touching any evaluation benchmark protein:
 1. ``python -m cunls_mdgp.sft collect`` — Generates procedurally synthesized polypeptide MDGP
    instances (:func:`cunls_mdgp.synthetic.make_synthetic_mdgp_instance` across 48–1,350 atoms,
    zero PDB overlap with ``MDGP.jl``, all-pairs VdW, or RCSB NMR benchmarks), executes
-   tool-calling rollouts through :class:`MDGPHarness` (combining frontier teacher ``<think>``
+   tool-calling rollouts through :class:`MDGPHarness` (combining teacher ``<think>``
    rollouts with GPU-verified adaptive continuation and DAGGER recovery episodes), enforces
    zero-redundancy trajectory pruning, and writes ``strict_pass=True`` episodes split by seed
    into ``train.jsonl`` and ``val.jsonl``.

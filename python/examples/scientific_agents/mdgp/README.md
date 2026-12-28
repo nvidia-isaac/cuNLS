@@ -305,7 +305,7 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
 We compare published CPU baselines from [Table 1](https://arxiv.org/html/2510.19970#S4.T1) of
 Secchin et al. ([arXiv:2510.19970](https://arxiv.org/abs/2510.19970)) (`MDjeep` and `MDGP.jl`
 [Algorithm 3](https://arxiv.org/html/2510.19970#S3.SS2.SSS3)) against deterministic `cuNLS` coupled
-homotopy and Nemotron agents running on the `cuNLS-MDGP` harness: frontier `Nemotron 3.5 Super VL`,
+homotopy and Nemotron agents running on the `cuNLS-MDGP` harness: `Nemotron 3.5 Super VL` (Teacher),
 zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on synthetic folds in
 [Section 5](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)).
 
@@ -324,12 +324,12 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 
 | Method / Agent Workflow | Regime | Valid Submissions | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$ Å) | Paper-Unsolved Official (`6` cases) | Paper-Unsolved Strict (`6` cases) | Median `LDE` (Å) |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | ---: |
-| **`MDjeep`** *(Branch-and-Prune)* | CPU (`7,200 s` cap; 11 timeouts) | 19/30 (63.3%) | 19/30 (63.3%) | 3/30 (10.0%) | 0/6 (0.0%) | 0/6 (0.0%) | $2.49 \times 10^{-2}$ |
-| **`MDGP.jl` Algorithm 3** *(Julia SPG, 50 starts)* | CPU constructive multi-start | 30/30 (100%) | 24/30 (80.0%) | 1/30 (3.3%) | 0/6 (0.0%) | 0/6 (0.0%) | $3.77 \times 10^{-2}$ |
-| **`cuNLS`** *(Coupled Homotopy)* | Deterministic GPU (`146.9 s` total) | **30/30 (100%)** | **30/30 (100%)** | **27/30 (90.0%)** | **6/6 (100%)** | 3/6 (50.0%)\* | $\mathbf{6.48 \times 10^{-6}}$ |
-| **`Nemotron 3.5 Super VL`** *(Frontier)* | `cuNLS` harness (Zero-Shot) | **30/30 (100%)** | **30/30 (100%)** | **28/30 (93.3%)** | **6/6 (100%)** | **5/6 (83.3%)** | $\mathbf{6.52 \times 10^{-6}}$ |
-| **`Nemotron Cascade 3`** *(Zero-Shot)* | `cuNLS` harness (30B-A3B, avg `11.6` turns) | 29/30 (96.7%) | 29/30 (96.7%) | 24/30 (80.0%) | **6/6 (100%)** | 4/6 (66.7%) | $9.11 \times 10^{-6}$ |
-| **`Nemotron Cascade 3 LoRA`** | `cuNLS` harness (30B-A3B + LoRA, avg `8.1` turns) | **30/30 (100%)** | **30/30 (100%)** | **26/30 (86.7%)** | **6/6 (100%)** | 2/6 (33.3%) | $\mathbf{7.25 \times 10^{-6}}$ |
+| `MDjeep` *(Branch-and-Prune)* | CPU (`7,200 s` cap; 11 timeouts) | 19/30 (63.3%) | 19/30 (63.3%) | 3/30 (10.0%) | 0/6 (0.0%) | 0/6 (0.0%) | $2.49 \times 10^{-2}$ |
+| `MDGP.jl` Algorithm 3 *(Julia SPG, 50 starts)* | CPU constructive multi-start | **30/30 (100%)** | 24/30 (80.0%) | 1/30 (3.3%) | 0/6 (0.0%) | 0/6 (0.0%) | $3.77 \times 10^{-2}$ |
+| `cuNLS` *(Coupled Homotopy)* | Deterministic GPU (`146.9 s` total) | **30/30 (100%)** | **30/30 (100%)** | 27/30 (90.0%) | **6/6 (100%)** | 3/6 (50.0%)\* | $\mathbf{6.48 \times 10^{-6}}$ |
+| `Nemotron 3.5 Super VL` *(Teacher)* | `cuNLS` harness (Zero-Shot) | **30/30 (100%)** | **30/30 (100%)** | **28/30 (93.3%)** | **6/6 (100%)** | **5/6 (83.3%)** | $6.52 \times 10^{-6}$ |
+| `Nemotron Cascade 3` *(Zero-Shot)* | `cuNLS` harness (30B-A3B, avg `11.6` turns) | 29/30 (96.7%) | 29/30 (96.7%) | 24/30 (80.0%) | **6/6 (100%)** | 4/6 (66.7%) | $9.11 \times 10^{-6}$ |
+| `Nemotron Cascade 3 LoRA` | `cuNLS` harness (30B-A3B + LoRA, avg `8.1` turns) | **30/30 (100%)** | **30/30 (100%)** | 26/30 (86.7%) | **6/6 (100%)** | 2/6 (33.3%) | $7.25 \times 10^{-6}$ |
 
 > **\*Footnote:** Across single-sweep and two-sweep coupled NeRF configurations, pure `cuNLS`
 > reaches strict $\mathrm{LDE} \le 10^{-2}$ Å on **5 of the 6** paper-unsolved proteins (`2VB5`,
@@ -347,18 +347,16 @@ in `MDjeep` in [Table 1](https://arxiv.org/html/2510.19970#S4.T1) of Secchin et 
 
 | PDB ID | Atoms ($N$) | Edges ($M$) | Torsions ($D_{\mathrm{var}}$) | `MDGP.jl` Alg. 3 (`MDE` / `LDE`) | `cuNLS` (`MDE` / `LDE`) | `Nemotron 3.5 Super VL` (`MDE` / `LDE`) | `Nemotron Cascade 3` (`MDE` / `LDE`) | `Nemotron Cascade 3 LoRA` (`MDE` / `LDE`) |
 | --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |
-| **`2VB5`** | 502 | 2,268 | 199 | `1.06e-3` / `5.10e-2` *(Fail)* | **`6.76e-7` / `9.31e-4`** *(Strict ✓)* | **`1.60e-8` / `9.75e-6`** *(Strict ✓)* | **`1.04e-7` / `4.36e-5`** *(Strict ✓)* | **`1.49e-5` / `7.49e-3`** *(Strict ✓)* |
-| **`1A66`** | 892 | 4,023 | 355 | `1.70e-3` / `4.59e-2` *(Fail)* | **`2.70e-8` / `7.49e-6`** *(Strict ✓)* | **`3.60e-8` / `1.61e-5`** *(Strict ✓)* | **`3.10e-8` / `8.90e-6`** *(Strict ✓)* | `2.31e-4` / `5.49e-2` *(Official ✓)* |
-| **`1JCU`** | 1,042 | 4,774 | 415 | `1.71e-3` / `5.93e-2` *(Fail)* | `3.99e-5` / `3.02e-2` *(Official ✓)* | **`3.60e-8` / `1.60e-5`** *(Strict ✓)* | **`3.40e-8` / `9.64e-6`** *(Strict ✓)* | `1.84e-4` / `6.46e-2` *(Official ✓)* |
-| **`1AP8`** | 1,067 | 5,047 | 425 | `1.93e-3` / `7.94e-2` *(Fail)* | `4.27e-5` / `3.78e-2` *(Official ✓)* | **`1.77e-6` / `4.84e-3`** *(Strict ✓)* | `2.01e-5` / `2.38e-2` *(Official ✓)* | `2.40e-4` / `6.93e-2` *(Official ✓)* |
-| **`1EZA`** | 1,297 | 6,138 | 517 | `1.29e-3` / `4.99e-2` *(Fail)* | **`1.70e-8` / `9.03e-6`** *(Strict ✓)* | **`1.50e-8` / `9.28e-6`** *(Strict ✓)* | **`1.40e-8` / `9.28e-6`** *(Strict ✓)* | **`1.30e-8` / `9.03e-6`** *(Strict ✓)* |
-| **`1AH2`** | 1,347 | 6,427 | 537 | `3.65e-3` / `8.41e-2` *(Fail)* | `2.13e-4` / `1.44e-1` *(Official ✓)* | `1.20e-4` / `4.07e-2` *(Official ✓)* | `7.50e-4` / `2.41e-1` *(Official ✓)* | `7.19e-4` / `2.61e-1` *(Official ✓)* |
+| `2VB5` | 502 | 2,268 | 199 | `1.06e-3` / `5.10e-2` *(Fail)* | `6.76e-7` / `9.31e-4` *(Strict ✓)* | **`1.60e-8` / `9.75e-6`** *(Strict ✓)* | `1.04e-7` / `4.36e-5` *(Strict ✓)* | `1.49e-5` / `7.49e-3` *(Strict ✓)* |
+| `1A66` | 892 | 4,023 | 355 | `1.70e-3` / `4.59e-2` *(Fail)* | **`2.70e-8` / `7.49e-6`** *(Strict ✓)* | `3.60e-8` / `1.61e-5` *(Strict ✓)* | `3.10e-8` / `8.90e-6` *(Strict ✓)* | `2.31e-4` / `5.49e-2` *(Official ✓)* |
+| `1JCU` | 1,042 | 4,774 | 415 | `1.71e-3` / `5.93e-2` *(Fail)* | `3.99e-5` / `3.02e-2` *(Official ✓)* | `3.60e-8` / `1.60e-5` *(Strict ✓)* | **`3.40e-8` / `9.64e-6`** *(Strict ✓)* | `1.84e-4` / `6.46e-2` *(Official ✓)* |
+| `1AP8` | 1,067 | 5,047 | 425 | `1.93e-3` / `7.94e-2` *(Fail)* | `4.27e-5` / `3.78e-2` *(Official ✓)* | **`1.77e-6` / `4.84e-3`** *(Strict ✓)* | `2.01e-5` / `2.38e-2` *(Official ✓)* | `2.40e-4` / `6.93e-2` *(Official ✓)* |
+| `1EZA` | 1,297 | 6,138 | 517 | `1.29e-3` / `4.99e-2` *(Fail)* | `1.70e-8` / `9.03e-6` *(Strict ✓)* | `1.50e-8` / `9.28e-6` *(Strict ✓)* | `1.40e-8` / `9.28e-6` *(Strict ✓)* | **`1.30e-8` / `9.03e-6`** *(Strict ✓)* |
+| `1AH2` | 1,347 | 6,427 | 537 | `3.65e-3` / `8.41e-2` *(Fail)* | `2.13e-4` / `1.44e-1` *(Official ✓)* | **`1.20e-4` / `4.07e-2`** *(Official ✓)* | `7.50e-4` / `2.41e-1` *(Official ✓)* | `7.19e-4` / `2.61e-1` *(Official ✓)* |
 
 ---
 
 ## 5. Disjoint Synthetic + DAGGER LoRA Recipe and Blind Generalization
-
-### 5.1 Why Zero-Shot 30B Agents Struggle on Dense & OOD Graphs — and How Synthetic + DAGGER SFT Fixes Them
 
 Inspecting zero-shot `Nemotron Cascade 3` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`) transcripts
 across sparse NMR, dense all-pairs van der Waals (`0/16` strict zero-shot), and large RCSB NMR
@@ -397,13 +395,22 @@ structure**:
   up_proj, down_proj`) in `280` optimizer steps (~1 epoch, `max_length=16384`), fully compatible
   with `vLLM` Punica LoRA (`TP >= 1`).
 
-#### 1. Generating Original Synthetic Proteins & Collecting Rollouts via Any OpenAI-Compatible API
+### 5.1 Synthetic Protein Generation and Teacher Trajectory Collection
 
 Users who want to generate new synthetic proteins (`48–1,350` atoms) and collect additional `<think>`
 + tool-call trajectories from any OpenAI-compatible provider can run the reference loop below. Each
 stored SFT JSONL row records `instance`, `strict_pass`, `target_assistant_indices` (which assistant
 turns receive cross-entropy supervision), `tools`, and `messages` (preserving `reasoning_content` and
-`tool_calls`), validated through `filter_sft_episode`:
+`tool_calls`), validated through `filter_sft_episode`.
+
+* **Coarse Token Budget per Synthetic Example:** A typical solved synthetic episode takes **`~7–9`
+  tool-calling turns**, consuming roughly **`~30k–45k` cumulative billed API tokens** per protein
+  (`~28k–40k` cumulative input prompt tokens across turns with tool schemas and observations +
+  `~2k–4k` `<think>` and tool-call output tokens; final serialized JSONL transcript length is
+  `~5k–6k` tokens).
+
+<details>
+<summary><b>Show reference Python code: synthetic protein generation, OpenAI-compatible rollout loop, and SFT filtering</b></summary>
 
 ```python
 import json, os
@@ -480,17 +487,13 @@ if sft_row is not None:
     Path("./outputs/custom_train.jsonl").open("a", encoding="utf-8").write(json.dumps(sft_row) + "\n")
 ```
 
-> **Practical Sampling & Solver `top_k` Recommendations:** When collecting rollouts from an
-> OpenAI-compatible teacher model, vary **`temperature ∈ [0.25, 0.80]`** (`top_p ∈ [0.90, 0.96]`)
-> and keep Stage B ensemble widths at **`solve_torsion_stage(top_k ∈ {6, 8, 12})`** with initial
-> sampling **`sample_conformations(count ∈ {48, 64, 96})`**. Relative to greedy/low-temperature
-> sampling (`T < 0.25`, where nearly all rollouts collapse onto a single `top_k=6` trajectory
-> template), sampling across `T ∈ [0.25, 0.80]` roughly **doubles unique multi-stage homotopy,
-> robust-loss (`huber`/`cauchy`), and recovery action plans** while retaining a **`75–85%`
-> post-filter yield** (avoiding `T ≥ 0.90`, where redundant post-convergence calls spike, and
-> avoiding `top_k ≤ 2`, which discards valid chiral basins prematurely).
+</details>
 
-#### 2. Training `Nemotron Cascade 3` LoRA on the Bundled Dataset & Serving in vLLM
+> **Practical Sampling & Solver `top_k` Recommendations:**
+> * **Teacher sampling (`temperature ∈ [0.25, 0.80]`, `top_p ∈ [0.90, 0.96]`):** ~`2×` more unique multi-stage homotopy, robust-loss (`huber`/`cauchy`), and recovery plans than greedy/low-`T` (`< 0.25`) while keeping **`75–85%` post-filter yield**. Avoid `T ≥ 0.90` (redundant post-convergence calls spike).
+> * **Ensemble width (`solve_torsion_stage(top_k ∈ {6, 8, 12})`, `sample_conformations(count ∈ {48, 64, 96})`):** Preserves alternative chiral basins on dense VdW and large backbones (`>99%` filter survival). Avoid `top_k ≤ 2` or `count < 48` (collapses chiral diversity early).
+
+### 5.2 Synthetic + DAGGER LoRA Fine-Tuning and Evaluation
 
 ```bash
 # 1. Train rank-16 Attention + shared-expert LoRA directly on the bundled 397-episode dataset
@@ -528,8 +531,6 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
     --output ./outputs/mdgp_eval_cascade3_lora
 ```
 
-### 5.2 Training Convergence and Aggregate Progression Across All 54 NMR Proteins
-
 <p align="center">
   <img src="assets/cascade3_lora_training_and_ablation.png" alt="Zero-Leakage Synthetic LoRA Training Curve and 54-Protein Progression" width="100%">
 </p>
@@ -543,12 +544,12 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
 > `85.2% → 98.1%` official, `63.0% → 81.5%` high-precision ($\mathrm{MDE} \le 10^{-4}$), and
 > `50.0% → 68.5%` strict while reducing mean episode length by `30%` (`13.7 → 9.6` turns).
 
-| Method / Agent Workflow | Synthetic Training Set (`0` Real PDBs) | Held-Out `val_loss` | Aggregate Official (`54` PDBs) | Aggregate High-Precision ($\mathrm{MDE} \le 10^{-4}$) | Aggregate Strict (`54` PDBs) | Mean Turns / Protein |
-| --- | --- | ---: | :---: | :---: | :---: | ---: |
-| **`cuNLS`** *(Coupled Homotopy)* | — | — | **54/54 (100.0%)** | 46/54 (85.2%) | **39/54 (72.2%)** | — |
-| **`Nemotron 3.5 Super VL`** *(Frontier)* | — | — | **54/54 (100.0%)** | **49/54 (90.7%)** | **39/54 (72.2%)** | `10.1` |
-| **`Nemotron Cascade 3`** *(Zero-Shot)* | None | `0.42525` | 46/54 (85.2%) | 34/54 (63.0%) | 27/54 (50.0%) | `13.7` |
-| **`Nemotron Cascade 3 LoRA`** *(Rank-16)* | `397` episodes (`2,351` `<think>` + tool turns) | **`0.10706`** | **53/54 (98.1%)** | **44/54 (81.5%)** | **37/54 (68.5%)** | **`9.6`** |
+| Method / Agent Workflow | Aggregate Official (`54` PDBs) | Aggregate High-Precision ($\mathrm{MDE} \le 10^{-4}$) | Aggregate Strict (`54` PDBs) | Mean Turns / Protein |
+| --- | :---: | :---: | :---: | ---: |
+| `cuNLS` *(Coupled Homotopy)* | **54/54 (100.0%)** | 46/54 (85.2%) | **39/54 (72.2%)** | — |
+| `Nemotron 3.5 Super VL` *(Teacher)* | **54/54 (100.0%)** | **49/54 (90.7%)** | **39/54 (72.2%)** | `10.1` |
+| `Nemotron Cascade 3` *(Zero-Shot)* | 46/54 (85.2%) | 34/54 (63.0%) | 27/54 (50.0%) | `13.7` |
+| `Nemotron Cascade 3 LoRA` *(Rank-16)* | 53/54 (98.1%) | 44/54 (81.5%) | 37/54 (68.5%) | **`9.6`** |
 
 ### 5.3 Zero-Retraining Generalization on Two Blind NMR Benchmarks (24 Unseen Proteins)
 
@@ -591,14 +592,14 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
 | --- | --- | :---: | :---: | :---: | ---: | ---: |
 | **Blind #1: 16 All-Pairs VdW PDBs** *(arXiv:2508.09143, up to 20,301 edges)* | `iABP` *(Published 12h CPU)* | 14/16 (87.5%) | 14/16 (87.5%) | 0/16 (0.0%) | `4.19e-5` | `1.13e-1` |
 | | `iTBP` *(Published 12h CPU)* | **16/16 (100%)** | **16/16 (100%)** | 0/16 (0.0%) | `4.54e-5` | `1.07e-1` |
-| | **`cuNLS`** *(`28.4 s` total)* | **16/16 (100%)** | 12/16 (75.0%) | 5/16 (31.2%) | **`1.02e-5`** | **`2.88e-2`** |
-| | **`Nemotron 3.5 Super VL`** *(Frontier)* | **16/16 (100%)** | 14/16 (87.5%) | 5/16 (31.2%) | `2.56e-5` | `3.33e-2` |
+| | `cuNLS` *(`28.4 s` total)* | **16/16 (100%)** | 12/16 (75.0%) | 5/16 (31.2%) | **`1.02e-5`** | **`2.88e-2`** |
+| | `Nemotron 3.5 Super VL` *(Teacher)* | **16/16 (100%)** | 14/16 (87.5%) | 5/16 (31.2%) | `2.56e-5` | `3.33e-2` |
 | | `Nemotron Cascade 3` *(Zero-Shot, `18.0` turns)* | 11/16 (68.8%) | 4/16 (25.0%) | 0/16 (0.0%) | `2.88e-4` | `1.84e-1` |
-| | **`Nemotron Cascade 3 LoRA`** *(`12.6` turns)* | **15/16 (93.8%)** | **12/16 (75.0%)** | **6/16 (37.5%)** | **`1.62e-5`** | **`3.34e-2`** |
-| **Blind #2: 8 Large RCSB NMR PDBs** (`537–1,107` atoms, all $\gt 502$) | **`cuNLS`** *(`144.0 s` total)* | **8/8 (100%)** | **7/8 (87.5%)** | **7/8 (87.5%)** | `1.55e-8` | `8.72e-6` |
-| | **`Nemotron 3.5 Super VL`** *(Frontier)* | **8/8 (100%)** | 6/8 (75.0%) | 6/8 (75.0%) | `2.80e-8` | `1.74e-5` |
+| | `Nemotron Cascade 3 LoRA` *(`12.6` turns)* | 15/16 (93.8%) | 12/16 (75.0%) | **6/16 (37.5%)** | `1.62e-5` | `3.34e-2` |
+| **Blind #2: 8 Large RCSB NMR PDBs** (`537–1,107` atoms, all $\gt 502$) | `cuNLS` *(`144.0 s` total)* | **8/8 (100%)** | **7/8 (87.5%)** | **7/8 (87.5%)** | **`1.55e-8`** | **`8.72e-6`** |
+| | `Nemotron 3.5 Super VL` *(Teacher)* | **8/8 (100%)** | 6/8 (75.0%) | 6/8 (75.0%) | `2.80e-8` | `1.74e-5` |
 | | `Nemotron Cascade 3` *(Zero-Shot, `15.4` turns)* | 6/8 (75.0%) | 4/8 (50.0%) | 3/8 (37.5%) | `3.75e-4` | `5.92e-2` |
-| | **`Nemotron Cascade 3 LoRA`** *(`9.0` turns)* | **8/8 (100%)** | **5/8 (62.5%)** | **5/8 (62.5%)** | **`2.56e-7`** | **`1.16e-4`** |
+| | `Nemotron Cascade 3 LoRA` *(`9.0` turns)* | **8/8 (100%)** | 5/8 (62.5%) | 5/8 (62.5%) | `2.56e-7` | `1.16e-4` |
 
 ---
 
