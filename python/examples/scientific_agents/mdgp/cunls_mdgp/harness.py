@@ -15,7 +15,7 @@ import copy
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -64,7 +64,7 @@ def _ensure_finite_json(value: Any) -> None:
     elif isinstance(value, dict):
         for k, v in value.items():
             if not isinstance(k, str):
-                raise ValueError("Tool argument object keys must be strings.")
+                raise ValueError("Tool argument object keys must be strings.")  # noqa: TRY004
             _ensure_finite_json(v)
 
 
@@ -72,7 +72,7 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant '{token}' is not allowed in tool arguments.")
 
 
-def normalize_arguments(name: str, arguments: Any) -> Dict[str, Any]:
+def normalize_arguments(name: str, arguments: Any) -> dict[str, Any]:
     """Decode nested JSON containers without inferring missing numbers or executing code."""
 
     def unwrap(value: Any) -> Any:
@@ -90,7 +90,7 @@ def normalize_arguments(name: str, arguments: Any) -> Dict[str, Any]:
 
     result = unwrap(copy.deepcopy(arguments) if arguments is not None else {})
     if not isinstance(result, dict):
-        raise ValueError("Tool arguments must decode to a JSON object.")
+        raise ValueError("Tool arguments must decode to a JSON object.")  # noqa: TRY004
 
     list_fields = {
         "solve_torsion_stage": ["flip_atoms"],
@@ -107,12 +107,12 @@ def normalize_arguments(name: str, arguments: Any) -> Dict[str, Any]:
     return result
 
 
-def tools() -> List[Dict[str, Any]]:
+def tools() -> list[dict[str, Any]]:
     """Return OpenAI function-calling tool schemas for the cuNLS-MDGP scientific harness."""
 
     def schema(
-        name: str, description: str, properties: Dict[str, Any], required: List[str]
-    ) -> Dict[str, Any]:
+        name: str, description: str, properties: dict[str, Any], required: list[str]
+    ) -> dict[str, Any]:
         return {
             "type": "function",
             "function": {
@@ -254,7 +254,7 @@ def tools() -> List[Dict[str, Any]]:
     ]
 
 
-def _public_candidate_metrics(ev: Dict[str, Any]) -> Dict[str, Any]:
+def _public_candidate_metrics(ev: dict[str, Any]) -> dict[str, Any]:
     """Filter candidate evaluation to strictly physical/geometric observables (no pass booleans)."""
     return {
         "mde": round(float(ev["mde"]), 9),
@@ -278,7 +278,7 @@ class MDGPHarness:
         *,
         device: str = "cuda:0",
         max_submissions: int = 5,
-        audit_path: Optional[Path] = None,
+        audit_path: Path | None = None,
     ) -> None:
         self.public_instance = instance
         self.solve_instance, self.n_deduced_signs = apply_deduced_rigid_signs(instance)
@@ -286,10 +286,10 @@ class MDGPHarness:
         self.max_submissions = int(max_submissions)
         self.audit_path = audit_path
 
-        self.ensembles: Dict[str, Dict[str, Any]] = {}
-        self.candidates: Dict[str, Dict[str, Any]] = {}
-        self.submissions: List[Dict[str, Any]] = []
-        self.history: List[Dict[str, Any]] = []
+        self.ensembles: dict[str, dict[str, Any]] = {}
+        self.candidates: dict[str, dict[str, Any]] = {}
+        self.submissions: list[dict[str, Any]] = []
+        self.history: list[dict[str, Any]] = []
         self.done: bool = False
 
     def _resolve_coords(self, source_id: str) -> np.ndarray:
@@ -307,8 +307,8 @@ class MDGPHarness:
         self,
         coords_batch: np.ndarray,
         stage_label: str,
-        solver_meta: Dict[str, Any],
-    ) -> Dict[str, Any]:
+        solver_meta: dict[str, Any],
+    ) -> dict[str, Any]:
         B = coords_batch.shape[0]
         evals = [evaluate_conformation(coords_batch[b], self.public_instance) for b in range(B)]
         # Rank strictly by physical feasibility (stereochemical validity + RMS relative strain)
@@ -346,7 +346,7 @@ class MDGPHarness:
 
         mdes = [e["mde"] for e in ordered_evals]
         ldes = [e["lde"] for e in ordered_evals]
-        out: Dict[str, Any] = {
+        out: dict[str, Any] = {
             "ensemble_id": ens_id,
             "ensemble_size": B,
             "best_candidate_id": best_cand_id,
@@ -361,7 +361,7 @@ class MDGPHarness:
         return out
 
     def _save_candidate(
-        self, coords: np.ndarray, ev: Dict[str, Any], parent_id: str, stage_label: str
+        self, coords: np.ndarray, ev: dict[str, Any], parent_id: str, stage_label: str
     ) -> str:
         cand_id = f"cand-{len(self.candidates) + 1}"
         self.candidates[cand_id] = {
@@ -373,12 +373,12 @@ class MDGPHarness:
         }
         return cand_id
 
-    def execute(self, name: str, raw_arguments: Any) -> Dict[str, Any]:
+    def execute(self, name: str, raw_arguments: Any) -> dict[str, Any]:
         """Dispatch one tool call with strict validation and audit logging."""
         try:
             args = normalize_arguments(name, raw_arguments)
             result = self._dispatch(name, args)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             err_payload = {"error": str(exc), "tool": name}
             self.history.append({"tool": name, "arguments": raw_arguments, "error": str(exc)})
             return err_payload
@@ -390,11 +390,11 @@ class MDGPHarness:
                 f.write(json.dumps({"tool": name, "arguments": args, "result": result}, allow_nan=False) + "\n")
         return result
 
-    def _dispatch(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         inst = self.public_instance
         if name == "inspect_restraint_graph":
             seq = inst.edge_seq_sep
-            n_res = int(len(np.unique(inst.residue_ids)))
+            n_res = len(np.unique(inst.residue_ids))
             return {
                 "instance": inst.name,
                 "n_atoms": int(inst.n_atoms),
@@ -412,10 +412,10 @@ class MDGPHarness:
                     "max_seq_sep": int(np.max(seq, initial=0)),
                 },
                 "kinematics": {
-                    "n_variable_torsions": int(len(inst.variable_atoms)),
+                    "n_variable_torsions": len(inst.variable_atoms),
                     "n_assigned_chiral_signs": int(np.sum(inst.signs[3:] != 0)),
-                    "n_unassigned_signs": int(len(inst.free_sign_atoms)),
-                    "n_rigid_pocket_parity_rules": int(len(inst.rigid_pocket_rules)),
+                    "n_unassigned_signs": len(inst.free_sign_atoms),
+                    "n_rigid_pocket_parity_rules": len(inst.rigid_pocket_rules),
                     "n_uniquely_deduced_rigid_signs": int(self.n_deduced_signs),
                 },
             }
@@ -475,7 +475,7 @@ class MDGPHarness:
         if name == "solve_cartesian_stage":
             source_id = str(args["source_id"])
             coords_in = self._resolve_coords(source_id)
-            max_seq_sep = args.get("max_seq_sep", None)
+            max_seq_sep = args.get("max_seq_sep")
             if isinstance(max_seq_sep, str) and max_seq_sep.strip().lower() in (
                 "none",
                 "null",
@@ -641,7 +641,7 @@ class MDGPHarness:
 
         raise ValueError(f"Unknown tool '{name}'.")
 
-    def episode_outcome(self) -> Dict[str, Any]:
+    def episode_outcome(self) -> dict[str, Any]:
         """Return final episode evaluation strictly from explicit ``submit_conformation`` calls."""
         if not self.submissions:
             return {
@@ -671,7 +671,7 @@ class MDGPHarness:
         }
 
 
-def _compact_log(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _compact_log(payload: dict[str, Any]) -> dict[str, Any]:
     out = {}
     for k in ("ensemble_id", "best_candidate_id", "candidate_id", "official_pass", "strict_pass", "done"):
         if k in payload:

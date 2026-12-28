@@ -27,21 +27,19 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
-import warp as wp
-
 import pycunls
+import warp as wp
 from pycunls.warp import WarpFactorBatch, point_at
 
 from .kinematics import (
     MDGPInstance,
     enforce_rigid_pocket_signs,
     extract_dihedrals_deg,
-    project_to_nerf,
-    reconstruct_nerf,
     torsion_interval_bounds_deg,
 )
 
@@ -120,7 +118,7 @@ def _constructive_nerf_kernel(
         e_end = inc_offsets[v + 1]
 
         # Enumerate candidate local angles from the stereochemical interval(s)
-        num_cand = int(1)
+        num_cand = int(1)  # noqa: RUF046, UP018
         if w_rad <= wp.float64(0.0):
             if sgn == 0:
                 num_cand = 2
@@ -195,10 +193,10 @@ def _constructive_nerf_kernel(
         out_angles_deg[b, v] = best_angle * deg_per_rad
 
 
-def _build_incoming_restraint_csr(instance: MDGPInstance) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _build_incoming_restraint_csr(instance: MDGPInstance) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build CSR adjacency of non-predecessor edges (nb < v) incoming to each atom v."""
     n = instance.n_atoms
-    buckets: List[List[Tuple[int, float, float]]] = [[] for _ in range(n)]
+    buckets: list[list[tuple[int, float, float]]] = [[] for _ in range(n)]
     for e_idx in range(instance.n_edges):
         if instance.is_predecessor_edge[e_idx]:
             continue
@@ -211,9 +209,9 @@ def _build_incoming_restraint_csr(instance: MDGPInstance) -> Tuple[np.ndarray, n
             buckets[u].append((v, lo, hi_cap))
 
     offsets = np.zeros(n + 1, dtype=np.int32)
-    neighbors: List[int] = []
-    los: List[float] = []
-    his: List[float] = []
+    neighbors: list[int] = []
+    los: list[float] = []
+    his: list[float] = []
     for v in range(n):
         offsets[v] = len(neighbors)
         for nb, lo, hi in buckets[v]:
@@ -237,7 +235,7 @@ def sample_constructive_conformations(
     temperature: float = 0.0,
     seed: int = 42,
     device: str = "cuda:0",
-) -> Tuple[np.ndarray, np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray, float]:
     """Sample ``num_starts`` initial conformations in parallel on GPU via sequential NeRF placement.
 
     Returns
@@ -359,9 +357,9 @@ def _cartesian_distance_interval_kernel(
     hi = bounds_hi[e]
     w = weights[e]
 
-    res = float(0.0)
-    scale_grad = float(0.0)
-    if (hi - lo) <= 1.0e-6:
+    res = float(0.0)  # noqa: UP018
+    scale_grad = float(0.0)  # noqa: UP018
+    if (hi - lo) <= 1.0e-6:  # noqa: SIM114
         res = w * (r - lo) / lo
         scale_grad = (w / lo) / r
     elif r < lo:
@@ -436,9 +434,9 @@ def _cartesian_dihedral_interval_kernel(
     w = weights[d]
     sgn = signs[d]
 
-    res = float(0.0)
+    res = float(0.0)  # noqa: UP018
     # Chain-rule multiplier d(res)/d(omega)
-    dres_domega = float(0.0)
+    dres_domega = float(0.0)  # noqa: UP018
 
     if sgn != 0:
         mid = signed_mid_rad[d]
@@ -457,7 +455,7 @@ def _cartesian_dihedral_interval_kernel(
     else:
         c_lo = cos_min[d]
         c_hi = cos_max[d]
-        if (c_hi - c_lo) <= 1.0e-6:
+        if (c_hi - c_lo) <= 1.0e-6:  # noqa: SIM114
             res = w * (cos_w - c_lo)
             dres_domega = -w * sin_w
         elif cos_w < c_lo:
@@ -516,7 +514,7 @@ class BatchSolveResult:
     linear_solver: str
 
 
-def _make_loss_function(loss_name: str, loss_scale: float) -> Optional[Any]:
+def _make_loss_function(loss_name: str, loss_scale: float) -> Any | None:
     kind = loss_name.strip().lower()
     if kind in ("trivial", "l2", "none"):
         return None
@@ -552,7 +550,7 @@ def build_cartesian_problem(
     instance: MDGPInstance,
     init_coords: np.ndarray,
     *,
-    max_seq_sep: Optional[int] = None,
+    max_seq_sep: int | None = None,
     pred_weight: float = 4.0,
     nonpred_weight: float = 1.0,
     vdw_weight: float = 1.0,
@@ -560,7 +558,7 @@ def build_cartesian_problem(
     loss: str = "l2",
     loss_scale: float = 0.05,
     device: str = "cuda:0",
-) -> Tuple[pycunls.Problem, wp.array, Dict[str, Any]]:
+) -> tuple[pycunls.Problem, wp.array, dict[str, Any]]:
     """Construct a batched sparse 3D Cartesian ``pycunls.Problem`` across ``B`` conformations.
 
     Returns ``(problem, coords_wp, keepalive_refs)`` so callers can either run
@@ -581,7 +579,7 @@ def build_cartesian_problem(
     else:
         edge_mask = np.ones(instance.n_edges, dtype=bool)
     edge_idx = np.flatnonzero(edge_mask)
-    m_edges = int(len(edge_idx))
+    m_edges = len(edge_idx)
 
     edges_sub = instance.edges[edge_idx]
     lo_sub = instance.bounds[edge_idx, 0].astype(np.float32)
@@ -668,7 +666,7 @@ def build_cartesian_problem(
         else:
             problem.add_factor_batch(dist_fb, [states, states], edge_conn_wp)
 
-        refs: Dict[str, Any] = {
+        refs: dict[str, Any] = {
             "states": states,
             "const_ids_wp": const_ids_wp,
             "prob_ids_wp": prob_ids_wp,
@@ -724,7 +722,7 @@ def solve_cartesian_batch(
     instance: MDGPInstance,
     init_coords: np.ndarray,
     *,
-    max_seq_sep: Optional[int] = None,
+    max_seq_sep: int | None = None,
     pred_weight: float = 4.0,
     nonpred_weight: float = 1.0,
     vdw_weight: float = 1.0,
@@ -940,7 +938,7 @@ def _nerf_edge_residual_jac_kernel(
 
     res = wp.float64(0.0)
     scale = wp.float64(0.0)
-    if (hi - lo) <= wp.float64(1.0e-6):
+    if (hi - lo) <= wp.float64(1.0e-6):  # noqa: SIM114
         res = w * (r - lo) / lo
         scale = (w / lo) / r
     elif r < lo:
@@ -1027,9 +1025,9 @@ class _NeRFTorsionFactorBatch(WarpFactorBatch):
             self.axis_u_buf = wp.empty((num_confs, max(n_var, 1)), dtype=wp.vec3d)
             self.axis_p_buf = wp.empty((num_confs, max(n_var, 1)), dtype=wp.vec3d)
         self._check_buf_cap = 0
-        self._check_coords: Optional[wp.array] = None
-        self._check_axis_u: Optional[wp.array] = None
-        self._check_axis_p: Optional[wp.array] = None
+        self._check_coords: wp.array | None = None
+        self._check_axis_u: wp.array | None = None
+        self._check_axis_p: wp.array | None = None
 
     def evaluate(
         self,
@@ -1146,19 +1144,19 @@ class _NeRFTorsionFactorBatch(WarpFactorBatch):
 
 def build_torsion_problem(
     instance: MDGPInstance,
-    init_coords: Optional[np.ndarray] = None,
+    init_coords: np.ndarray | None = None,
     *,
-    angles_deg_batch: Optional[np.ndarray] = None,
-    branch_signs_batch: Optional[np.ndarray] = None,
-    var_subset: Optional[Sequence[int]] = None,
-    max_seq_sep: Optional[int] = None,
+    angles_deg_batch: np.ndarray | None = None,
+    branch_signs_batch: np.ndarray | None = None,
+    var_subset: Sequence[int] | None = None,
+    max_seq_sep: int | None = None,
     nonpred_weight: float = 1.0,
     vdw_weight: float = 1.0,
     loss: str = "l2",
     loss_scale: float = 0.05,
-    shared_static_wp: Optional[Dict[str, wp.array]] = None,
+    shared_static_wp: dict[str, wp.array] | None = None,
     device: str = "cuda:0",
-) -> Tuple[pycunls.Problem, wp.array, np.ndarray, np.ndarray, Dict[str, Any]]:
+) -> tuple[pycunls.Problem, wp.array, np.ndarray, np.ndarray, dict[str, Any]]:
     """Build a box-bounded NeRF internal-torsion ``pycunls.Problem`` across ``B`` conformations.
 
     Each conformation ``b`` is projected onto its exact NeRF sign/torsion chart (or read directly
@@ -1204,7 +1202,7 @@ def build_torsion_problem(
     else:
         sub_idx = np.asarray(var_subset, dtype=np.int32)
     var_atoms = instance.variable_atoms[sub_idx]
-    n_var = int(len(var_atoms))
+    n_var = len(var_atoms)
     if n_var == 0 or n_var > 65535:
         raise ValueError(
             f"build_torsion_problem: active variable count must be in [1, 65535] "
@@ -1248,7 +1246,7 @@ def build_torsion_problem(
     edge_idx = np.flatnonzero(edge_mask)
     if len(edge_idx) == 0:
         edge_idx = np.flatnonzero(~instance.is_predecessor_edge)
-    m_edges = int(len(edge_idx))
+    m_edges = len(edge_idx)
 
     edges_sub = np.ascontiguousarray(instance.edges[edge_idx], dtype=np.int32)
     lo_sub = np.ascontiguousarray(instance.bounds[edge_idx, 0], dtype=np.float64)
@@ -1348,13 +1346,13 @@ def build_torsion_problem(
     return problem, delta_wp, fixed_angles_rad, mid_var_rad, refs
 
 
-def _build_torsion_subspaces(total_var: int, window_size: int = 1024, sweeps: int = 2) -> List[np.ndarray]:
+def _build_torsion_subspaces(total_var: int, window_size: int = 1024, sweeps: int = 2) -> list[np.ndarray]:
     """Two-level kinematic torsion subspaces: C-to-N local domain smoothing + global coupled solves."""
     n_sweeps = max(int(sweeps), 1)
     if total_var <= 88:
         return [np.arange(total_var, dtype=np.int32)]
 
-    windows: List[np.ndarray] = []
+    windows: list[np.ndarray] = []
     # Level 1: one C-to-N overlapping local domain-smoothing sweep to relax local kinks
     # before global lever-arm coupling (prevents N-terminal lever arms from dominating early LM steps).
     local_w = 80
@@ -1390,8 +1388,8 @@ def _build_torsion_subspaces(total_var: int, window_size: int = 1024, sweeps: in
 def _extract_clamped_angles_batch(
     coords_in: np.ndarray,
     instance: MDGPInstance,
-    flip_atoms_per_conf: Optional[Sequence[Optional[Sequence[int]]]] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
+    flip_atoms_per_conf: Sequence[Sequence[int] | None] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Extract NeRF-clamped torsion angles (B, N) in degrees and pocket-consistent branch signs."""
     B = coords_in.shape[0]
     out = np.zeros((B, instance.n_atoms), dtype=np.float64)
@@ -1456,8 +1454,8 @@ def solve_torsion_batch(
     instance: MDGPInstance,
     init_coords: np.ndarray,
     *,
-    flip_atoms_per_conf: Optional[Sequence[Optional[Sequence[int]]]] = None,
-    max_seq_sep: Optional[int] = None,
+    flip_atoms_per_conf: Sequence[Sequence[int] | None] | None = None,
+    max_seq_sep: int | None = None,
     nonpred_weight: float = 1.0,
     vdw_weight: float = 1.0,
     loss: str = "l2",

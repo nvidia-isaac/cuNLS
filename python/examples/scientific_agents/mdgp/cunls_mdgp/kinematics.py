@@ -16,9 +16,11 @@ runtime dependency:
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any
 
 import numpy as np
 
@@ -46,9 +48,9 @@ class MDGPInstance:
     raw_signs: np.ndarray  # (N,) int32 in {-1, 0, +1} before planarity!
     torsion_centers_deg: np.ndarray  # (N,) float64 >= 0
     torsion_widths_deg: np.ndarray  # (N,) float64 >= 0
-    atom_names: List[str]
+    atom_names: list[str]
     residue_ids: np.ndarray  # (N,) int32, 1-indexed residue numbers
-    residue_names: List[str]
+    residue_names: list[str]
     edge_seq_sep: np.ndarray  # (M,) int32, |res_u - res_v|
     base_triangle: np.ndarray  # (3, 3) float64 exact anchor coordinates for atoms 0, 1, 2
     lengths: np.ndarray  # (N,) float64 exact d(p1(i), i) for i >= 3
@@ -61,9 +63,9 @@ class MDGPInstance:
     edge_kinematic_sign: np.ndarray  # (M, P_var) int8 in {-1, 0, +1}: M[k, u] - M[k, v]
     free_sign_edge_xor: np.ndarray  # (M, P_sign) bool: True iff flipping free_sign_atoms[s] alters edge d_uv
     rigid_edge_mask: np.ndarray  # (M,) bool: edges invariant under all continuous variable torsions
-    backward_adj_edges: List[np.ndarray]  # per atom l, edge indices k where edges[k] == (u, l) with u < l
+    backward_adj_edges: list[np.ndarray]  # per atom l, edge indices k where edges[k] == (u, l) with u < l
     is_leaf_atom: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
-    rigid_pocket_rules: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = field(default_factory=list)
+    rigid_pocket_rules: list[tuple[tuple[int, ...], tuple[int, ...]]] = field(default_factory=list)
 
 
 def _cos_law(d10: float, d20: float, d21: float) -> float:
@@ -82,13 +84,10 @@ def _d30_from_cos_omega(
     return math.sqrt(max(sq, 0.0))
 
 
-import math
-
-
 def _resolve_instance_files(
-    path_or_dir: Union[str, Path],
-    p_file: Optional[Union[str, Path]] = None,
-) -> Tuple[str, Path, Path]:
+    path_or_dir: str | Path,
+    p_file: str | Path | None = None,
+) -> tuple[str, Path, Path]:
     path = Path(path_or_dir)
     if p_file is not None:
         p_path = Path(p_file)
@@ -138,7 +137,7 @@ def _compute_rigid_edge_mask(
     edges: np.ndarray,
 ) -> np.ndarray:
     """Identify edges whose distance is invariant under all continuous variable torsions."""
-    memberships: List[set] = [set() for _ in range(n_atoms)]
+    memberships: list[set] = [set() for _ in range(n_atoms)]
     for i in range(min(3, n_atoms)):
         memberships[i].add(0)
     next_comp = 1
@@ -155,8 +154,8 @@ def _compute_rigid_edge_mask(
 
 
 def load_mdgp_instance(
-    path_or_dir: Union[str, Path],
-    p_file: Optional[Union[str, Path]] = None,
+    path_or_dir: str | Path,
+    p_file: str | Path | None = None,
     *,
     apply_planarity: bool = True,
     tol_planar_deg: float = DEFAULT_TOL_PLANAR_DEG,
@@ -167,7 +166,7 @@ def load_mdgp_instance(
     name, d_path, t_path = _resolve_instance_files(path_or_dir, p_file)
 
     # 1. Parse T_*.dat: [atom_idx, p1, p2, p3, sign, angle_deg, shift_deg]
-    p_rows: List[Tuple[int, int, int, int, float, float]] = []
+    p_rows: list[tuple[int, int, int, int, float, float]] = []
     with t_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             parts = line.split()
@@ -190,9 +189,9 @@ def load_mdgp_instance(
     torsion_widths_deg = np.array([r[5] for r in p_rows], dtype=np.float64)
 
     # 2. Parse I_*.dat: [idx_b, idx_a, res_b, res_a, lo, hi, atom_b, atom_a, resname_b, resname_a]
-    d_ij_list: List[Tuple[int, int]] = []
-    d_bounds_list: List[Tuple[float, float]] = []
-    d_meta_list: List[Tuple[int, int, str, str, str, str]] = []
+    d_ij_list: list[tuple[int, int]] = []
+    d_bounds_list: list[tuple[float, float]] = []
+    d_meta_list: list[tuple[int, int, str, str, str, str]] = []
     with d_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             parts = line.split()
@@ -223,7 +222,9 @@ def load_mdgp_instance(
     atom_names = ["?"] * n_atoms
     residue_ids = np.zeros(n_atoms, dtype=np.int32)
     residue_names = ["UNK"] * n_atoms
-    for (u, v), (res_u, res_v, aname_u, aname_v, rname_u, rname_v) in zip(d_ij, d_meta_list):
+    for (u, v), (res_u, res_v, aname_u, aname_v, rname_u, rname_v) in zip(
+        d_ij, d_meta_list, strict=False
+    ):
         atom_names[int(u)] = aname_u
         atom_names[int(v)] = aname_v
         residue_ids[int(u)] = res_u
@@ -232,9 +233,8 @@ def load_mdgp_instance(
         residue_names[int(v)] = rname_v
 
     # Partition into predecessor / non-predecessor / VdW groups and sort by (col2, col1) matching read.jl
-    pred_sets = [set(int(x) for x in predecessors[i] if i >= 1) for i in range(n_atoms)]
     # Exact check matching read.jl: (j in P[i, 1:3]) || (i in P[j, 1:3]) using 1-based P_raw
-    p1_sets = [set(int(x) - min_idx for x in p_raw[i] if x >= min_idx) for i in range(n_atoms)]
+    p1_sets = [{int(x) - min_idx for x in p_raw[i] if x >= min_idx} for i in range(n_atoms)]
 
     group_pred, group_nonpred, group_vdw = [], [], []
     for k in range(len(d_ij)):
@@ -250,11 +250,11 @@ def load_mdgp_instance(
     ordered_rows = sorted(group_pred) + sorted(group_nonpred) + sorted(group_vdw)
 
     # Consolidate duplicate (u, v) pairs taking [max(lo), min(hi)] in first-seen order (matching init_problem_data)
-    pair_to_idx: Dict[Tuple[int, int], int] = {}
-    edges_u: List[int] = []
-    edges_v: List[int] = []
-    bounds_lo: List[float] = []
-    bounds_hi: List[float] = []
+    pair_to_idx: dict[tuple[int, int], int] = {}
+    edges_u: list[int] = []
+    edges_v: list[int] = []
+    bounds_lo: list[float] = []
+    bounds_hi: list[float] = []
     for _, _, _, u, v, lo, hi in ordered_rows:
         hi_val = math.inf if hi >= 900.0 else hi
         key = (u, v)
@@ -377,12 +377,12 @@ def load_mdgp_instance(
 
     rigid_edge_mask = _compute_rigid_edge_mask(n_atoms, predecessors, torsion_widths_deg, edges)
 
-    backward_adj: List[List[int]] = [[] for _ in range(n_atoms)]
-    for k, (u, v) in enumerate(edges):
+    backward_adj: list[list[int]] = [[] for _ in range(n_atoms)]
+    for k, (_u, v) in enumerate(edges):
         backward_adj[int(v)].append(k)
     backward_adj_edges = [np.array(lst, dtype=np.int32) for lst in backward_adj]
 
-    referenced_preds = set(int(x) for x in predecessors[3:].reshape(-1))
+    referenced_preds = {int(x) for x in predecessors[3:].reshape(-1)}
     is_leaf_atom = np.array([i not in referenced_preds for i in range(n_atoms)], dtype=bool)
 
     inst = MDGPInstance(
@@ -424,7 +424,7 @@ def load_mdgp_instance(
 
 def torsion_interval_bounds_deg(
     instance: MDGPInstance, branch_signs: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Return exact sign-consistent [lo_deg, hi_deg] intervals for all atoms."""
     sgn = np.where(instance.signs != 0, instance.signs, np.where(branch_signs >= 0, 1, -1))
     centers = sgn * instance.torsion_centers_deg
@@ -500,8 +500,8 @@ def project_to_nerf(
     coords: np.ndarray,
     instance: MDGPInstance,
     *,
-    flip_atoms: Optional[Sequence[int]] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
+    flip_atoms: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Project arbitrary 3D coordinates onto the exact stereochemical NeRF manifold.
 
     Assigned signs (``instance.signs != 0``) are strictly enforced; unassigned signs (``== 0``)
@@ -527,7 +527,7 @@ def project_to_nerf(
 
 def _compute_mde_lde(
     dists: np.ndarray, bounds: np.ndarray, exact_mask: np.ndarray
-) -> Tuple[float, float, np.ndarray]:
+) -> tuple[float, float, np.ndarray]:
     """Exact MDGP.jl MDE_LDE relative error computation."""
     lo = bounds[:, 0]
     hi = bounds[:, 1]
@@ -546,7 +546,7 @@ def _compute_mde_lde(
     return float(np.mean(rel)), float(np.max(rel, initial=0.0)), rel
 
 
-def evaluate_conformation(coords: np.ndarray, instance: MDGPInstance) -> Dict[str, Any]:
+def evaluate_conformation(coords: np.ndarray, instance: MDGPInstance) -> dict[str, Any]:
     """Audit a 3D conformation in float64 against MDGP.jl distance bounds and local stereochemistry."""
     x = np.asarray(coords, dtype=np.float64).reshape(instance.n_atoms, 3)
     if not np.all(np.isfinite(x)):
@@ -568,7 +568,7 @@ def evaluate_conformation(coords: np.ndarray, instance: MDGPInstance) -> Dict[st
 
     mde, lde, rel_tight = _compute_mde_lde(dists, instance.bounds, instance.is_exact_edge)
     raw_exact = (instance.raw_bounds[:, 1] - instance.raw_bounds[:, 0]) <= DEFAULT_TOL_EXACT
-    raw_mde, raw_lde, rel_raw = _compute_mde_lde(dists, instance.raw_bounds, raw_exact)
+    raw_mde, raw_lde, _rel_raw = _compute_mde_lde(dists, instance.raw_bounds, raw_exact)
 
     # Local stereochemistry audit (bond lengths, chiral signs, torsion intervals)
     p = instance.predecessors[3:]
@@ -642,7 +642,7 @@ def evaluate_conformation(coords: np.ndarray, instance: MDGPInstance) -> Dict[st
 
 def summarize_restraint_violations(
     coords: np.ndarray, instance: MDGPInstance, *, top_k: int = 8
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Return structural diagnostics by sequence range and kinematic XOR sign candidates."""
     x = np.asarray(coords, dtype=np.float64).reshape(instance.n_atoms, 3)
     diffs = x[instance.edges[:, 0]] - x[instance.edges[:, 1]]
@@ -722,7 +722,7 @@ def summarize_restraint_violations(
     }
 
 
-def deduce_rigid_pocket_signs(instance: MDGPInstance) -> Tuple[np.ndarray, int]:
+def deduce_rigid_pocket_signs(instance: MDGPInstance) -> tuple[np.ndarray, int]:
     """Deduce unassigned rigid torsion signs uniquely determined by local rigid distance invariants.
 
     ``MDGP.jl``'s ``planarity!(tol_planar=20.0)`` zeroes ``signs[i]`` on quasi-planar peptide
@@ -834,7 +834,7 @@ def deduce_rigid_pocket_signs(instance: MDGPInstance) -> Tuple[np.ndarray, int]:
 
 def _build_rigid_pocket_rules(
     instance: MDGPInstance,
-) -> List[Tuple[Tuple[int, ...], Tuple[int, ...]]]:
+) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
     """Enumerate small rigid free-sign XOR components and store their minimum-strain sign masks."""
     fs_list = list(instance.free_sign_atoms)
     rigid_free = [int(a) for a in fs_list if instance.torsion_widths_deg[a] == 0.0]
@@ -849,7 +849,7 @@ def _build_rigid_pocket_rules(
     xor_mat = instance.free_sign_edge_xor[r_edges][:, rf_cols]
     k_total = len(rigid_free)
     visited = [False] * k_total
-    rules: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = []
+    rules: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
 
     base_ang = np.where(instance.signs != 0, instance.signs, 1) * instance.torsion_centers_deg
     x_ref = reconstruct_nerf(base_ang, instance)
@@ -953,10 +953,9 @@ def enforce_rigid_pocket_signs(branch_signs: np.ndarray, instance: MDGPInstance)
     return out
 
 
-def apply_deduced_rigid_signs(instance: MDGPInstance) -> Tuple[MDGPInstance, int]:
+def apply_deduced_rigid_signs(instance: MDGPInstance) -> tuple[MDGPInstance, int]:
     """Return a copy of ``instance`` with uniquely deduced rigid pocket signs applied."""
     deduced_signs, n_fixed = deduce_rigid_pocket_signs(instance)
     if n_fixed == 0:
         return instance, 0
     return replace(instance, signs=deduced_signs), n_fixed
-

@@ -3,7 +3,9 @@
 
 """cuNLS-MDGP: Batched GPU nonlinear least-squares solver and scientific agent harness for MDGP."""
 
-try:
+import contextlib
+
+with contextlib.suppress(ImportError):  # Allow PyTorch-only LLM training venvs to run `sft train`
     from cunls_mdgp.gpu_solver import (
         BatchSolveResult,
         build_cartesian_problem,
@@ -13,8 +15,6 @@ try:
         solve_cartesian_batch,
         solve_torsion_batch,
     )
-except ImportError:  # Allow PyTorch-only LLM training venvs to run `python -m cunls_mdgp.sft train`
-    pass
 from cunls_mdgp.kinematics import (
     MDGPInstance,
     apply_deduced_rigid_signs,
@@ -38,8 +38,8 @@ from cunls_mdgp.sft import (
 from cunls_mdgp.synthetic import make_synthetic_mdgp_instance, save_mdgp_instance
 
 __all__ = [
-    "BatchSolveResult",
     "MDGP_BENCHMARK_PDB_IDS",
+    "BatchSolveResult",
     "MDGPInstance",
     "apply_deduced_rigid_signs",
     "build_cartesian_problem",

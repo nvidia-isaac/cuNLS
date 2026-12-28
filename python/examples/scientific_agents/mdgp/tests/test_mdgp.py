@@ -5,10 +5,9 @@
 
 from __future__ import annotations
 
-import pytest
 import numpy as np
 import pycunls
-
+import pytest
 from cunls_mdgp.evaluate import _validate_endpoint_security, run_fixed_workflow_episode
 from cunls_mdgp.gpu_solver import (
     build_cartesian_problem,
@@ -159,6 +158,7 @@ def test_sample_sft_trajectories_schema_and_device_resolver():
     """Verify bundled sample_sft_trajectories.jsonl schema, zero PDB overlap, and device resolver."""
     import json
     from pathlib import Path
+
     from cunls_mdgp.sft import MDGP_BENCHMARK_PDB_IDS, _resolve_training_devices
 
     sample_path = Path(__file__).resolve().parent.parent / "data" / "sample_sft_trajectories.jsonl"
@@ -184,7 +184,13 @@ def test_bundled_sft_shards_and_synthetic_protein_export(tmp_path):
     """Verify <5 MB SFT shards, synthetic_proteins round-trip, and filter_sft_episode."""
     import json
     from pathlib import Path
-    from cunls_mdgp import evaluate_conformation, filter_sft_episode, load_mdgp_instance, save_mdgp_instance
+
+    from cunls_mdgp import (
+        evaluate_conformation,
+        filter_sft_episode,
+        load_mdgp_instance,
+        save_mdgp_instance,
+    )
     from cunls_mdgp.sft import ALL_FORBIDDEN_EVAL_PDB_IDS
 
     data_root = Path(__file__).resolve().parent.parent / "data"
@@ -194,9 +200,11 @@ def test_bundled_sft_shards_and_synthetic_protein_export(tmp_path):
     assert len(train_shards) == 3 and val_file.is_file()
 
     total_train = 0
-    for sf in train_shards + [val_file]:
+    for sf in [*train_shards, val_file]:
         assert sf.stat().st_size < 5 * 1024 * 1024, f"{sf.name} exceeds 5 MiB!"
-        rows = [json.loads(l) for l in sf.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rows = [
+            json.loads(line) for line in sf.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
         for r in rows:
             assert r["instance"] not in ALL_FORBIDDEN_EVAL_PDB_IDS
             assert r["strict_pass"] is True
@@ -224,6 +232,3 @@ def test_bundled_sft_shards_and_synthetic_protein_export(tmp_path):
             raw_messages=[],
             tool_schemas=[],
         )
-
-
-

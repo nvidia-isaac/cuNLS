@@ -6,6 +6,7 @@ GPU-accelerated nonlinear least-squares solvers, analytic or NVIDIA Warp Jacobia
 candidate ledgers.
 
 Every task lives in its own self-contained subdirectory with:
+
 - A technical report & user guide (`README.md`) covering problem formulation, `cuNLS`
   parameterization, harness architecture, benchmark results, and trajectory case studies.
 - Clean, standalone Python harness and GPU solver modules (`pycunls` + NVIDIA Warp).

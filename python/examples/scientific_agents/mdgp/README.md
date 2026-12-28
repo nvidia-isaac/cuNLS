@@ -1,6 +1,6 @@
 # Solving Protein Molecular Distance Geometry with cuNLS and Scientific Agents
 
-**Technical Report & User Guide · cuNLS-MDGP Scientific Agent Harness**
+> **Technical Report & User Guide** · `cuNLS-MDGP` Scientific Agent Harness
 
 The **Molecular Distance Geometry Problem (MDGP)** asks for the 3D atomic coordinates
 $X = (x_1, \dots, x_N)^\top \in \mathbb{R}^{N \times 3}$ of a protein from noisy covalent, van der
@@ -11,20 +11,21 @@ spanning 87 to 1,347 backbone and $\mathrm{H}^{\mathrm{N}} / \mathrm{H}^{\alpha}
 6,427 distance restraints).
 
 This directory provides a self-contained pure-Python + NVIDIA Warp **cuNLS** solver (`cunls_mdgp`),
-a [7-tool scientific agent harness](#63-package-layout-and-harness), and a reproducible **synthetic
-+ DAGGER LoRA post-training recipe** that adapts **Nemotron Cascade 3 30B**
+a [7-tool scientific agent harness](#63-package-layout-and-harness), and a reproducible
+**synthetic + DAGGER LoRA post-training recipe** that adapts **Nemotron Cascade 3 30B**
 ([`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B))
 into a high-precision `<think>` + tool-calling protein structure solver that generalizes zero-shot
 across unseen NMR benchmarks.
 
-### Key Takeaways at a Glance
+## Key Takeaways at a Glance
 
 * **100% official solve rate across all 30 benchmark proteins, including all 6 large proteins
   (502–1,347 atoms) unsolved in the [original paper](https://arxiv.org/abs/2510.19970):** Pairing
   batched sparse 3D Cartesian sequence-separation homotopy with coupled NeRF internal-torsion
-  refinement ([Section 2](#2-dual-manifold-cunls-formulation)) satisfies `30/30` official feasibility
-  and exceeds `86%` strict sub-0.01 Å solve rate across `cuNLS`-based workflows (vs. `80.0%` official
-  and `3.3%` strict for `MDGP.jl`, [Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)).
+  refinement ([Section 2](#2-dual-manifold-cunls-formulation)) satisfies `30/30` official
+  feasibility and exceeds `86%` strict sub-0.01 Å solve rate across `cuNLS`-based workflows (vs.
+  `80.0%` official and `3.3%` strict for `MDGP.jl`,
+  [Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)).
 * **Agentic Nemotron workflows on the `cuNLS-MDGP` harness surpass fixed-schedule `cuNLS` on both
   original and independent benchmarks:**
   * `Nemotron 3.5 Super VL` improves strict solve rate over fixed-schedule `cuNLS` on `MDGP.jl`
@@ -47,7 +48,7 @@ across unseen NMR benchmarks.
   `75.0% → 100.0%` official and `37.5% → 62.5%` strict on 8 unseen large
   [RCSB PDB](https://www.rcsb.org/) solution-NMR proteins (`537–1,107` atoms).
 
-### Contents
+## Contents
 
 1. [The Molecular Distance Geometry Problem and MDGP
    Benchmark](#1-the-molecular-distance-geometry-problem-and-mdgp-benchmark)
@@ -96,6 +97,7 @@ $d_{uv}(X) = \lVert x_u - x_v \rVert_2$, `cunls_mdgp/kinematics.py` evaluates st
 alongside the two standard `MDGP.jl` metrics — **Mean Distance Error (`MDE`, dimensionless relative
 error)** and **Largest Distance Error (`LDE`, worst single-edge violation in Å)**:
 
+<!-- markdownlint-disable MD013 -->
 $$
 \mathrm{MDE}(X) = \frac{1}{M} \sum_{(u,v) \in \mathcal{E}} \left[ \frac{\max(l_{uv} - d_{uv}(X), \thinspace 0)}{l_{uv}} + \mathbf{1}[u_{uv} \lt \infty]\thinspace \frac{\max(d_{uv}(X) - u_{uv}, \thinspace 0)}{u_{uv}} \right],
 $$
@@ -103,6 +105,7 @@ $$
 $$
 \mathrm{LDE}(X) = \max_{(u,v) \in \mathcal{E}} \max\bigl(l_{uv} - d_{uv}(X), \thinspace \mathbf{1}[u_{uv} \lt \infty]\thinspace (d_{uv}(X) - u_{uv}), \thinspace 0\bigr).
 $$
+<!-- markdownlint-enable MD013 -->
 
 Every episode is graded against two explicit-submission gates, both requiring an explicit
 `submit_conformation` call and valid covalent, torsion, and chiral stereochemistry:
@@ -137,13 +140,14 @@ of strong lever-arm nonlinearity far from the folded basin. `cunls_mdgp/gpu_solv
 representations on the GPU:
 
 <p align="center">
+  <!-- markdownlint-disable-next-line MD013 -->
   <img src="assets/cunls_mdgp_architecture.png" alt="cuNLS-MDGP Dual-Manifold Scientific Agent Architecture" width="100%">
 </p>
 
 > **Figure 1 — Dual-Manifold Architecture.** Along the bottom pipeline, NMR restraints pass through
 > **Parity Pre-Pass (§2.1)**, **Stage A: Cartesian homotopy (§2.2)**, **Stage B: Coupled NeRF
 > refinement (§2.3)**, and the **Structure Verifier (§1.2)**. Above, the **Nemotron Agent & 7-Tool
-> Candidate Ledger (§3.1)** observes graph and strain diagnostics, dispatches continuation and
+> Candidate Ledger (§6.3)** observes graph and strain diagnostics, dispatches continuation and
 > chiral-flip actions, and recovers from unsolved submissions via residual feedback.
 
 ### 2.1 Exact 4-Clique Rigid-Pocket Parity Deduction
@@ -181,6 +185,7 @@ offsets $\delta_k \in [-w_k, +w_k]$ (`pycunls.VectorStateBatch` `set_bounds`) an
   all non-predecessor distance residuals and exact lever-arm derivatives across the full coupled
   torsion vector without finite differences or per-edge tree walks.
 
+<!-- markdownlint-disable MD013 -->
 <details>
 <summary><strong>Click to expand: Blondel–Karplus Cartesian Dihedrals and O(1) NeRF Lever-Arm Jacobians</strong></summary>
 
@@ -222,6 +227,7 @@ Precomputing ancestor membership intervals once per protein reduces each nonzero
 product.
 
 </details>
+<!-- markdownlint-enable MD013 -->
 
 ---
 
@@ -231,7 +237,7 @@ product.
 OpenAI-compatible `vLLM` or inference endpoint for agent evaluation (see
 [Section 6.3](#63-package-layout-and-harness) for the 7-tool harness interface).
 
-#### 1. Install Requirements and Run Self-Contained Unit & Analytic Jacobian Tests
+### 3.1 Install Requirements and Run Self-Contained Unit & Analytic Jacobian Tests
 
 ```bash
 pip install -r python/examples/scientific_agents/mdgp/requirements.txt
@@ -242,7 +248,7 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
     pytest python/examples/scientific_agents/mdgp/tests/test_mdgp.py -v
 ```
 
-#### 2. Run Pure `cuNLS` Coupled Homotopy (No LLM Required, ~2.5 Minutes for All 30 Proteins)
+### 3.2 Run Pure `cuNLS` Coupled Homotopy (No LLM Required, ~2.5 Minutes for All 30 Proteins)
 
 ```bash
 # Clone the upstream MDGP.jl dataset if not already downloaded:
@@ -256,7 +262,7 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
     --output ./outputs/mdgp_fixed_coupled
 ```
 
-#### 3. Run OpenAI-Compatible Scientific Agents
+### 3.3 Run OpenAI-Compatible Scientific Agents
 
 ```bash
 # Serve Nemotron Cascade 3 30B via vLLM (adjust --tensor-parallel-size to your GPU setup;
@@ -300,6 +306,7 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 [Section 5](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)).
 
 <p align="center">
+  <!-- markdownlint-disable-next-line MD013 -->
   <img src="assets/cascade3_mdgp_benchmark_comparison.png" alt="30-Protein MDGP.jl Benchmark Solve Rates and Per-Protein LDE" width="100%">
 </p>
 
@@ -324,9 +331,10 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 > **\*Footnote:** Across single-sweep and two-sweep coupled NeRF configurations, pure `cuNLS`
 > reaches strict $\mathrm{LDE} \le 10^{-2}$ Å on **5 of the 6** paper-unsolved proteins (`2VB5`,
 > `1A66`, `1JCU`, `1EZA`, and 1,347-atom `1AH2` at $\mathrm{LDE} = 3.25 \times 10^{-3}$ Å), while
-> `Nemotron 3.5 Super VL` solves `5/6` strictly including `1AP8` ($\mathrm{LDE} = 4.84 \times 10^{-3}$ Å),
-> and `Nemotron Cascade 3 LoRA` solves all **`25/25` proteins up to `1,002` atoms (`1BC9`)** plus
-> `2VB5` and `1,297`-atom `1EZA` (`LDE = 9.03e-6` Å) strictly (`30/30` officially).
+> `Nemotron 3.5 Super VL` solves `5/6` strictly including `1AP8`
+> ($\mathrm{LDE} = 4.84 \times 10^{-3}$ Å), and `Nemotron Cascade 3 LoRA` solves all **`25/25`
+> proteins up to `1,002` atoms (`1BC9`)** plus `2VB5` and `1,297`-atom `1EZA` (`LDE = 9.03e-6` Å)
+> strictly (`30/30` officially).
 
 ### 4.2 Per-Protein Breakdown on the 6 Paper-Unsolved Large Proteins (502–1,347 Atoms)
 
@@ -351,6 +359,7 @@ in `MDjeep` in [Table 1](https://arxiv.org/html/2510.19970#S4.T1) of Secchin et 
 Inspecting zero-shot `Nemotron Cascade 3` (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`) transcripts
 across sparse NMR, dense all-pairs van der Waals (`0/16` strict zero-shot), and large RCSB NMR
 (`3/8` strict zero-shot) benchmarks reveals three recurring failure modes:
+
 1. **Unproductive cross-manifold thrashing:** Oscillating repeatedly between `solve_cartesian_stage`
    and `solve_torsion_stage` without diagnosing restraint-band strain or chiral parity flips,
    exhausting the 18-turn budget before calling `submit_conformation` (e.g., `1J0F`, `1UAO`, `1ID6`).
@@ -387,11 +396,11 @@ structure**:
 
 ### 5.1 Synthetic Protein Generation and Teacher Trajectory Collection
 
-Users who want to generate new synthetic proteins (`48–1,350` atoms) and collect additional `<think>`
-+ tool-call trajectories from any OpenAI-compatible provider can run the reference loop below. Each
-stored SFT JSONL row records `instance`, `strict_pass`, `target_assistant_indices` (which assistant
-turns receive cross-entropy supervision), `tools`, and `messages` (preserving `reasoning_content` and
-`tool_calls`), validated through `filter_sft_episode`.
+Users who want to generate new synthetic proteins (`48–1,350` atoms) and collect additional
+`<think>` + tool-call trajectories from any OpenAI-compatible provider can run the reference loop
+below. Each stored SFT JSONL row records `instance`, `strict_pass`, `target_assistant_indices`
+(which assistant turns receive cross-entropy supervision), `tools`, and `messages` (preserving
+`reasoning_content` and `tool_calls`), validated through `filter_sft_episode`.
 
 * **Coarse Token Budget per Synthetic Example:** A typical solved synthetic episode takes **`~7–9`
   tool-calling turns**, consuming roughly **`~30k–45k` cumulative billed API tokens** per protein
@@ -400,6 +409,7 @@ turns receive cross-entropy supervision), `tools`, and `messages` (preserving `r
   `~5k–6k` tokens).
 
 <details>
+<!-- markdownlint-disable-next-line MD013 -->
 <summary><b>Show reference Python code: synthetic protein generation, OpenAI-compatible rollout loop, and SFT filtering</b></summary>
 
 ```python
@@ -480,8 +490,15 @@ if sft_row is not None:
 </details>
 
 > **Practical Sampling & Solver `top_k` Recommendations:**
-> * **Teacher sampling (`temperature ∈ [0.25, 0.80]`, `top_p ∈ [0.90, 0.96]`):** ~`2×` more unique multi-stage homotopy, robust-loss (`huber`/`cauchy`), and recovery plans than greedy/low-`T` (`< 0.25`) while keeping **`75–85%` post-filter yield**. Avoid `T ≥ 0.90` (redundant post-convergence calls spike).
-> * **Ensemble width (`solve_torsion_stage(top_k ∈ {6, 8, 12})`, `sample_conformations(count ∈ {48, 64, 96})`):** Preserves alternative chiral basins on dense VdW and large backbones (`>99%` filter survival). Avoid `top_k ≤ 2` or `count < 48` (collapses chiral diversity early).
+>
+> * **Teacher sampling (`temperature ∈ [0.25, 0.80]`, `top_p ∈ [0.90, 0.96]`):** ~`2×` more unique
+>   multi-stage homotopy, robust-loss (`huber`/`cauchy`), and recovery plans than greedy/low-`T`
+>   (`< 0.25`) while keeping **`75–85%` post-filter yield**. Avoid `T ≥ 0.90` (redundant
+>   post-convergence calls spike).
+> * **Ensemble width (`solve_torsion_stage(top_k ∈ {6, 8, 12})`,
+>   `sample_conformations(count ∈ {48, 64, 96})`):** Preserves alternative chiral basins on dense
+>   VdW and large backbones (`>99%` filter survival). Avoid `top_k ≤ 2` or `count < 48` (collapses
+>   chiral diversity early).
 
 ### 5.2 Synthetic + DAGGER LoRA Fine-Tuning and Evaluation
 
@@ -522,6 +539,7 @@ PYTHONPATH=python/examples/scientific_agents/mdgp \
 ```
 
 <p align="center">
+  <!-- markdownlint-disable-next-line MD013 -->
   <img src="assets/cascade3_lora_training_and_ablation.png" alt="Zero-Leakage Synthetic LoRA Training Curve and 54-Protein Progression" width="100%">
 </p>
 
@@ -565,6 +583,7 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
    **every single one above `MDGP.jl`'s 502-atom failure threshold**.
 
 <p align="center">
+  <!-- markdownlint-disable-next-line MD013 -->
   <img src="assets/cascade3_mdgp_blind_generalization.png" alt="Blind Out-of-Distribution Generalization on 24 Unseen NMR Proteins" width="100%">
 </p>
 
@@ -598,6 +617,7 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
 ### 6.1 Recorded Agent Trajectories on `1BC9` (1,002 Atoms) and `1E8L` (647-Atom Blind RCSB OOD)
 
 <p align="center">
+  <!-- markdownlint-disable-next-line MD013 -->
   <img src="assets/cascade3_mdgp_trajectory_case_studies.png" alt="Recorded Tool-Step LDE Trajectories on 1BC9 and 1E8L_HC1" width="100%">
 </p>
 
@@ -632,6 +652,7 @@ locks (`deduced_rigid_signs = 0`) while keeping binary $\pm 1$ rigid signs fixed
 Stage B optimization.
 
 This clean separation highlights three natural extensions on top of `cunls_mdgp`:
+
 1. **Discrete sign-branch search on non-clique zero-width torsions:** Exposing batch-parallel sign
    flips on un-deduced rigid $w_i = 0$ impropers/backbones inside `solve_torsion_stage` to close
    alternate virtual-chain orderings such as `ddgpHCorder9`.

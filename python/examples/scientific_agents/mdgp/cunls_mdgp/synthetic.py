@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import List, Tuple, Union
 
 import numpy as np
 
@@ -24,7 +23,6 @@ from cunls_mdgp.kinematics import (
     _build_rigid_pocket_rules,
     _compute_descendant_mask,
     _compute_rigid_edge_mask,
-    _cos_law,
 )
 
 
@@ -39,7 +37,7 @@ def make_synthetic_mdgp_instance(
     ambiguous_sign_prob: float = 0.0,
     torsion_width_deg: float = 30.0,
     name: str | None = None,
-) -> Tuple[MDGPInstance, np.ndarray]:
+) -> tuple[MDGPInstance, np.ndarray]:
     """Generate a synthetic realizable ``MDGPInstance`` and its ground-truth ``(N, 3)`` coordinates.
 
     Supports diverse structural regimes while never reading any PDB or benchmark file:
@@ -72,12 +70,12 @@ def make_synthetic_mdgp_instance(
     else:
         tag = {"mixed": "MX", "helical_bundle": "HB", "beta_sheet": "BS", "globular_coil": "GC"}[fold_family]
         vtag = "_VDW" if all_pairs_vdw else ""
-        stag = f"_AMB{int(round(ambiguous_sign_prob * 100))}" if ambiguous_sign_prob > 0.0 else ""
+        stag = f"_AMB{round(ambiguous_sign_prob * 100)}" if ambiguous_sign_prob > 0.0 else ""
         inst_name = f"SYNTH_{tag}{vtag}{stag}_R{n_residues}_S{seed}"
 
-    atom_names: List[str] = []
+    atom_names: list[str] = []
     residue_ids = np.zeros(n_atoms, dtype=np.int32)
-    residue_names: List[str] = []
+    residue_names: list[str] = []
     aa_pool = ["ALA", "VAL", "LEU", "SER", "GLU", "LYS", "TYR", "THR"]
 
     predecessors = np.zeros((n_atoms, 3), dtype=np.int32)
@@ -268,20 +266,23 @@ def make_synthetic_mdgp_instance(
         if signs[v] != 0:
             c_d = float(centers_deg[v])
             eff_d = float(widths_deg[v]) if widths_deg[v] > 0.0 else DEFAULT_TOL_PLANAR_DEG
-            if ((c_d - eff_d < 0.0) and (c_d + eff_d > 0.0)) or (
+            if ((c_d - eff_d < 0.0) and (c_d + eff_d > 0.0)) or (  # noqa: SIM114
                 (c_d - eff_d < 180.0) and (c_d + eff_d > 180.0)
             ):
                 signs[v] = 0
-            elif ambiguous_sign_prob > 0.0 and widths_deg[v] > 0.0:
-                if float(rng.random()) < ambiguous_sign_prob:
-                    signs[v] = 0
+            elif (
+                ambiguous_sign_prob > 0.0
+                and widths_deg[v] > 0.0
+                and float(rng.random()) < ambiguous_sign_prob
+            ):
+                signs[v] = 0
 
     # Build distance restraint graph: exact predecessors + local peptide exact H-bonds + NOEs + VdW
     pred_pairs = set()
-    edges_list: List[Tuple[int, int]] = []
-    bounds_list: List[Tuple[float, float]] = []
-    is_pred_list: List[bool] = []
-    is_vdw_list: List[bool] = []
+    edges_list: list[tuple[int, int]] = []
+    bounds_list: list[tuple[float, float]] = []
+    is_pred_list: list[bool] = []
+    is_vdw_list: list[bool] = []
 
     def add_edge(a: int, b: int, lo: float, hi: float, pred_flag: bool, vdw_flag: bool) -> None:
         u, w = (a, b) if a < b else (b, a)
@@ -404,12 +405,12 @@ def make_synthetic_mdgp_instance(
     free_sign_xor = (free_sign_desc[:, edges[:, 0]] ^ free_sign_desc[:, edges[:, 1]]).T
     rigid_edge_mask = _compute_rigid_edge_mask(n_atoms, predecessors, widths_deg, edges)
 
-    backward_adj: List[List[int]] = [[] for _ in range(n_atoms)]
-    for k, (u, v) in enumerate(edges):
+    backward_adj: list[list[int]] = [[] for _ in range(n_atoms)]
+    for k, (_u, v) in enumerate(edges):
         backward_adj[int(v)].append(k)
     backward_adj_edges = [np.array(lst, dtype=np.int32) for lst in backward_adj]
 
-    ref_preds = set(int(x) for x in predecessors[3:].reshape(-1))
+    ref_preds = {int(x) for x in predecessors[3:].reshape(-1)}
     is_leaf = np.array([i not in ref_preds for i in range(n_atoms)], dtype=bool)
 
     inst = MDGPInstance(
@@ -449,7 +450,7 @@ def make_synthetic_mdgp_instance(
     return inst, coords_gt
 
 
-def save_mdgp_instance(inst: MDGPInstance, dataset_root: Union[str, Path]) -> Path:
+def save_mdgp_instance(inst: MDGPInstance, dataset_root: str | Path) -> Path:
     """Write an :class:`MDGPInstance` to ``<dataset_root>/<name>/{I,T}_<name>.dat`` format.
 
     Produces standard 1-indexed ``MDGP.jl`` files loadable via :func:`load_mdgp_instance`
@@ -458,7 +459,7 @@ def save_mdgp_instance(inst: MDGPInstance, dataset_root: Union[str, Path]) -> Pa
     out_dir = Path(dataset_root) / inst.name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    t_lines: List[str] = []
+    t_lines: list[str] = []
     for i in range(inst.n_atoms):
         if i == 0:
             t_lines.append("1 0 0 0 0 0.000000 0.000000")
@@ -474,7 +475,7 @@ def save_mdgp_instance(inst: MDGPInstance, dataset_root: Union[str, Path]) -> Pa
             t_lines.append(f"{i + 1} {p1} {p2} {p3} {sgn} {ctr:.6f} {wid:.6f}")
     (out_dir / f"T_{inst.name}.dat").write_text("\n".join(t_lines) + "\n", encoding="utf-8")
 
-    i_lines: List[str] = []
+    i_lines: list[str] = []
     for k in range(inst.n_edges):
         u, v = int(inst.edges[k, 0]), int(inst.edges[k, 1])
         lo, hi = float(inst.raw_bounds[k, 0]), float(inst.raw_bounds[k, 1])
@@ -487,4 +488,3 @@ def save_mdgp_instance(inst: MDGPInstance, dataset_root: Union[str, Path]) -> Pa
         )
     (out_dir / f"I_{inst.name}.dat").write_text("\n".join(i_lines) + "\n", encoding="utf-8")
     return out_dir
-

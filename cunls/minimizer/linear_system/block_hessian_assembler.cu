@@ -266,12 +266,12 @@ __global__ void AssembleDirectBlockHessianKernel(
       const int row_start_p = row_offsets[col_p / block_size + tile_of_col[p]];
       const int row_start_q = row_offsets[col_q / block_size + tile_of_col[q]];
       const int tile_area = block_size * block_size;
-      atomicAdd(&hessian_values[static_cast<size_t>(row_start_p +
-                                                    wo_src[block_p * num_blocks + block_q] +
-                                                    tile_of_col[q]) *
-                                    tile_area +
-                                sub_of_col[p] * block_size + sub_of_col[q]],
-                acc);
+      atomicAdd(
+          &hessian_values[static_cast<size_t>(row_start_p + wo_src[block_p * num_blocks + block_q] +
+                                              tile_of_col[q]) *
+                              tile_area +
+                          sub_of_col[p] * block_size + sub_of_col[q]],
+          acc);
       if (p != q) {
         atomicAdd(&hessian_values[static_cast<size_t>(row_start_q +
                                                       wo_src[block_q * num_blocks + block_p] +

@@ -7,7 +7,7 @@ Provides two reproducible CLI subcommands for adapting ``nvidia/Nemotron-Labs-Ca
 on NVIDIA GPUs without touching any evaluation benchmark protein:
 
 1. ``python -m cunls_mdgp.sft collect`` — Generates procedurally synthesized polypeptide MDGP
-   instances (:func:`cunls_mdgp.synthetic.make_synthetic_mdgp_instance` across 48–1,350 atoms,
+   instances (:func:`cunls_mdgp.synthetic.make_synthetic_mdgp_instance` across 48-1,350 atoms,
    zero PDB overlap with ``MDGP.jl``, all-pairs VdW, or RCSB NMR benchmarks), executes
    tool-calling rollouts through :class:`MDGPHarness` (combining teacher ``<think>``
    rollouts with GPU-verified adaptive continuation and DAGGER recovery episodes), enforces
@@ -26,17 +26,22 @@ from __future__ import annotations
 
 import argparse
 import copy
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import uuid
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from cunls_mdgp.harness import MDGPHarness
+    from cunls_mdgp.kinematics import MDGPInstance
 
 # All 30 official MDGP.jl PDB identifiers — explicitly forbidden in SFT train/val splits.
 MDGP_BENCHMARK_PDB_IDS = frozenset(
@@ -65,17 +70,17 @@ def _utc_now() -> str:
 
 
 def _make_tool_turn(
-    messages: List[Dict[str, Any]],
+    messages: list[dict[str, Any]],
     harness: MDGPHarness,
     name: str,
-    arguments: Dict[str, Any],
+    arguments: dict[str, Any],
     rationale: str = "",
     reasoning: str = "",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Append one assistant tool-call message and its real GPU tool response to ``messages``."""
     call_id = f"call_{uuid.uuid4().hex[:16]}"
     arg_json = json.dumps(arguments, separators=(", ", ": "), allow_nan=False)
-    entry: Dict[str, Any] = {
+    entry: dict[str, Any] = {
         "role": "assistant",
         "content": rationale,
         "tool_calls": [
@@ -101,18 +106,17 @@ def _make_tool_turn(
     return res
 
 
-def _best_unsubmitted_official_candidate(harness: Any) -> Optional[Tuple[str, float, float]]:
+def _best_unsubmitted_official_candidate(harness: Any) -> tuple[str, float, float] | None:
     """Return ``(cid, mde, lde)`` of the best valid ``MDE <= 9e-4`` candidate in the ledger, if any."""
-    best: Optional[Tuple[str, float, float]] = None
+    best: tuple[str, float, float] | None = None
     for cid, cdata in harness.candidates.items():
         ev = cdata.get("eval") or {}
         if not ev.get("stereochem_valid", True):
             continue
         mde = float(ev.get("mde", 99.0))
         lde = float(ev.get("lde", 99.0))
-        if mde <= 9.0e-4:
-            if best is None or (lde, mde) < (best[2], best[1]):
-                best = (cid, mde, lde)
+        if mde <= 9.0e-4 and (best is None or (lde, mde) < (best[2], best[1])):
+            best = (cid, mde, lde)
     return best
 
 
@@ -121,7 +125,7 @@ def run_synthetic_expert_episode(
     *,
     variant: int = 0,
     device: str = "cuda:0",
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]], int]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     """Execute a GPU-verified multi-strategy adaptive continuation episode on a synthetic polypeptide.
 
     Covers 6 distinct optimization archetypes with concise state-grounded ``reasoning_content``:
@@ -132,10 +136,10 @@ def run_synthetic_expert_episode(
       4: DAGGER recovery from single-candidate ``cand-*`` ($B=1$) collapse back to full ``ens-*``
       5: DAGGER recovery from coarse `[1, 5, None]` / stalled torsion loop + immediate banking
     """
-    from cunls_mdgp.harness import MDGPHarness, SYSTEM_PROMPT
+    from cunls_mdgp.harness import SYSTEM_PROMPT, MDGPHarness
 
     harness = MDGPHarness(instance, device=device)
-    messages: List[Dict[str, Any]] = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
             "role": "user",
@@ -562,7 +566,7 @@ def run_synthetic_expert_episode(
 
     # Early-banking discipline: if MDE <= 9e-4 (Official Pass!) while LDE > 0.008 (not yet Strict Pass),
     # lock in the Official Pass immediately while remaining_submissions >= 2, then refine!
-    banked_cid: Optional[str] = None
+    banked_cid: str | None = None
     if cur_lde > 0.008 and cur_mde <= 9.0e-4 and len(harness.submissions) == 0:
         sub_early = _make_tool_turn(
             messages,
@@ -678,9 +682,9 @@ def run_synthetic_expert_episode(
     return harness.episode_outcome(), messages, skip_supervision_before_msg_idx
 
 
-def _strip_assistant_prose(messages: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _strip_assistant_prose(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize assistant turns to concise direct tool calls when ``enable_thinking=False``."""
-    cleaned: List[Dict[str, Any]] = []
+    cleaned: list[dict[str, Any]] = []
     for msg in messages:
         entry = copy.deepcopy(msg)
         if entry.get("role") == "assistant" and entry.get("tool_calls"):
@@ -691,13 +695,13 @@ def _strip_assistant_prose(messages: Sequence[Dict[str, Any]]) -> List[Dict[str,
 
 
 def _normalize_messages_for_thinking(
-    messages: Sequence[Dict[str, Any]], *, max_reasoning_chars: int = 1500
-) -> List[Dict[str, Any]]:
+    messages: Sequence[dict[str, Any]], *, max_reasoning_chars: int = 1500
+) -> list[dict[str, Any]]:
     """Normalize assistant tool-call turns to carry concise ``reasoning_content`` for ``<think>`` SFT."""
     import re
 
     think_re = re.compile(r"<think>(.*?)</think>\s*(.*)", re.DOTALL)
-    cleaned: List[Dict[str, Any]] = []
+    cleaned: list[dict[str, Any]] = []
     for msg in messages:
         entry = copy.deepcopy(msg)
         if entry.get("role") == "assistant":
@@ -732,14 +736,14 @@ def filter_sft_episode(
     instance_name: str,
     n_atoms: int,
     n_residues: int,
-    outcome: Dict[str, Any],
-    raw_messages: Sequence[Dict[str, Any]],
-    tool_schemas: Sequence[Dict[str, Any]],
+    outcome: dict[str, Any],
+    raw_messages: Sequence[dict[str, Any]],
+    tool_schemas: Sequence[dict[str, Any]],
     split: str = "train",
     origin: str = "teacher_rollout",
     skip_until_idx: int = 0,
     enable_thinking: bool = True,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Validate, normalize, and format a raw synthetic MDGP episode for LoRA SFT.
 
     Returns ``None`` if the episode fails ``strict_pass``, touches any benchmark PDB ID,
@@ -771,8 +775,8 @@ def filter_sft_episode(
     ):
         return None
 
-    prev_fsig: Optional[Tuple[Any, ...]] = None
-    prev_cart_lde: Optional[float] = None
+    prev_fsig: tuple[Any, ...] | None = None
+    prev_cart_lde: float | None = None
     prev_cart_was_global = False
     converged_finite_cart_seen = False
     strict_valid_hit = False
@@ -787,7 +791,7 @@ def filter_sft_episode(
                 return None
         cur_is_cart = False
         cur_is_global_cart = False
-        fns_i: List[str] = []
+        fns_i: list[str] = []
         for tc_i in m_a.get("tool_calls") or []:
             fn_i = tc_i["function"]["name"]
             fns_i.append(fn_i)
@@ -866,12 +870,12 @@ def collect_synthetic_sft_dataset(
     num_val_episodes: int = 8,
     source: str = "hybrid",
     teacher_base_url: str = "http://127.0.0.1:8000/v1",
-    teacher_model: Optional[str] = None,
-    teacher_api_key: Optional[str] = None,
+    teacher_model: str | None = None,
+    teacher_api_key: str | None = None,
     enable_thinking: bool = True,
     workers: int = 4,
     device: str = "cuda:0",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Generate GPU-verified zero-leakage synthetic SFT train/val JSONL datasets.
 
     Generates multi-regime procedural ``SYNTH_*`` polypeptides (mixed, helical-bundle, beta-sheet,
@@ -879,8 +883,9 @@ def collect_synthetic_sft_dataset(
     against any OpenAI-compatible ``teacher_base_url`` / ``teacher_model`` endpoint alongside
     adaptive continuation and DAGGER recovery episodes.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
     import threading
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     from cunls_mdgp.evaluate import _validate_endpoint_security, run_llm_episode
     from cunls_mdgp.harness import tools
     from cunls_mdgp.synthetic import make_synthetic_mdgp_instance
@@ -903,7 +908,7 @@ def collect_synthetic_sft_dataset(
         _validate_endpoint_security(teacher_base_url, key)
         teacher_client = OpenAI(base_url=teacher_base_url, api_key=key, timeout=210.0)
 
-    def _make_diverse_synth(attempt_idx: int, is_val_flag: bool) -> Tuple[Any, int]:
+    def _make_diverse_synth(attempt_idx: int, is_val_flag: bool) -> tuple[Any, int]:
         # Disjoint seed ranges: train uses [1000..6999], validation uses [8000..9999]
         seed = (8000 + attempt_idx * 13) if is_val_flag else (1000 + attempt_idx * 17)
         n_res = residue_tiers[(attempt_idx - 1) % len(residue_tiers)]
@@ -933,10 +938,10 @@ def collect_synthetic_sft_dataset(
         n_res: int,
         split: str,
         origin: str,
-        outcome: Dict[str, Any],
-        raw_messages: Sequence[Dict[str, Any]],
+        outcome: dict[str, Any],
+        raw_messages: Sequence[dict[str, Any]],
         skip_until_idx: int,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         return filter_sft_episode(
             instance_name=inst.name,
             n_atoms=inst.n_atoms,
@@ -950,36 +955,36 @@ def collect_synthetic_sft_dataset(
             enable_thinking=enable_thinking,
         )
 
-    train_rows: List[Dict[str, Any]] = []
-    val_rows: List[Dict[str, Any]] = []
+    train_rows: list[dict[str, Any]] = []
+    val_rows: list[dict[str, Any]] = []
     rejected = 0
-    origin_counts: Dict[str, int] = {}
+    origin_counts: dict[str, int] = {}
     gpu_lock = threading.Lock()
 
     # Phase 1: Parallel OpenAI-compatible teacher rollouts across recommended [0.25, 0.80] temperature band
     if source in ("teacher", "hybrid") and teacher_client is not None and teacher_model:
         target_llm_train = (
-            num_train_episodes if source == "teacher" else max(8, int(round(0.45 * num_train_episodes)))
+            num_train_episodes if source == "teacher" else max(8, round(0.45 * num_train_episodes))
         )
         target_llm_val = (
-            num_val_episodes if source == "teacher" else max(2, int(round(0.35 * num_val_episodes)))
+            num_val_episodes if source == "teacher" else max(2, round(0.35 * num_val_episodes))
         )
-        teacher_sampling_profiles: Tuple[Tuple[float, float], ...] = (
+        teacher_sampling_profiles: tuple[tuple[float, float], ...] = (
             (0.25, 0.90),
             (0.45, 0.93),
             (0.62, 0.95),
             (0.80, 0.96),
         )
-        llm_specs: List[Tuple[int, bool, str, Any, str, float, float]] = []
-        cand_attempts = int(round((target_llm_train + target_llm_val) * 1.40)) + 8
+        llm_specs: list[tuple[int, bool, str, Any, str, float, float]] = []
+        cand_attempts = round((target_llm_train + target_llm_val) * 1.40) + 8
         for idx_l in range(1, cand_attempts + 1):
             is_v = (idx_l % 8 == 0)
             temp_l, topp_l = teacher_sampling_profiles[(idx_l - 1) % len(teacher_sampling_profiles)]
             llm_specs.append((idx_l, is_v, "teacher_rollout", teacher_client, str(teacher_model), temp_l, topp_l))
 
         def _run_one_llm(
-            spec: Tuple[int, bool, str, Any, str, float, float]
-        ) -> Tuple[bool, str, Any, int, Dict[str, Any], List[Dict[str, Any]]]:
+            spec: tuple[int, bool, str, Any, str, float, float]
+        ) -> tuple[bool, str, Any, int, dict[str, Any], list[dict[str, Any]]]:
             att_i, is_v_i, orig_i, cli_i, mod_i, temp_i, topp_i = spec
             inst_i, n_res_i = _make_diverse_synth(att_i, is_v_i)
             if n_res_i > 160:
@@ -1010,7 +1015,7 @@ def collect_synthetic_sft_dataset(
             for fut in as_completed(futs):
                 try:
                     is_v_i, orig_i, inst_i, n_res_i, rec_i, msgs_i = fut.result()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     rejected += 1
                     print(f"[collect llm error] {exc}", flush=True)
                     continue
@@ -1120,10 +1125,10 @@ def collect_synthetic_sft_dataset(
 # ==============================================================================
 
 
-def _resolve_jsonl_shards(jsonl_input: Union[Path, Sequence[Path]]) -> List[Path]:
+def _resolve_jsonl_shards(jsonl_input: Path | Sequence[Path]) -> list[Path]:
     """Expand a single JSONL path, directory, or sequence of shard paths into sorted files."""
     items = [Path(jsonl_input)] if isinstance(jsonl_input, (str, Path)) else [Path(p) for p in jsonl_input]
-    resolved: List[Path] = []
+    resolved: list[Path] = []
     for p in items:
         if p.is_dir():
             resolved.extend(sorted(p.glob("*.jsonl")))
@@ -1133,16 +1138,16 @@ def _resolve_jsonl_shards(jsonl_input: Union[Path, Sequence[Path]]) -> List[Path
 
 
 def _prepare_action_examples(
-    jsonl_path: Union[Path, Sequence[Path]],
+    jsonl_path: Path | Sequence[Path],
     tokenizer: Any,
     max_length: int,
     *,
     enable_thinking: bool = False,
-) -> Tuple[List[Dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int]:
     """Tokenize multi-turn tool episodes (across one or more JSONL shards) with prefix-verified masks."""
-    examples: List[Dict[str, Any]] = []
+    examples: list[dict[str, Any]] = []
     dropped = 0
-    raw_lines: List[str] = []
+    raw_lines: list[str] = []
     for shard in _resolve_jsonl_shards(jsonl_path):
         raw_lines.extend(shard.read_text(encoding="utf-8").splitlines())
     for line in raw_lines:
@@ -1212,7 +1217,7 @@ def _prepare_action_examples(
     return examples, dropped
 
 
-def _resolve_training_devices(devices: Optional[Sequence[str]] = None) -> List[str]:
+def _resolve_training_devices(devices: Sequence[str] | None = None) -> list[str]:
     """Resolve user-specified or automatic CUDA device placement."""
     if devices is not None:
         cleaned = [str(d).strip() for d in devices if str(d).strip()]
@@ -1237,11 +1242,11 @@ def _resolve_training_devices(devices: Optional[Sequence[str]] = None) -> List[s
 
 def load_nemotron_fp8_for_lora(
     model_path: Path,
-    devices: Optional[Sequence[str]] = None,
+    devices: Sequence[str] | None = None,
     lora_rank: int = 16,
     lora_alpha: int = 32,
-    target_modules: Optional[Sequence[str]] = None,
-) -> Tuple[Any, Dict[str, Any]]:
+    target_modules: Sequence[str] | None = None,
+) -> tuple[Any, dict[str, Any]]:
     """Load ``Nemotron-Labs-Cascade-3-30B-A3B`` with streaming FP8 routed experts and BF16 LoRA.
 
     Streams all 128 routed MoE expert matrices into 1-byte ``float8_e4m3fn`` buffers
@@ -1252,12 +1257,13 @@ def load_nemotron_fp8_for_lora(
     or partitioned evenly across visible CUDA devices (~31.5 GiB total weight footprint).
     """
     import re
+
     import torch
-    import torch.nn as nn
     import torch.nn.functional as F
     from accelerate import dispatch_model
     from peft import LoraConfig, get_peft_model
     from safetensors import safe_open
+    from torch import nn
     from transformers.activations import ACT2FN
     from transformers.models.nemotron_h import modeling_nemotron_h as m
     from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
@@ -1323,7 +1329,7 @@ def load_nemotron_fp8_for_lora(
     n_devs = len(resolved_devices)
     n_layers = len(base_model.model.layers)
 
-    device_map: Dict[str, str] = {"model.embeddings": resolved_devices[0]}
+    device_map: dict[str, str] = {"model.embeddings": resolved_devices[0]}
     for l_idx in range(n_layers):
         dev_idx = min((l_idx * n_devs) // max(n_layers, 1), n_devs - 1)
         device_map[f"model.layers.{l_idx}"] = resolved_devices[dev_idx]
@@ -1342,8 +1348,8 @@ def load_nemotron_fp8_for_lora(
                 param.data = param.data.to(torch.bfloat16)
 
     index_data = json.loads((model_path / "model.safetensors.index.json").read_text(encoding="utf-8"))
-    weight_map: Dict[str, str] = index_data["weight_map"]
-    by_shard: Dict[str, List[str]] = {}
+    weight_map: dict[str, str] = index_data["weight_map"]
+    by_shard: dict[str, list[str]] = {}
     for k, shard_file in weight_map.items():
         by_shard.setdefault(shard_file, []).append(k)
 
@@ -1459,8 +1465,8 @@ def load_nemotron_fp8_for_lora(
 def train_nemotron_lora(
     *,
     model_path: Path,
-    train_jsonl: Union[Path, Sequence[Path]],
-    val_jsonl: Union[Path, Sequence[Path]],
+    train_jsonl: Path | Sequence[Path],
+    val_jsonl: Path | Sequence[Path],
     output_dir: Path,
     steps: int = 280,
     grad_accum: int = 8,
@@ -1473,9 +1479,9 @@ def train_nemotron_lora(
     val_every: int = 70,
     seed: int = 42,
     enable_thinking: bool = True,
-    target_modules: Optional[Sequence[str]] = None,
-    devices: Optional[Sequence[str]] = None,
-) -> Dict[str, Any]:
+    target_modules: Sequence[str] | None = None,
+    devices: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Fine-tune ``Nemotron-Labs-Cascade-3-30B-A3B`` with Attention + shared-expert BF16 LoRA."""
     import torch
     import torch.nn.functional as F
@@ -1516,7 +1522,7 @@ def train_nemotron_lora(
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
 
-    def _action_loss(example: Dict[str, Any]) -> Tuple[torch.Tensor, int]:
+    def _action_loss(example: dict[str, Any]) -> tuple[torch.Tensor, int]:
         inp = torch.tensor([example["input_ids"]], dtype=torch.long, device=dev_in)
         lbl = torch.tensor([example["labels"]], dtype=torch.long)
         pos = torch.where(lbl[0] != -100)[0]
@@ -1528,7 +1534,7 @@ def train_nemotron_lora(
         loss = F.cross_entropy(logits[0, :-1].float(), targets)
         return loss, n_sup
 
-    def _eval_val(step_idx: int) -> Dict[str, Any]:
+    def _eval_val(step_idx: int) -> dict[str, Any]:
         model.eval()
         tot_loss = 0.0
         tot_toks = 0
@@ -1546,7 +1552,7 @@ def train_nemotron_lora(
             "elapsed_s": round(time.perf_counter() - t_v, 2),
         }
 
-    history: Dict[str, Any] = {
+    history: dict[str, Any] = {
         "model_path": str(model_path),
         "load_info": load_info,
         "train_actions": len(train_examples),
@@ -1563,7 +1569,7 @@ def train_nemotron_lora(
     model.save_pretrained(output_dir / "adapter-best")
     print(f"[sft::val step 0] {json.dumps(v0)}", flush=True)
 
-    order: List[int] = []
+    order: list[int] = []
     cursor = 0
 
     model.train()
@@ -1626,7 +1632,7 @@ def train_nemotron_lora(
     return history
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zero-leakage synthetic SFT for cuNLS-MDGP.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

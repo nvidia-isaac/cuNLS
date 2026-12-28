@@ -21,21 +21,21 @@ Example (local Nemotron Cascade 3 agent on all 30 MDGP.jl instances)::
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
 import ipaddress
 import json
-import math
 import os
-from pathlib import Path
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
 import urllib.parse
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from openai import OpenAI
 
-from cunls_mdgp.harness import HARNESS_NAME, MDGPHarness, SYSTEM_PROMPT, tools
+from cunls_mdgp.harness import HARNESS_NAME, SYSTEM_PROMPT, MDGPHarness, tools
 from cunls_mdgp.kinematics import MDGPInstance, load_mdgp_instance
 
 _DUMMY_API_KEYS = {"", "empty", "none", "token-local", "dummy", "local"}
@@ -45,7 +45,7 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _is_loopback_host(hostname: Optional[str]) -> bool:
+def _is_loopback_host(hostname: str | None) -> bool:
     if not hostname:
         return False
     lowered = hostname.strip().lower()
@@ -83,15 +83,15 @@ def _validate_endpoint_security(base_url: str, api_key: str) -> None:
 
 
 def discover_mdgp_instances(
-    dataset_root: Path, subset_ids: Optional[Sequence[str]] = None
-) -> List[MDGPInstance]:
+    dataset_root: Path, subset_ids: Sequence[str] | None = None
+) -> list[MDGPInstance]:
     """Load and sort MDGP.jl dataset folders by (n_atoms, n_edges, name)."""
     if not dataset_root.is_dir():
         raise FileNotFoundError(
             f"discover_mdgp_instances: dataset directory {dataset_root} does not exist."
         )
     wanted = {s.strip() for s in subset_ids} if subset_ids else None
-    instances: List[MDGPInstance] = []
+    instances: list[MDGPInstance] = []
     for child in sorted(dataset_root.iterdir()):
         if not child.is_dir():
             continue
@@ -106,8 +106,8 @@ def run_fixed_workflow_episode(
     instance: MDGPInstance,
     *,
     device: str = "cuda:0",
-    audit_path: Optional[Path] = None,
-) -> Dict[str, Any]:
+    audit_path: Path | None = None,
+) -> dict[str, Any]:
     """Non-LLM fixed-schedule baseline executing the exact same public harness tools."""
     t0 = time.perf_counter()
     harness = MDGPHarness(instance, device=device, audit_path=audit_path)
@@ -201,18 +201,18 @@ def run_llm_episode(
     max_turns: int = 18,
     max_tokens_per_turn: int = 2048,
     temperature: float = 0.2,
-    top_p: Optional[float] = None,
-    enable_thinking: Optional[bool] = None,
-    audit_path: Optional[Path] = None,
-    transcript_path: Optional[Path] = None,
-    gpu_lock: Optional[threading.Lock] = None,
-) -> Dict[str, Any]:
+    top_p: float | None = None,
+    enable_thinking: bool | None = None,
+    audit_path: Path | None = None,
+    transcript_path: Path | None = None,
+    gpu_lock: threading.Lock | None = None,
+) -> dict[str, Any]:
     """Run one multi-turn LLM tool-calling episode on ``instance``."""
     t0 = time.perf_counter()
     harness = MDGPHarness(instance, device=device, audit_path=audit_path)
     tool_schemas = tools()
 
-    messages: List[Dict[str, Any]] = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
             "role": "user",
@@ -229,9 +229,9 @@ def run_llm_episode(
     total_completion_tokens = 0
     tool_calls_count = 0
     turns_used = 0
-    api_errors: List[str] = []
+    api_errors: list[str] = []
 
-    extra_body: Dict[str, Any] = {}
+    extra_body: dict[str, Any] = {}
     if enable_thinking is not None:
         extra_body["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
 
@@ -239,7 +239,7 @@ def run_llm_episode(
         if harness.done:
             break
         turns_used = turn
-        kwargs: Dict[str, Any] = {
+        kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "tools": tool_schemas,
@@ -254,7 +254,7 @@ def run_llm_episode(
 
         try:
             resp = client.chat.completions.create(**kwargs)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             api_errors.append(str(exc))
             break
 
@@ -263,7 +263,7 @@ def run_llm_episode(
             total_completion_tokens += int(resp.usage.completion_tokens or 0)
 
         msg = resp.choices[0].message
-        assistant_entry: Dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
+        assistant_entry: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
         reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
         if isinstance(reasoning, str) and reasoning.strip():
             assistant_entry["reasoning_content"] = reasoning
@@ -353,7 +353,7 @@ def run_llm_episode(
     }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate cuNLS-MDGP scientific agent harness.")
     parser.add_argument("--dataset-root", type=Path, required=True, help="Path to MDGP dataset root.")
     parser.add_argument(
@@ -398,16 +398,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.mode == "llm":
         _validate_endpoint_security(args.base_url, api_key)
 
-    enable_thinking: Optional[bool] = None
+    enable_thinking: bool | None = None
     if args.thinking == "on":
         enable_thinking = True
     elif args.thinking == "off":
         enable_thinking = False
 
     gpu_lock = threading.Lock()
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
 
-    def _run_one(inst: MDGPInstance) -> Dict[str, Any]:
+    def _run_one(inst: MDGPInstance) -> dict[str, Any]:
         audit_p = args.output / "audits" / f"{inst.name}.jsonl"
         trans_p = args.output / "transcripts" / f"{inst.name}.json"
         if args.mode == "fixed-workflow":
