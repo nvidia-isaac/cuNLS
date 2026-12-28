@@ -34,10 +34,13 @@ class Problem;
  * blocks.
  *
  * Each factor is contracted locally: a factor batch writes its Jacobian as
- * `NumActiveFactors()` dense row-major `m x n` blocks, so a single kernel can
- * read `J_f`, form `H_f = J_f^T J_f` and `b_f = -J_f^T r_f` in shared memory,
- * and scatter both into the global matrix (`n^2 + n` atomics per factor, never
- * the global Jacobian).
+ * `NumActiveFactors()` dense row-major `m x n` blocks, so the assembler can
+ * read `J_f`, form `H_f = J_f^T J_f` and `b_f = -J_f^T r_f` locally, and
+ * scatter both into the global matrix (`n^2 + n` atomics per factor, never
+ * materializing the global Jacobian).  Factors whose staging fits in 48 KiB
+ * dynamic shared memory run one warp per factor in shared memory; wider
+ * factors fall back automatically per residual batch to one thread block per
+ * factor reading `J_f` and `r_f` from global memory.
  *
  * The target is scalar CSR or block BSR.  Both are supported, selected by NormalEquations and
  * passed in via the `block_size` overload of Initialize().  There is no intermediate Hessian and no
@@ -135,11 +138,17 @@ class BlockHessianAssembler {
     dvector<int> tile_of_col;
     /// n entries: offset within that tile, for block storage.
     dvector<int> sub_of_col;
-    /// n(n+1)/2 entries: the upper-triangle (p, q) pairs of H_f packed as
-    /// `(p << 16) | q`.  H_f is symmetric, so enumerating the triangle halves
-    /// the shared-memory traffic and the FLOPs; a precomputed table keeps
-    /// every lane busy, which a `q < p` skip inside the square loop would not.
+    /// n(n+1)/2 entries when `warps > 0` (empty on the direct fallback): the
+    /// upper-triangle (p, q) pairs of H_f packed as `(p << 16) | q`.  H_f is
+    /// symmetric, so enumerating the triangle halves the shared-memory traffic
+    /// and the FLOPs; a precomputed table keeps every lane of the staged warp
+    /// busy, whereas the direct kernel enumerates `(p, q)` directly without an
+    /// O(n^2) table.
     dvector<int> triangular_pairs;
+    /// Warps per CTA for the shared-memory kernel, or 0 for the direct fallback.
+    int warps = 0;
+    /// Dynamic shared memory bytes per CTA when `warps > 0` (0 otherwise).
+    size_t shared_bytes = 0;
   };
 
   /** @brief Fills plans_ from the structure builder's layout. */

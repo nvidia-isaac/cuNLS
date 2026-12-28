@@ -556,7 +556,8 @@ Performance notes
 * One subproblem per IK problem (``set_problem_partition``): each one converges and stops on its
   own.
 * The Jacobian of a factor is dense over the articulation's DOFs; the Hessian assembler stages
-  each factor's block in shared memory, which bounds an articulation at roughly 140 DOFs for
-  6-row factors and roughly 85 DOFs with ``PostureFactorBatch`` (one row per DOF).
+  each factor's block in shared memory up to 48 KiB (roughly 140 DOFs for 6-row factors and
+  roughly 85 DOFs with ``PostureFactorBatch``), and automatically falls back per residual batch to
+  a direct one-block-per-factor global-memory kernel above that threshold.
 * After writing coordinates through ``state_device_ptr`` directly, call ``refresh(stream)``
   before ``pycunls.evaluate``; ``set_joint_q`` and the minimizers refresh on their own.

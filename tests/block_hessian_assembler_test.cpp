@@ -1475,33 +1475,333 @@ TEST(BlockHessianAssemblerTest, AllConstantStatesProduceZeroSystem) {
 }
 
 /**
- * A factor whose staging does not fit the assembler's shared memory (a prior on one vector state
- * of 160 components; 88 is the most) fails at setup with the limits and the fix.
+ * Wide factors whose staging exceeds the 48 KiB shared-memory arena fall back automatically to
+ * AssembleDirectBlockHessianKernel (one thread block per factor, reading J_f and r_f from global
+ * memory).  Exercises scalar CSR (prime dimension 163 -> block_size = 1), block BSR (dimension 96
+ * prior + between chain -> tangent_dim = 192, block_size = 16), and AssembleValues() with
+ * `residuals == nullptr` (used by SQP constraint Hessian terms).
  */
-TEST(HessianAssemblyLimits, TooWideFactorFailsWithTheFix) {
-  constexpr int kDim = 160;
-  dvector<float> x(kDim), target(kDim);
+TEST(BlockHessianAssemblerTest, MatchesReferenceBeyondSharedMemoryLimit) {
+  {
+    constexpr int kDim = 163;
+    constexpr int kStates = 3;
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<float> host_x(kStates * kDim), host_prior(kStates * kDim),
+        host_delta((kStates - 1) * kDim);
+    for (float &v : host_x) v = dist(rng);
+    for (float &v : host_prior) v = dist(rng);
+    for (float &v : host_delta) v = dist(rng);
+
+    dvector<float> x(host_x.size()), target(host_prior.size()), delta(host_delta.size());
+    x.CopyFromHost(host_x.data(), host_x.size());
+    target.CopyFromHost(host_prior.data(), host_prior.size());
+    delta.CopyFromHost(host_delta.data(), host_delta.size());
+
+    DynamicVectorStateBatch states(kDim, x.data(), kStates);
+    states.SetNumActiveStates(kStates);
+    DynamicPriorVectorFactorBatch prior(kDim, target.data(), kStates);
+    prior.SetNumActiveFactors(kStates);
+    DynamicVectorBetweenFactorBatch between(kDim, delta.data(), kStates - 1);
+    between.SetNumActiveFactors(kStates - 1);
+
+    std::vector<float *> prior_ptrs(kStates);
+    for (int i = 0; i < kStates; i++) prior_ptrs[i] = states.StateDevicePtr(i);
+    std::vector<float *> between_ptrs(2 * (kStates - 1));
+    for (int i = 0; i < kStates - 1; i++) {
+      between_ptrs[2 * i] = states.StateDevicePtr(i);
+      between_ptrs[2 * i + 1] = states.StateDevicePtr(i + 1);
+    }
+
+    Problem problem;
+    problem.AddStateBatch(&states);
+    problem.AddFactorBatch(&prior, prior_ptrs);
+    problem.AddFactorBatch(&between, between_ptrs);
+    ASSERT_TRUE(problem.CheckConsistency());
+    EXPECT_EQ(ChooseHessianBlockSize(problem), 1);
+    ExpectMatchesReference(problem);
+
+    // Verify AssembleValues() (residuals == nullptr, rhs == nullptr) on the >48 KiB CSR path.
+    CudaStream stream;
+    SystemBuilder scalar = SystemBuilder::Scalar();
+    scalar.Build(stream.GetStream(), problem);
+    CSRSparseMatrix hessian;
+    BlockHessianAssembler assembler;
+    assembler.Initialize(stream.GetStream(), problem, kStates * kDim, hessian);
+    dvector<float> rhs;
+    assembler.Assemble(stream.GetStream(), scalar.FactorJacobians().data(),
+                       scalar.Residuals().data(), hessian, rhs);
+    dvector<float> values_only(hessian.values.size());
+    assembler.AssembleValues(stream.GetStream(), scalar.FactorJacobians().data(),
+                             std::vector<bool>{true, true}, hessian.row_offsets.data(),
+                             values_only.data(), values_only.size(), /*block_storage=*/false);
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    std::vector<float> h_full(hessian.values.size()), h_only(values_only.size());
+    hessian.values.CopyToHost(h_full.data(), h_full.size());
+    values_only.CopyToHost(h_only.data(), h_only.size());
+    const float tol = 1e-5f * std::max(MaxAbs(h_full), 1e-6f);
+    for (size_t i = 0; i < h_full.size(); i++) {
+      ASSERT_NEAR(h_full[i], h_only[i], tol) << "CSR AssembleValues mismatch at " << i;
+    }
+  }
+  {
+    constexpr int kDim = 96;
+    constexpr int kStates = 4;
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<float> host_x(kStates * kDim), host_prior(kStates * kDim),
+        host_delta((kStates - 1) * kDim);
+    for (float &v : host_x) v = dist(rng);
+    for (float &v : host_prior) v = dist(rng);
+    for (float &v : host_delta) v = dist(rng);
+
+    dvector<float> x(host_x.size()), target(host_prior.size()), delta(host_delta.size());
+    x.CopyFromHost(host_x.data(), host_x.size());
+    target.CopyFromHost(host_prior.data(), host_prior.size());
+    delta.CopyFromHost(host_delta.data(), host_delta.size());
+
+    DynamicVectorStateBatch states(kDim, x.data(), kStates);
+    states.SetNumActiveStates(kStates);
+    DynamicPriorVectorFactorBatch prior(kDim, target.data(), kStates);
+    prior.SetNumActiveFactors(kStates);
+    DynamicVectorBetweenFactorBatch between(kDim, delta.data(), kStates - 1);
+    between.SetNumActiveFactors(kStates - 1);
+
+    std::vector<float *> prior_ptrs(kStates);
+    for (int i = 0; i < kStates; i++) prior_ptrs[i] = states.StateDevicePtr(i);
+    std::vector<float *> between_ptrs(2 * (kStates - 1));
+    for (int i = 0; i < kStates - 1; i++) {
+      between_ptrs[2 * i] = states.StateDevicePtr(i);
+      between_ptrs[2 * i + 1] = states.StateDevicePtr(i + 1);
+    }
+
+    Problem problem;
+    problem.AddStateBatch(&states);
+    problem.AddFactorBatch(&prior, prior_ptrs);
+    problem.AddFactorBatch(&between, between_ptrs);
+    ASSERT_TRUE(problem.CheckConsistency());
+    EXPECT_EQ(ChooseHessianBlockSize(problem), 16);
+    ExpectMatchesReference(problem);
+
+    // Verify AssembleValues() on the >48 KiB BSR path.
+    CudaStream stream;
+    SystemBuilder block;
+    block.Build(stream.GetStream(), problem);
+    ASSERT_TRUE(block.UsesBlockStorage());
+    BSRSparseMatrix bsr;
+    BlockHessianAssembler assembler;
+    assembler.Initialize(stream.GetStream(), problem, kStates * kDim, 16, bsr);
+    dvector<float> rhs;
+    assembler.Assemble(stream.GetStream(), block.FactorJacobians().data(), block.Residuals().data(),
+                       bsr, rhs);
+    dvector<float> values_only(bsr.values.size());
+    assembler.AssembleValues(stream.GetStream(), block.FactorJacobians().data(),
+                             std::vector<bool>{true, true}, bsr.row_offsets.data(),
+                             values_only.data(), values_only.size(), /*block_storage=*/true);
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    std::vector<float> h_full(bsr.values.size()), h_only(values_only.size());
+    bsr.values.CopyToHost(h_full.data(), h_full.size());
+    values_only.CopyToHost(h_only.data(), h_only.size());
+    const float tol = 1e-5f * std::max(MaxAbs(h_full), 1e-6f);
+    for (size_t i = 0; i < h_full.size(); i++) {
+      ASSERT_NEAR(h_full[i], h_only[i], tol) << "BSR AssembleValues mismatch at " << i;
+    }
+  }
+  {
+    // Mixed staged + direct residual batches in a single Problem (3-component staged priors
+    // alongside 96-component direct priors and 192-tangent-dim direct between factors, gcd = 3).
+    constexpr int kSmallDim = 3;
+    constexpr int kWideDim = 96;
+    constexpr int kStates = 4;
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<float> host_small(kStates * kSmallDim), host_wide(kStates * kWideDim),
+        host_wide_prior(kStates * kWideDim), host_wide_delta((kStates - 1) * kWideDim);
+    std::vector<Vector<kSmallDim>> host_small_prior(kStates);
+    for (float &v : host_small) v = dist(rng);
+    for (float &v : host_wide) v = dist(rng);
+    for (float &v : host_wide_prior) v = dist(rng);
+    for (float &v : host_wide_delta) v = dist(rng);
+    for (auto &p : host_small_prior) {
+      for (int k = 0; k < kSmallDim; k++) p[k] = dist(rng);
+    }
+
+    dvector<float> x_small(host_small.size()), x_wide(host_wide.size()),
+        target_wide(host_wide_prior.size()), delta_wide(host_wide_delta.size());
+    dvector<Vector<kSmallDim>> target_small(host_small_prior.size());
+    x_small.CopyFromHost(host_small.data(), host_small.size());
+    x_wide.CopyFromHost(host_wide.data(), host_wide.size());
+    target_wide.CopyFromHost(host_wide_prior.data(), host_wide_prior.size());
+    delta_wide.CopyFromHost(host_wide_delta.data(), host_wide_delta.size());
+    target_small.CopyFromHost(host_small_prior.data(), host_small_prior.size());
+
+    VectorStateBatch<kSmallDim> small_states(x_small.data(), kStates);
+    small_states.SetNumActiveStates(kStates);
+    DynamicVectorStateBatch wide_states(kWideDim, x_wide.data(), kStates);
+    wide_states.SetNumActiveStates(kStates);
+
+    PriorVectorFactorBatch<kSmallDim> small_prior(target_small.data(), kStates);
+    small_prior.SetNumActiveFactors(kStates);
+    DynamicPriorVectorFactorBatch wide_prior(kWideDim, target_wide.data(), kStates);
+    wide_prior.SetNumActiveFactors(kStates);
+    DynamicVectorBetweenFactorBatch wide_between(kWideDim, delta_wide.data(), kStates - 1);
+    wide_between.SetNumActiveFactors(kStates - 1);
+
+    std::vector<float *> small_ptrs(kStates), wide_prior_ptrs(kStates),
+        wide_between_ptrs(2 * (kStates - 1));
+    for (int i = 0; i < kStates; i++) {
+      small_ptrs[i] = small_states.StateDevicePtr(i);
+      wide_prior_ptrs[i] = wide_states.StateDevicePtr(i);
+    }
+    for (int i = 0; i < kStates - 1; i++) {
+      wide_between_ptrs[2 * i] = wide_states.StateDevicePtr(i);
+      wide_between_ptrs[2 * i + 1] = wide_states.StateDevicePtr(i + 1);
+    }
+
+    Problem problem;
+    problem.AddStateBatch(&small_states);
+    problem.AddStateBatch(&wide_states);
+    problem.AddFactorBatch(&small_prior, small_ptrs);
+    problem.AddFactorBatch(&wide_prior, wide_prior_ptrs);
+    problem.AddFactorBatch(&wide_between, wide_between_ptrs);
+    ASSERT_TRUE(problem.CheckConsistency());
+    EXPECT_EQ(ChooseHessianBlockSize(problem), 3);
+    ExpectMatchesReference(problem);
+  }
+  {
+    // Constant state on the direct >48 KiB path (exercises `col < 0` guards in both RHS and
+    // upper-triangle Hessian loops of AssembleDirectBlockHessianKernel).
+    constexpr int kDim = 96;
+    constexpr int kStates = 4;
+    std::mt19937 rng(321);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    std::vector<float> host_x(kStates * kDim), host_prior(kStates * kDim),
+        host_delta((kStates - 1) * kDim);
+    for (float &v : host_x) v = dist(rng);
+    for (float &v : host_prior) v = dist(rng);
+    for (float &v : host_delta) v = dist(rng);
+
+    dvector<float> x(host_x.size()), target(host_prior.size()), delta(host_delta.size());
+    x.CopyFromHost(host_x.data(), host_x.size());
+    target.CopyFromHost(host_prior.data(), host_prior.size());
+    delta.CopyFromHost(host_delta.data(), host_delta.size());
+    const std::vector<int> host_const = {1};
+    dvector<int> const_ids(host_const.size());
+    const_ids.CopyFromHost(host_const.data(), host_const.size());
+
+    DynamicVectorStateBatch states(kDim, x.data(), kStates, const_ids.data(), host_const.size());
+    states.SetNumActiveStates(kStates, host_const.size());
+    DynamicPriorVectorFactorBatch prior(kDim, target.data(), kStates);
+    prior.SetNumActiveFactors(kStates);
+    DynamicVectorBetweenFactorBatch between(kDim, delta.data(), kStates - 1);
+    between.SetNumActiveFactors(kStates - 1);
+
+    std::vector<float *> prior_ptrs(kStates);
+    for (int i = 0; i < kStates; i++) prior_ptrs[i] = states.StateDevicePtr(i);
+    std::vector<float *> between_ptrs(2 * (kStates - 1));
+    for (int i = 0; i < kStates - 1; i++) {
+      between_ptrs[2 * i] = states.StateDevicePtr(i);
+      between_ptrs[2 * i + 1] = states.StateDevicePtr(i + 1);
+    }
+
+    Problem problem;
+    problem.AddStateBatch(&states);
+    problem.AddFactorBatch(&prior, prior_ptrs);
+    problem.AddFactorBatch(&between, between_ptrs);
+    ASSERT_TRUE(problem.CheckConsistency());
+    EXPECT_EQ(ChooseHessianBlockSize(problem), 16);
+    ExpectMatchesReference(problem);
+
+    // Dense non-symmetric Jacobian blocks on the direct >48 KiB path: exercises off-diagonal
+    // in-tile `(r, c)` vs `(c, r)` indexing in both CSR and 16x16 BSR layouts.
+    ReferenceStructure structure = BuildReferenceStructure(problem);
+    CudaStream stream;
+    CSRSparseMatrix csr;
+    BlockHessianAssembler csr_assembler;
+    csr_assembler.Initialize(stream.GetStream(), problem, structure.num_cols, csr);
+
+    std::vector<float> dense_jac(csr_assembler.JacobianValuesSize());
+    for (float &v : dense_jac) v = dist(rng);
+    const size_t res_size = prior.NumActiveFactors() * prior.ResidualsSize() +
+                            between.NumActiveFactors() * between.ResidualsSize();
+    std::vector<float> dense_res(res_size);
+    for (float &v : dense_res) v = dist(rng);
+
+    dvector<float> d_jac(dense_jac.size()), d_res(dense_res.size()), d_rhs;
+    d_jac.CopyFromHost(dense_jac.data(), dense_jac.size());
+    d_res.CopyFromHost(dense_res.data(), dense_res.size());
+
+    std::vector<float> expected_values, expected_rhs;
+    ComputeReferenceSystem(problem, dense_jac, dense_res, structure, expected_values, expected_rhs);
+    const float h_tol = 1e-5f * std::max(MaxAbs(expected_values), 1e-6f);
+    const float b_tol = 1e-5f * std::max(MaxAbs(expected_rhs), 1e-6f);
+
+    csr_assembler.Assemble(stream.GetStream(), d_jac.data(), d_res.data(), csr, d_rhs);
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    std::vector<float> csr_vals(csr.values.size()), csr_rhs(d_rhs.size());
+    csr.values.CopyToHost(csr_vals.data(), csr_vals.size());
+    d_rhs.CopyToHost(csr_rhs.data(), csr_rhs.size());
+    ASSERT_EQ(expected_values.size(), csr_vals.size());
+    for (size_t i = 0; i < expected_values.size(); i++) {
+      ASSERT_NEAR(expected_values[i], csr_vals[i], h_tol) << "Dense CSR mismatch at nnz " << i;
+    }
+    for (size_t i = 0; i < expected_rhs.size(); i++) {
+      ASSERT_NEAR(expected_rhs[i], csr_rhs[i], b_tol) << "Dense CSR RHS mismatch at " << i;
+    }
+
+    BSRSparseMatrix bsr;
+    BlockHessianAssembler bsr_assembler;
+    bsr_assembler.Initialize(stream.GetStream(), problem, structure.num_cols, 16, bsr);
+    bsr_assembler.Assemble(stream.GetStream(), d_jac.data(), d_res.data(), bsr, d_rhs);
+    CSRSparseMatrix bsr_expanded;
+    dvector<int> expand_scratch;
+    test_utils::ExpandBSRToCSR(stream.GetStream(), bsr, bsr_expanded, expand_scratch);
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    std::vector<float> bsr_vals(bsr_expanded.values.size()), bsr_rhs(d_rhs.size());
+    bsr_expanded.values.CopyToHost(bsr_vals.data(), bsr_vals.size());
+    d_rhs.CopyToHost(bsr_rhs.data(), bsr_rhs.size());
+    ASSERT_EQ(expected_values.size(), bsr_vals.size());
+    for (size_t i = 0; i < expected_values.size(); i++) {
+      ASSERT_NEAR(expected_values[i], bsr_vals[i], h_tol) << "Dense BSR mismatch at nnz " << i;
+    }
+    for (size_t i = 0; i < expected_rhs.size(); i++) {
+      ASSERT_NEAR(expected_rhs[i], bsr_rhs[i], b_tol) << "Dense BSR RHS mismatch at " << i;
+    }
+  }
+}
+
+/**
+ * Direct-fallback batches (`warps == 0`) skip constructing the O(n^2) `triangular_pairs` table,
+ * so even a 65536-component wide factor batch initializes cleanly without O(n^2) host/device memory
+ * or 16-bit pair-packing failure.
+ */
+TEST(HessianAssemblyLimits, VeryWideDirectBatchSkipsTriangularPairsAllocation) {
+  class WideMockFactorBatch : public FactorBatch {
+   public:
+    size_t ResidualsSize() const override { return 1; }
+    std::vector<size_t> StateSizes() const override { return {65536}; }
+    size_t NumActiveFactors() const override { return 0; }
+    size_t Capacity() const override { return 0; }
+    void SetNumActiveFactors(size_t) override {}
+    bool Evaluate(float *, float *, float const *const *, cudaStream_t, const int *,
+                  size_t) const override {
+      return true;
+    }
+  };
+
+  constexpr int kDim = 65536;
+  dvector<float> x(kDim);
   THROW_ON_CUDA_ERROR(cudaMemset(x.data(), 0, kDim * sizeof(float)));
-  THROW_ON_CUDA_ERROR(cudaMemset(target.data(), 0, kDim * sizeof(float)));
   DynamicVectorStateBatch states(kDim, x.data(), 1);
   states.SetNumActiveStates(1);
-  DynamicPriorVectorFactorBatch prior(kDim, target.data(), 1);
-  prior.SetNumActiveFactors(1);
+  WideMockFactorBatch wide_factor;
   Problem problem;
   problem.AddStateBatch(&states);
-  problem.AddFactorBatch(&prior, std::vector<float *>{states.StateDevicePtr(0)});
+  problem.AddFactorBatch(&wide_factor, std::vector<float *>{});
   CudaStream stream;
   CSRSparseMatrix hessian;
   BlockHessianAssembler assembler;
-  try {
-    assembler.Initialize(stream.GetStream(), problem, kDim, hessian);
-    FAIL() << "expected the staging of a 160-component prior not to fit";
-  } catch (const std::runtime_error &e) {
-    const std::string what = e.what();
-    EXPECT_NE(what.find("too large for shared-memory assembly"), std::string::npos) << what;
-    EXPECT_NE(what.find("Fix:"), std::string::npos) << what;
-    EXPECT_NE(what.find("88"), std::string::npos) << what;
-  }
+  ASSERT_NO_THROW(assembler.Initialize(stream.GetStream(), problem, kDim, hessian));
 }
 
 }  // namespace

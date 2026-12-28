@@ -31,8 +31,10 @@ SE(3) axis factors for revolute / prismatic loops), built by `pycunls.articulati
 - Factors never run kinematics (the state's `Plus` refreshes the cache). Out-of-range link / DOF
   indices give NaN residuals and zero Jacobian rows; `pycunls.diagnose` names the cause.
 - Kernels: one group of 8 / 16 / 32 lanes per item by DOF count; lane l writes Jacobian columns
-  l, l + G, ... (consecutive stores). Dense rows bound an articulation by the assembler's shared
-  memory (about 140 DOFs for 6-row factors, 85 with `PostureFactorBatch`).
+  l, l + G, ... (consecutive stores). Above the 48 KiB shared-memory staging limit (about 140 DOFs
+  for 6-row factors, 85 with `PostureFactorBatch`), `BlockHessianAssembler` falls back
+  automatically per residual batch to one thread block per factor reading `J_f` and `r_f` from
+  global memory.
 
 ## LinkFrameFactorBatch
 
