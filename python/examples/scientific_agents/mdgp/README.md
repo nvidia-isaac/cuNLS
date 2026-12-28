@@ -20,30 +20,25 @@ across unseen NMR benchmarks.
 ### Key Takeaways at a Glance
 
 * **100% official solve rate across all 30 benchmark proteins, including all 6 large proteins
-  (502–1,347 atoms) unsolved in the [original paper](https://arxiv.org/abs/2510.19970)
-  ([Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)):** Pairing batched sparse
-  3D Cartesian sequence-separation homotopy with coupled NeRF internal-torsion refinement
-  ([Section 2](#2-dual-manifold-cunls-formulation)) satisfies `30/30` official feasibility and
-  exceeds `86%` strict sub-0.01 Å solve rate across `cuNLS`-based workflows (vs. `80.0%` official
-  and `3.3%` strict for `MDGP.jl`).
+  (502–1,347 atoms) unsolved in the [original paper](https://arxiv.org/abs/2510.19970):** Pairing
+  batched sparse 3D Cartesian sequence-separation homotopy with coupled NeRF internal-torsion
+  refinement ([Section 2](#2-dual-manifold-cunls-formulation)) satisfies `30/30` official feasibility
+  and exceeds `86%` strict sub-0.01 Å solve rate across `cuNLS`-based workflows (vs. `80.0%` official
+  and `3.3%` strict for `MDGP.jl`, [Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)).
 * **Agentic Nemotron workflows on the `cuNLS-MDGP` harness surpass fixed-schedule `cuNLS` on both
-  original and independent benchmarks:** By adaptively selecting robust losses (`huber`/`cauchy`),
-  continuation schedules, and targeted `s_i == 0` chiral flips (`flip_atoms`), `Nemotron 3.5 Super
-  VL` improves strict solve rate over fixed-schedule `cuNLS` on `MDGP.jl` (`93.3%` vs. `90.0%`
-  overall; `83.3%` vs. `50.0%` on the 6 paper-unsolved large cases,
-  [Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)) and $\mathrm{MDE} \le 10^{-4}$
-  precision across all 54 NMR proteins (`90.7%` vs. `85.2%`,
-  [Section 5.2](#52-synthetic--dagger-lora-fine-tuning-and-evaluation)), while `Nemotron Cascade 3
-  LoRA` achieves the highest strict solve rate of any method on the independent 16-protein dense VdW
-  benchmark (`37.5%` vs. `31.2%` for `cuNLS`,
-  [Section 5.3](#53-zero-retraining-generalization-on-two-blind-nmr-benchmarks-24-unseen-proteins)).
+  original and independent benchmarks:**
+  * `Nemotron 3.5 Super VL` improves strict solve rate over fixed-schedule `cuNLS` on `MDGP.jl`
+    (`93.3%` vs. `90.0%` overall; `83.3%` vs. `50.0%` on the 6 paper-unsolved large cases,
+    [Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)).
+  * `Nemotron Cascade 3 LoRA` achieves the highest strict solve rate of any method on the
+    independent 16-protein dense VdW benchmark (`37.5%` vs. `31.2%`,
+    [Section 5.3](#53-zero-retraining-generalization-on-two-blind-nmr-benchmarks-24-unseen-proteins)).
 * **Synthetic + DAGGER LoRA lifts `Nemotron Cascade 3 30B` from `85.2% → 98.1%` official and
-  `50.0% → 68.5%` strict across all 54 benchmark proteins while cutting turns by `30%`
-  ([Section 5.2](#52-synthetic--dagger-lora-fine-tuning-and-evaluation)):** Fine-tuning a `6.58M`-parameter
-  rank-16 LoRA adapter solely on `397` procedural synthetic episodes (`0` real PDBs,
-  [Section 5.1](#51-synthetic-protein-generation-and-teacher-trajectory-collection)) reduces average
-  episodes from `13.7 → 9.6` turns and reaches `30/30` (`100%`) official pass on `MDGP.jl`.
-* **Strong generalization across two blind NMR benchmarks
+  `50.0% → 68.5%` strict across all 54 benchmark proteins
+  ([Section 5.2](#52-synthetic--dagger-lora-fine-tuning-and-evaluation)):** Fine-tuning a
+  `6.58M`-parameter rank-16 LoRA adapter solely on synthetic episodes reduces average episodes from
+  `13.7 → 9.6` turns and reaches `30/30` (`100%`) official pass on `MDGP.jl`.
+* **Strong generalization of synthetic sample training across two blind NMR benchmarks
   ([Section 5.3](#53-zero-retraining-generalization-on-two-blind-nmr-benchmarks-24-unseen-proteins)):**
   With no retraining or prompt changes, `Nemotron Cascade 3 LoRA` improves from `68.8% → 93.8%`
   official and `0.0% → 37.5%` strict on 16 unseen dense all-pairs van der Waals PDB proteins
