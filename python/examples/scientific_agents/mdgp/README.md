@@ -310,7 +310,7 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 [Section 5](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)).
 
 <p align="center">
-  <img src="assets/mdgp_benchmark_comparison.png" alt="30-Protein MDGP.jl Benchmark Solve Rates and Per-Protein LDE" width="100%">
+  <img src="assets/cascade3_mdgp_benchmark_comparison.png" alt="30-Protein MDGP.jl Benchmark Solve Rates and Per-Protein LDE" width="100%">
 </p>
 
 > **Figure 2 — 30-Protein Benchmark Comparison.** **(a)** Official ($\mathrm{MDE} \le 10^{-3}$),
@@ -574,7 +574,7 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
    **every single one above `MDGP.jl`'s 502-atom failure threshold**.
 
 <p align="center">
-  <img src="assets/mdgp_blind_generalization.png" alt="Blind Out-of-Distribution Generalization on 24 Unseen NMR Proteins" width="100%">
+  <img src="assets/cascade3_mdgp_blind_generalization.png" alt="Blind Out-of-Distribution Generalization on 24 Unseen NMR Proteins" width="100%">
 </p>
 
 > **Figure 4 — Blind Out-of-Distribution Generalization.** **(a)** On 16 unseen All-Pairs VdW PDB
@@ -607,7 +607,7 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
 ### 6.1 Recorded Agent Trajectories on `1BC9` (1,002 Atoms) and `1E8L` (647-Atom Blind RCSB OOD)
 
 <p align="center">
-  <img src="assets/mdgp_trajectory_case_studies.png" alt="Recorded Tool-Step LDE Trajectories on 1BC9 and 1E8L_HC1" width="100%">
+  <img src="assets/cascade3_mdgp_trajectory_case_studies.png" alt="Recorded Tool-Step LDE Trajectories on 1BC9 and 1E8L_HC1" width="100%">
 </p>
 
 > **Figure 5 — Recorded Tool-Step Trajectories.** Best-candidate `LDE` (Å, log scale) across issued
