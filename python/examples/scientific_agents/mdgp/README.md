@@ -11,34 +11,45 @@ spanning 87 to 1,347 backbone and $\mathrm{H}^{\mathrm{N}} / \mathrm{H}^{\alpha}
 6,427 distance restraints).
 
 This directory provides a self-contained pure-Python + NVIDIA Warp **cuNLS** solver (`cunls_mdgp`),
-a 7-tool scientific agent harness, and a reproducible **synthetic + DAGGER LoRA post-training
-recipe** that adapts **Nemotron Cascade 3 30B**
+a [7-tool scientific agent harness](#63-package-layout-and-harness), and a reproducible **synthetic
++ DAGGER LoRA post-training recipe** that adapts **Nemotron Cascade 3 30B**
 ([`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B))
 into a high-precision `<think>` + tool-calling protein structure solver that generalizes zero-shot
 across unseen NMR benchmarks.
 
 ### Key Takeaways at a Glance
 
-* **100% official solve rate across all 30 benchmark proteins — including all 6 large proteins
-  (502–1,347 atoms) unsolved in the original paper:** Pairing batched sparse 3D Cartesian
-  sequence-separation homotopy with coupled NeRF internal-torsion refinement satisfies the official
-  `MDGP.jl` feasibility gate ($\mathrm{MDE} \le 10^{-3}$ with valid stereochemistry) on every
-  instance, reaching strict accuracy below $0.01$ Å on 27/30 proteins (`cuNLS`), 28/30
-  (`Nemotron 3.5 Super VL`), and 26/30 (`Nemotron Cascade 3 LoRA`).
-* **Zero-leakage synthetic LoRA lifts Nemotron Cascade 3 from `85.2% → 98.1%` official and
-  `50.0% → 68.5%` strict across all 54 benchmark proteins while cutting turns by `30%`:** Fine-tuning
-  a `6.58M`-parameter rank-16 LoRA adapter across Attention + MoE `shared_experts` layers solely on
-  `397` zero-redundancy synthetic episodes (`2,351` `<think>` + tool-call turns, `48–1,350` atoms,
-  `0` real PDBs) eliminates unsubmitted episodes (`30/30` on `MDGP.jl`, including the first `25/25`
-  proteins up to `1,002`-atom `1BC9` strictly) and cuts average episodes from `13.7 → 9.6` turns.
-* **Strong zero-retraining generalization across two blind NMR benchmarks:** Evaluated frozen
-  without retraining or prompt changes, `Nemotron Cascade 3 LoRA` improves over zero-shot
-  `Nemotron Cascade 3` from `68.8% → 93.8%` official and **`0.0% → 37.5%` strict** (the highest
-  strict solve rate of *any* method tested, ahead of both `cuNLS` and `Nemotron 3.5 Super VL` at
-  `31.2%`) on 16 unseen dense all-pairs van der Waals PDB proteins
+* **100% official solve rate across all 30 benchmark proteins, including all 6 large proteins
+  (502–1,347 atoms) unsolved in the [original paper](https://arxiv.org/abs/2510.19970)
+  ([Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)):** Pairing batched sparse
+  3D Cartesian sequence-separation homotopy with coupled NeRF internal-torsion refinement
+  ([Section 2](#2-dual-manifold-cunls-formulation)) satisfies `30/30` official feasibility and
+  exceeds `86%` strict sub-0.01 Å solve rate across `cuNLS`-based workflows (vs. `80.0%` official
+  and `3.3%` strict for `MDGP.jl`).
+* **Agentic Nemotron workflows on the `cuNLS-MDGP` harness surpass fixed-schedule `cuNLS` on both
+  original and independent benchmarks:** By adaptively selecting robust losses (`huber`/`cauchy`),
+  continuation schedules, and targeted `s_i == 0` chiral flips (`flip_atoms`), `Nemotron 3.5 Super
+  VL` improves strict solve rate over fixed-schedule `cuNLS` on `MDGP.jl` (`93.3%` vs. `90.0%`
+  overall; `83.3%` vs. `50.0%` on the 6 paper-unsolved large cases,
+  [Section 4](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)) and $\mathrm{MDE} \le 10^{-4}$
+  precision across all 54 NMR proteins (`90.7%` vs. `85.2%`,
+  [Section 5.2](#52-synthetic--dagger-lora-fine-tuning-and-evaluation)), while `Nemotron Cascade 3
+  LoRA` achieves the highest strict solve rate of any method on the independent 16-protein dense VdW
+  benchmark (`37.5%` vs. `31.2%` for `cuNLS`,
+  [Section 5.3](#53-zero-retraining-generalization-on-two-blind-nmr-benchmarks-24-unseen-proteins)).
+* **Synthetic + DAGGER LoRA lifts `Nemotron Cascade 3 30B` from `85.2% → 98.1%` official and
+  `50.0% → 68.5%` strict across all 54 benchmark proteins while cutting turns by `30%`
+  ([Section 5.2](#52-synthetic--dagger-lora-fine-tuning-and-evaluation)):** Fine-tuning a `6.58M`-parameter
+  rank-16 LoRA adapter solely on `397` procedural synthetic episodes (`0` real PDBs,
+  [Section 5.1](#51-synthetic-protein-generation-and-teacher-trajectory-collection)) reduces average
+  episodes from `13.7 → 9.6` turns and reaches `30/30` (`100%`) official pass on `MDGP.jl`.
+* **Strong generalization across two blind NMR benchmarks
+  ([Section 5.3](#53-zero-retraining-generalization-on-two-blind-nmr-benchmarks-24-unseen-proteins)):**
+  With no retraining or prompt changes, `Nemotron Cascade 3 LoRA` improves from `68.8% → 93.8%`
+  official and `0.0% → 37.5%` strict on 16 unseen dense all-pairs van der Waals PDB proteins
   ([da Rocha et al.](https://arxiv.org/abs/2508.09143);
   [`wdarocha/benchmarks`](https://github.com/wdarocha/benchmarks/tree/main/ibp-iabp-itbp)), and from
-  `75.0% → 100.0%` official and **`37.5% → 62.5%` strict** (`42%` fewer turns) on 8 unseen large
+  `75.0% → 100.0%` official and `37.5% → 62.5%` strict on 8 unseen large
   [RCSB PDB](https://www.rcsb.org/) solution-NMR proteins (`537–1,107` atoms).
 
 ### Contents
@@ -46,14 +57,14 @@ across unseen NMR benchmarks.
 1. [The Molecular Distance Geometry Problem and MDGP
    Benchmark](#1-the-molecular-distance-geometry-problem-and-mdgp-benchmark)
 2. [Dual-Manifold cuNLS Formulation](#2-dual-manifold-cunls-formulation)
-3. [The cuNLS-MDGP Scientific Agent Harness and
-   Quickstart](#3-the-cunls-mdgp-scientific-agent-harness-and-quickstart)
+3. [Quickstart: Classic cuNLS Solves and Agent
+   Evaluation](#3-quickstart-classic-cunls-solves-and-agent-evaluation)
 4. [Baseline Results on the 30-Protein MDGP.jl
    Benchmark](#4-baseline-results-on-the-30-protein-mdgpjl-benchmark)
 5. [Disjoint Synthetic + DAGGER LoRA Recipe and Blind
    Generalization](#5-disjoint-synthetic--dagger-lora-recipe-and-blind-generalization)
-6. [Trajectory Case Studies, Continuous-Manifold Boundary, and Open
-   Questions](#6-trajectory-case-studies-continuous-manifold-boundary-and-open-questions)
+6. [Trajectory Case Studies, Continuous-Manifold Boundary, and Package
+   Layout](#6-trajectory-case-studies-continuous-manifold-boundary-and-package-layout)
 
 ---
 
@@ -219,34 +230,18 @@ product.
 
 ---
 
-## 3. The cuNLS-MDGP Scientific Agent Harness and Quickstart
-
-### 3.1 Seven Typed Scientific Tools (`cunls_mdgp/harness.py`)
-
-`MDGPHarness` exposes 7 domain-typed tools backed by an immutable candidate ledger (`ens-*`
-ensembles and `cand-*` conformations):
-
-| Tool | Key Arguments | Public Evidence Returned | Agent's Scientific Decision |
-| --- | --- | --- | --- |
-| `inspect_restraint_graph` | `{}` | Atom/residue counts, edge counts by sequence range, covalent/VdW/NOE split, $D_{\mathrm{var}}$, deduced rigid signs | Choose ensemble size $B$ and sequence-separation continuation schedule |
-| `sample_conformations` | `mode`, `count` (4–128), `temperature`, `seed` | Saved `ensemble_id`, best `candidate_id`, initial `MDE`/`LDE`/strain quantiles | Select `constructive`, `random_coil`, or `mixed` basin initialization |
-| `solve_cartesian_stage` | `source_id`, `max_seq_sep`, weights, `loss`, `max_iterations` | New `ensemble_id` & `candidate_id`, `pycunls` LM summary, `MDE`/`LDE`/chirality stats | Untangle local ($\Delta \le 8, 24, 60$) before global ($\Delta = \infty$) NOE restraints; apply `huber`/`cauchy` under high strain |
-| `solve_torsion_stage` | `source_id`, `top_k`, `flip_atoms`, `loss`, `max_inner_iterations`, `window_sweeps` | Exact stereochemical NeRF `ensemble_id` & `candidate_id`, AL summary, `MDE`/`LDE` | Project onto exact covalent geometry; flip targeted $s_i = 0$ chiral signs (`flip_atoms`) to escape mirror traps |
-| `inspect_candidate` | `candidate_id` | Violation breakdown by sequence range, top violated edges, **coupled ambiguous sign atoms** (`s_i == 0`) | Diagnose whether residual `LDE` stems from global fold strain or a discrete local chirality sign lock |
-| `compare_candidates` | Optional `candidate_ids` | Ranked candidate ledger (`mde`, `lde`, `violated_edges`, `stereochemical_valid`) | Roll back to the lowest-violation stereochemically valid conformation |
-| `submit_conformation` | `candidate_id` | Sanitized residual summary and remaining submission budget ($\le 5$ attempts) | Commit final structure or trigger post-feedback recovery |
-
-### 3.2 Quickstart: Classic `cuNLS` Solves and Agent Evaluation
+## 3. Quickstart: Classic `cuNLS` Solves and Agent Evaluation
 
 `cunls_mdgp` runs on any CUDA-capable NVIDIA GPU (`cuda:0` by default) and connects to any
-OpenAI-compatible `vLLM` or inference endpoint for agent evaluation.
+OpenAI-compatible `vLLM` or inference endpoint for agent evaluation (see
+[Section 6.3](#63-package-layout-and-harness) for the 7-tool harness interface).
 
 #### 1. Install Requirements and Run Self-Contained Unit & Analytic Jacobian Tests
 
 ```bash
 pip install -r python/examples/scientific_agents/mdgp/requirements.txt
 
-# Runs 8 self-contained GPU/unit tests (analytic Cartesian + NeRF Warp Jacobians,
+# Runs 9 self-contained GPU/unit tests (analytic Cartesian + NeRF Warp Jacobians,
 # >100-torsion coupled BlockSparseCholesky solve, non-leakage & SFT disjointness guards)
 PYTHONPATH=python/examples/scientific_agents/mdgp \
     pytest python/examples/scientific_agents/mdgp/tests/test_mdgp.py -v
@@ -603,7 +598,7 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
 
 ---
 
-## 6. Trajectory Case Studies, Continuous-Manifold Boundary, and Open Questions
+## 6. Trajectory Case Studies, Continuous-Manifold Boundary, and Package Layout
 
 ### 6.1 Recorded Agent Trajectories on `1BC9` (1,002 Atoms) and `1E8L` (647-Atom Blind RCSB OOD)
 
@@ -655,7 +650,24 @@ This clean separation highlights three natural extensions on top of `cunls_mdgp`
    DMDGP backbone chains to full heavy-atom branched side-chain trees (`ArticulationStateBatch` /
    branched NeRF) and soft-min ambiguous NOE restraints.
 
-### 6.3 Package Layout
+### 6.3 Package Layout and Harness
+
+#### Seven Typed Scientific Tools (`cunls_mdgp/harness.py`)
+
+`MDGPHarness` exposes 7 domain-typed tools backed by an immutable candidate ledger (`ens-*`
+ensembles and `cand-*` conformations):
+
+| Tool | Key Arguments | Public Evidence Returned | Agent's Scientific Decision |
+| --- | --- | --- | --- |
+| `inspect_restraint_graph` | `{}` | Atom/residue counts, edge counts by sequence range, covalent/VdW/NOE split, $D_{\mathrm{var}}$, deduced rigid signs | Choose ensemble size $B$ and sequence-separation continuation schedule |
+| `sample_conformations` | `mode`, `count` (4–128), `temperature`, `seed` | Saved `ensemble_id`, best `candidate_id`, initial `MDE`/`LDE`/strain quantiles | Select `constructive`, `random_coil`, or `mixed` basin initialization |
+| `solve_cartesian_stage` | `source_id`, `max_seq_sep`, weights, `loss`, `max_iterations` | New `ensemble_id` & `candidate_id`, `pycunls` LM summary, `MDE`/`LDE`/chirality stats | Untangle local ($\Delta \le 8, 24, 60$) before global ($\Delta = \infty$) NOE restraints; apply `huber`/`cauchy` under high strain |
+| `solve_torsion_stage` | `source_id`, `top_k`, `flip_atoms`, `loss`, `max_inner_iterations`, `window_sweeps` | Exact stereochemical NeRF `ensemble_id` & `candidate_id`, AL summary, `MDE`/`LDE` | Project onto exact covalent geometry; flip targeted $s_i = 0$ chiral signs (`flip_atoms`) to escape mirror traps |
+| `inspect_candidate` | `candidate_id` | Violation breakdown by sequence range, top violated edges, **coupled ambiguous sign atoms** (`s_i == 0`) | Diagnose whether residual `LDE` stems from global fold strain or a discrete local chirality sign lock |
+| `compare_candidates` | Optional `candidate_ids` | Ranked candidate ledger (`mde`, `lde`, `violated_edges`, `stereochemical_valid`) | Roll back to the lowest-violation stereochemically valid conformation |
+| `submit_conformation` | `candidate_id` | Sanitized residual summary and remaining submission budget ($\le 5$ attempts) | Commit final structure or trigger post-feedback recovery |
+
+#### Repository Structure
 
 * `cunls_mdgp/kinematics.py` — Pure-Python/NumPy `MDGP.jl` parser, exact `float64` NeRF
   forward/inverse kinematics, 4-clique rigid-pocket sign parity deduction, and
