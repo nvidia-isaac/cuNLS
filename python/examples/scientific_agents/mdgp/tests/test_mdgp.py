@@ -240,12 +240,15 @@ def test_torsion_problem_retains_third_predecessor_edges():
     _, _, _, _, refs = build_torsion_problem(inst, coords_gt[None, :, :])
     eu = inst.edges[:, 0]
     ev = inst.edges[:, 1]
-    p1_or_p2 = ((ev >= 1) & (eu == inst.predecessors[ev, 0])) | (
-        (ev >= 2) & (eu == inst.predecessors[ev, 1])
+    p1_or_p2 = (
+        ((ev >= 1) & (eu == inst.predecessors[ev, 0]))
+        | ((ev >= 2) & (eu == inst.predecessors[ev, 1]))
+        | inst.rigid_edge_mask
     )
     p3_active = (
         (ev >= 3)
         & (eu == inst.predecessors[ev, 2])
+        & ~inst.rigid_edge_mask
         & np.any(inst.edge_kinematic_sign != 0, axis=1)
     )
     assert np.any(p3_active), "Expected active (p3, v) interval restraints on synthetic instance"

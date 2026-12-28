@@ -1587,10 +1587,9 @@ runs one kernel per residual batch. When a factor's staging fits in 48 KiB dynam
 shared memory (up to 88 components for a 1-slot prior or 53 for a 2-slot between
 factor), it launches one warp per factor in shared memory to form
 :math:`H_f = J_f^T J_f` and :math:`b_f = -J_f^T r_f` and scatter-add both into
-the global system; wider factors (up to ``tangent_dim = 65535``) fall back
-automatically per residual batch to one thread block per factor reading
-:math:`J_f` and :math:`r_f` from global memory with zero overhead on smaller
-batches.
+the global system; wider factors fall back automatically per residual batch to
+one thread block per factor reading :math:`J_f` and :math:`r_f` from global
+memory with zero overhead on smaller batches.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Hessian storage

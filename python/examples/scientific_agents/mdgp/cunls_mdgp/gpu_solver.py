@@ -133,7 +133,9 @@ def _constructive_nerf_kernel(
         best_angle = wp.float64(0.0)
         best_pos = p1
         best_score = wp.float64(1.0e300)
-        flip_first = wp.randf(rng) < 0.5
+        flip_first = False
+        if w_rad <= wp.float64(0.0) and sgn == 0:
+            flip_first = wp.randf(rng) < 0.5
 
         for k in range(num_cand):
             omega = wp.float64(0.0)
@@ -1238,12 +1240,15 @@ def build_torsion_problem(
         delta_rad = np.radians(clamped_deg[var_atoms] - mid_deg)
         delta0[b] = np.clip(delta_rad, -half_var_rad[b], half_var_rad[b]).astype(np.float32)
 
-    # Exclude only distances algebraically fixed by NeRF (first two predecessors p1, p2);
-    # retain third-predecessor (p3, v) and non-predecessor edges that depend on active torsions.
+    # Exclude distances algebraically fixed by NeRF (first two predecessors p1, p2 and edges
+    # whose distance is invariant across all variable torsions); retain third-predecessor (p3, v)
+    # and non-predecessor edges that vary with active torsions.
     eu = instance.edges[:, 0]
     ev = instance.edges[:, 1]
-    enforced_by_nerf = ((ev >= 1) & (eu == instance.predecessors[ev, 0])) | (
-        (ev >= 2) & (eu == instance.predecessors[ev, 1])
+    enforced_by_nerf = (
+        ((ev >= 1) & (eu == instance.predecessors[ev, 0]))
+        | ((ev >= 2) & (eu == instance.predecessors[ev, 1]))
+        | instance.rigid_edge_mask
     )
     kin_dep = np.any(instance.edge_kinematic_sign[:, sub_idx] != 0, axis=1)
     edge_mask = (~enforced_by_nerf) & kin_dep

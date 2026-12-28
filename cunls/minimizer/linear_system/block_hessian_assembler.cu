@@ -206,8 +206,9 @@ __global__ void AssembleBlockHessianKernel(
  * Used automatically when a factor's Jacobian or column-pair table does not
  * fit inside the 48 KiB shared-memory arena of AssembleBlockHessianKernel
  * (for example, high-DOF articulations or wide vector states).  All threads of
- * the block cooperate on the single factor `blockIdx.x`, reading `J_f`, `r_f`,
- * and `triangular_pairs` from global memory (L1-cached across the CTA) and
+ * the block cooperate on the single factor `blockIdx.x`, reading `J_f` and
+ * `r_f` from global memory (L1-cached across the CTA), enumerating upper-
+ * triangular `(p, q)` pairs directly without an O(n^2) lookup table, and
  * scattering into the exact same CSR or BSR offsets.  Supports `residuals ==
  * nullptr` for `AssembleValues()` (SQP constraint Hessian terms).
  */
@@ -217,9 +218,9 @@ __global__ void AssembleDirectBlockHessianKernel(
     const float *__restrict__ jacobians, const float *__restrict__ residuals,
     const int *__restrict__ block_of_col, const int *__restrict__ offset_in_block,
     const int *__restrict__ tile_of_col, const int *__restrict__ sub_of_col,
-    const int *__restrict__ triangular_pairs, const int *__restrict__ factor_cols,
-    const int *__restrict__ write_offsets, const int *__restrict__ row_offsets,
-    float *__restrict__ hessian_values, float *__restrict__ rhs) {
+    const int *__restrict__ factor_cols, const int *__restrict__ write_offsets,
+    const int *__restrict__ row_offsets, float *__restrict__ hessian_values,
+    float *__restrict__ rhs) {
   const int factor = blockIdx.x;
   if (factor >= num_factors) {
     return;
@@ -228,8 +229,6 @@ __global__ void AssembleDirectBlockHessianKernel(
   const float *j_src = jacobians + static_cast<size_t>(factor) * residual_dim * tangent_dim;
   const int *wo_src = write_offsets + static_cast<size_t>(factor) * num_blocks * num_blocks;
   const int *cols_src = factor_cols + static_cast<size_t>(factor) * num_blocks;
-  const size_t num_pairs =
-      static_cast<size_t>(tangent_dim) * static_cast<size_t>(tangent_dim + 1) / 2;
 
   if (residuals != nullptr) {
     const float *r_src = residuals + static_cast<size_t>(factor) * residual_dim;
@@ -246,50 +245,52 @@ __global__ void AssembleDirectBlockHessianKernel(
     }
   }
 
-  for (size_t idx = threadIdx.x; idx < num_pairs; idx += blockDim.x) {
-    const uint32_t packed = static_cast<uint32_t>(triangular_pairs[idx]);
-    const int p = static_cast<int>(packed >> 16);
-    const int q = static_cast<int>(packed & 0xFFFFu);
+  for (int p = 0; p < tangent_dim; ++p) {
     const int block_p = block_of_col[p];
-    const int block_q = block_of_col[q];
     const int col_p = cols_src[block_p];
-    const int col_q = cols_src[block_q];
-    if (col_p < 0 || col_q < 0) {
+    if (col_p < 0) {
       continue;
     }
-    float acc = 0.f;
-    for (int k = 0; k < residual_dim; k++) {
-      const size_t row = static_cast<size_t>(k) * tangent_dim;
-      acc = fmaf(j_src[row + p], j_src[row + q], acc);
-    }
-    if (kBlockStorage) {
-      const int row_start_p = row_offsets[col_p / block_size + tile_of_col[p]];
-      const int row_start_q = row_offsets[col_q / block_size + tile_of_col[q]];
-      const int tile_area = block_size * block_size;
-      atomicAdd(
-          &hessian_values[static_cast<size_t>(row_start_p + wo_src[block_p * num_blocks + block_q] +
-                                              tile_of_col[q]) *
-                              tile_area +
-                          sub_of_col[p] * block_size + sub_of_col[q]],
-          acc);
-      if (p != q) {
-        atomicAdd(&hessian_values[static_cast<size_t>(row_start_q +
-                                                      wo_src[block_q * num_blocks + block_p] +
-                                                      tile_of_col[p]) *
-                                      tile_area +
-                                  sub_of_col[q] * block_size + sub_of_col[p]],
-                  acc);
+    for (int q = p + threadIdx.x; q < tangent_dim; q += blockDim.x) {
+      const int block_q = block_of_col[q];
+      const int col_q = cols_src[block_q];
+      if (col_q < 0) {
+        continue;
       }
-    } else {
-      const int row_start_p = row_offsets[col_p + offset_in_block[p]];
-      const int row_start_q = row_offsets[col_q + offset_in_block[q]];
-      atomicAdd(&hessian_values[row_start_p + wo_src[block_p * num_blocks + block_q] +
-                                offset_in_block[q]],
-                acc);
-      if (p != q) {
-        atomicAdd(&hessian_values[row_start_q + wo_src[block_q * num_blocks + block_p] +
-                                  offset_in_block[p]],
+      float acc = 0.f;
+      for (int k = 0; k < residual_dim; k++) {
+        const size_t row = static_cast<size_t>(k) * tangent_dim;
+        acc = fmaf(j_src[row + p], j_src[row + q], acc);
+      }
+      if (kBlockStorage) {
+        const int row_start_p = row_offsets[col_p / block_size + tile_of_col[p]];
+        const int row_start_q = row_offsets[col_q / block_size + tile_of_col[q]];
+        const int tile_area = block_size * block_size;
+        atomicAdd(&hessian_values[static_cast<size_t>(row_start_p +
+                                                      wo_src[block_p * num_blocks + block_q] +
+                                                      tile_of_col[q]) *
+                                      tile_area +
+                                  sub_of_col[p] * block_size + sub_of_col[q]],
                   acc);
+        if (p != q) {
+          atomicAdd(&hessian_values[static_cast<size_t>(row_start_q +
+                                                        wo_src[block_q * num_blocks + block_p] +
+                                                        tile_of_col[p]) *
+                                        tile_area +
+                                    sub_of_col[q] * block_size + sub_of_col[p]],
+                    acc);
+        }
+      } else {
+        const int row_start_p = row_offsets[col_p + offset_in_block[p]];
+        const int row_start_q = row_offsets[col_q + offset_in_block[q]];
+        atomicAdd(&hessian_values[row_start_p + wo_src[block_p * num_blocks + block_q] +
+                                  offset_in_block[q]],
+                  acc);
+        if (p != q) {
+          atomicAdd(&hessian_values[row_start_q + wo_src[block_q * num_blocks + block_p] +
+                                    offset_in_block[p]],
+                    acc);
+        }
       }
     }
   }
@@ -355,16 +356,16 @@ void BlockHessianAssembler::BuildPlans(const Problem &problem) {
     BatchPlan &plan = plans_[i];
     plan.layout = layout[i];
 
-    // Upper-triangle enumeration of H_f, packed as (p << 16) | q.
-    if (plan.layout.tangent_dim > 0xFFFF) {
-      throw std::runtime_error(internal::Format(
-          "BlockHessianAssembler::Initialize: factor tangent dimension exceeds 16-bit pair "
-          "packing (got {}, expected <= 65535). Fix: split the factor across smaller StateBatches.",
-          plan.layout.tangent_dim));
-    }
     if (plan.layout.tangent_dim > 0) {
       plan.warps = PickWarpsPerBlock(plan.layout.residual_dim, plan.layout.tangent_dim,
                                      plan.layout.num_blocks, plan.shared_bytes);
+    }
+    // 16-bit `(p << 16) | q` packing applies only to the shared-memory staged kernel (`warps > 0`).
+    if (plan.warps > 0 && plan.layout.tangent_dim > 0xFFFF) {
+      throw std::runtime_error(internal::Format(
+          "BlockHessianAssembler::Initialize: staged factor tangent dimension exceeds 16-bit pair "
+          "packing (got {}, expected <= 65535). Fix: split the factor across smaller StateBatches.",
+          plan.layout.tangent_dim));
     }
 
     auto block_sizes = problem.GetResidualBatches()[i].GetFactorBatch()->StateSizes();
@@ -385,17 +386,21 @@ void BlockHessianAssembler::BuildPlans(const Problem &problem) {
     plan.offset_in_block.resize(offset_in_block.size());
     plan.offset_in_block.CopyFromHost(offset_in_block.data(), offset_in_block.size());
 
-    std::vector<int> triangular;
-    triangular.reserve(static_cast<size_t>(plan.layout.tangent_dim) *
-                       (plan.layout.tangent_dim + 1) / 2);
-    for (int p = 0; p < plan.layout.tangent_dim; p++) {
-      for (int q = p; q < plan.layout.tangent_dim; q++) {
-        triangular.push_back(
-            static_cast<int>((static_cast<uint32_t>(p) << 16) | static_cast<uint32_t>(q)));
+    if (plan.warps > 0) {
+      std::vector<int> triangular;
+      triangular.reserve(static_cast<size_t>(plan.layout.tangent_dim) *
+                         (plan.layout.tangent_dim + 1) / 2);
+      for (int p = 0; p < plan.layout.tangent_dim; p++) {
+        for (int q = p; q < plan.layout.tangent_dim; q++) {
+          triangular.push_back(
+              static_cast<int>((static_cast<uint32_t>(p) << 16) | static_cast<uint32_t>(q)));
+        }
       }
+      plan.triangular_pairs.resize(triangular.size());
+      plan.triangular_pairs.CopyFromHost(triangular.data(), triangular.size());
+    } else {
+      plan.triangular_pairs.clear();
     }
-    plan.triangular_pairs.resize(triangular.size());
-    plan.triangular_pairs.CopyFromHost(triangular.data(), triangular.size());
 
     // Tile / in-tile decomposition of each local column, so the assembly
     // kernel never divides by the block size.  Meaningless (and unread) when
@@ -494,15 +499,15 @@ void BlockHessianAssembler::LaunchAssembly(cudaStream_t stream, const float *jac
             layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks,
             block_size_, jacobian_values + layout.jacobian_offset, batch_residuals,
             plan.block_of_col.data(), plan.offset_in_block.data(), plan.tile_of_col.data(),
-            plan.sub_of_col.data(), plan.triangular_pairs.data(), factor_cols + layout.col_offset,
+            plan.sub_of_col.data(), factor_cols + layout.col_offset,
             write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
       } else {
         AssembleDirectBlockHessianKernel<false><<<grid, threads, 0, stream>>>(
             layout.num_factors, layout.residual_dim, layout.tangent_dim, layout.num_blocks, 1,
             jacobian_values + layout.jacobian_offset, batch_residuals, plan.block_of_col.data(),
             plan.offset_in_block.data(), plan.tile_of_col.data(), plan.sub_of_col.data(),
-            plan.triangular_pairs.data(), factor_cols + layout.col_offset,
-            write_offsets + layout.pair_offset, row_offsets, hessian_values, rhs);
+            factor_cols + layout.col_offset, write_offsets + layout.pair_offset, row_offsets,
+            hessian_values, rhs);
       }
     }
     THROW_ON_CUDA_ERROR(cudaGetLastError());
