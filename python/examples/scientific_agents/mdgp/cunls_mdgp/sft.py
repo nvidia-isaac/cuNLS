@@ -111,7 +111,7 @@ def _best_unsubmitted_official_candidate(harness: Any) -> tuple[str, float, floa
     best: tuple[str, float, float] | None = None
     for cid, cdata in harness.candidates.items():
         ev = cdata.get("eval") or {}
-        if not ev.get("stereochem_valid", True):
+        if not ev.get("stereochemical_valid", False):
             continue
         mde = float(ev.get("mde", 99.0))
         lde = float(ev.get("lde", 99.0))
@@ -787,34 +787,55 @@ def filter_sft_episode(
         m_a = clean_msgs[a_i]
         if enable_thinking:
             think_txt = ((m_a.get("reasoning_content") or "") + " " + (m_a.get("content") or "")).strip()
-            if len(think_txt) < 25 or len(think_txt) > 3500:
+            if len(think_txt) < 25 or len(think_txt) > 3500 or " ... " in think_txt:
                 return None
+        prev_msg = clean_msgs[a_i - 1] if a_i > 0 else {}
+        must_submit_now = (
+            prev_msg.get("role") == "user"
+            and "1 turn remaining" in str(prev_msg.get("content") or "").lower()
+        )
         cur_is_cart = False
         cur_is_global_cart = False
         fns_i: list[str] = []
         for tc_i in m_a.get("tool_calls") or []:
-            fn_i = tc_i["function"]["name"]
-            fns_i.append(fn_i)
-            args_i = tc_i["function"]["arguments"]
-            if isinstance(args_i, str):
-                args_i = json.loads(args_i) if args_i.strip() else {}
-            if fn_i == "submit_conformation":
-                has_submit = True
-            if fn_i == "solve_cartesian_stage":
-                cur_is_cart = True
-                if str(args_i.get("source_id", "")).startswith("cand-"):
-                    return None
-                sep_i = args_i.get("max_seq_sep")
-                if sep_i in (1, 5) and n_atoms >= 250:
-                    return None
-                cur_is_global_cart = (sep_i is None) or (int(sep_i) >= n_residues - 1)
-                if prev_cart_was_global and prev_cart_lde is not None and prev_cart_lde < 5e-5:
-                    return None
-                if converged_finite_cart_seen and not cur_is_global_cart:
-                    return None
-            if fn_i == "sample_conformations" and int(args_i.get("count", 64)) < 48:
+            fn_obj = tc_i.get("function") if isinstance(tc_i, dict) else None
+            if not isinstance(fn_obj, dict) or not isinstance(fn_obj.get("name"), str):
                 return None
-            if fn_i == "solve_torsion_stage" and int(args_i.get("top_k", 6)) < 4:
+            fn_i = fn_obj["name"]
+            fns_i.append(fn_i)
+            args_i = fn_obj.get("arguments", {})
+            if isinstance(args_i, str):
+                try:
+                    args_i = json.loads(args_i) if args_i.strip() else {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    return None
+            if not isinstance(args_i, dict):
+                return None
+            try:
+                if fn_i == "submit_conformation":
+                    has_submit = True
+                if fn_i == "solve_cartesian_stage":
+                    cur_is_cart = True
+                    if "max_iter" in args_i:
+                        return None
+                    if str(args_i.get("source_id", "")).startswith("cand-"):
+                        return None
+                    sep_i = args_i.get("max_seq_sep")
+                    if sep_i in (1, 5) and n_atoms >= 250:
+                        return None
+                    cur_is_global_cart = (sep_i is None) or (int(sep_i) >= n_residues - 1)
+                    if prev_cart_was_global and prev_cart_lde is not None and prev_cart_lde < 5e-5:
+                        return None
+                    if converged_finite_cart_seen and not cur_is_global_cart:
+                        return None
+                if fn_i == "sample_conformations":
+                    if int(args_i.get("count", 64)) < 48:
+                        return None
+                    if "seed" in args_i and int(args_i["seed"]) < 1:
+                        return None
+                if fn_i == "solve_torsion_stage" and int(args_i.get("top_k", 6)) < 4:
+                    return None
+            except (TypeError, ValueError):
                 return None
             if fn_i in ("solve_cartesian_stage", "solve_torsion_stage"):
                 fsig_i = (fn_i, args_i.get("max_seq_sep"), args_i.get("loss", "l2"))
@@ -823,14 +844,25 @@ def filter_sft_episode(
                 prev_fsig = fsig_i
             else:
                 prev_fsig = None
+        if must_submit_now and "submit_conformation" not in fns_i:
+            return None
         if strict_valid_hit and "submit_conformation" not in fns_i:
             extra_after_strict += 1
         j_t = a_i + 1
         while j_t < len(clean_msgs) and clean_msgs[j_t].get("role") == "tool":
-            tout_j = json.loads(clean_msgs[j_t]["content"])
-            if isinstance(tout_j, dict) and ("error" in tout_j or tout_j.get("ok") is False):
+            try:
+                tout_j = json.loads(clean_msgs[j_t].get("content", ""))
+            except (json.JSONDecodeError, TypeError, ValueError):
                 return None
-            bc_j = tout_j.get("best_candidate") if isinstance(tout_j, dict) else None
+            if not isinstance(tout_j, dict):
+                return None
+            if "error" in tout_j or tout_j.get("ok") is False or tout_j.get("rejected") is True:
+                return None
+            if clean_msgs[j_t].get("name") == "submit_conformation" and not bool(
+                tout_j.get("stereochemical_valid", True)
+            ):
+                return None
+            bc_j = tout_j.get("best_candidate")
             if isinstance(bc_j, dict):
                 lde_j = float(bc_j.get("lde", 1.0))
                 s_ok_j = bool(bc_j.get("stereochemical_valid", False))
@@ -890,6 +922,17 @@ def collect_synthetic_sft_dataset(
     from cunls_mdgp.harness import tools
     from cunls_mdgp.synthetic import make_synthetic_mdgp_instance
 
+    if source not in ("hybrid", "teacher", "continuation-expert"):
+        raise ValueError(
+            f"sft::collect: unsupported source {source!r} "
+            "(expected 'hybrid', 'teacher', or 'continuation-expert')."
+        )
+    if source in ("teacher", "hybrid") and not teacher_model:
+        raise ValueError(
+            f"sft::collect: --teacher-model is required when --source={source!r}. "
+            "Fix: pass --teacher-model <model> or use --source continuation-expert."
+        )
+
     output_dir.mkdir(parents=True, exist_ok=True)
     tool_schemas = tools()
 
@@ -897,7 +940,7 @@ def collect_synthetic_sft_dataset(
     fold_families = ("mixed", "helical_bundle", "beta_sheet", "globular_coil")
 
     teacher_client = None
-    if source in ("teacher", "hybrid") and teacher_model:
+    if source in ("teacher", "hybrid"):
         from openai import OpenAI
 
         key = (
@@ -909,8 +952,9 @@ def collect_synthetic_sft_dataset(
         teacher_client = OpenAI(base_url=teacher_base_url, api_key=key, timeout=210.0)
 
     def _make_diverse_synth(attempt_idx: int, is_val_flag: bool) -> tuple[Any, int]:
-        # Disjoint seed ranges: train uses [1000..6999], validation uses [8000..9999]
-        seed = (8000 + attempt_idx * 13) if is_val_flag else (1000 + attempt_idx * 17)
+        # Strictly disjoint parity-separated seed domains:
+        # train uses even seeds >= 10_002; validation uses odd seeds >= 1_000_003.
+        seed = (1_000_001 + 2 * attempt_idx) if is_val_flag else (10_000 + 2 * attempt_idx)
         n_res = residue_tiers[(attempt_idx - 1) % len(residue_tiers)]
         fam = fold_families[(attempt_idx - 1) % len(fold_families)]
         # ~25% dense all-pairs VdW (cap n_res <= 120 so O(N^2) edges stay <= 180k like real benchmarks)
@@ -957,9 +1001,11 @@ def collect_synthetic_sft_dataset(
 
     train_rows: list[dict[str, Any]] = []
     val_rows: list[dict[str, Any]] = []
+    seen_instances: set[str] = set()
     rejected = 0
     origin_counts: dict[str, int] = {}
     gpu_lock = threading.Lock()
+    generation_id = uuid.uuid4().hex
 
     # Phase 1: Parallel OpenAI-compatible teacher rollouts across recommended [0.25, 0.80] temperature band
     if source in ("teacher", "hybrid") and teacher_client is not None and teacher_model:
@@ -976,7 +1022,8 @@ def collect_synthetic_sft_dataset(
             (0.80, 0.96),
         )
         llm_specs: list[tuple[int, bool, str, Any, str, float, float]] = []
-        cand_attempts = round((target_llm_train + target_llm_val) * 1.40) + 8
+        oversample = 1.85 if source == "teacher" else 1.40
+        cand_attempts = round((target_llm_train + target_llm_val) * oversample) + 10
         for idx_l in range(1, cand_attempts + 1):
             is_v = (idx_l % 8 == 0)
             temp_l, topp_l = teacher_sampling_profiles[(idx_l - 1) % len(teacher_sampling_profiles)]
@@ -988,7 +1035,7 @@ def collect_synthetic_sft_dataset(
             att_i, is_v_i, orig_i, cli_i, mod_i, temp_i, topp_i = spec
             inst_i, n_res_i = _make_diverse_synth(att_i, is_v_i)
             if n_res_i > 160:
-                inst_i, n_res_i = _make_diverse_synth(att_i + 5, is_v_i)
+                inst_i, n_res_i = _make_diverse_synth(cand_attempts + att_i * 3 + 1, is_v_i)
             tmp_t = output_dir / f"_tmp_rft_{att_i}_{uuid.uuid4().hex[:8]}.json"
             try:
                 rec_i = run_llm_episode(
@@ -1000,7 +1047,7 @@ def collect_synthetic_sft_dataset(
                     max_tokens_per_turn=5120,
                     temperature=temp_i,
                     top_p=topp_i,
-                    enable_thinking=(True if enable_thinking else None),
+                    enable_thinking=enable_thinking,
                     transcript_path=tmp_t,
                     gpu_lock=gpu_lock,
                 )
@@ -1018,6 +1065,8 @@ def collect_synthetic_sft_dataset(
                 except Exception as exc:  # noqa: BLE001
                     rejected += 1
                     print(f"[collect llm error] {exc}", flush=True)
+                    continue
+                if inst_i.name in seen_instances:
                     continue
                 split_i = "validation" if is_v_i else "train"
                 if is_v_i and len(val_rows) >= target_llm_val:
@@ -1040,15 +1089,8 @@ def collect_synthetic_sft_dataset(
                     train_rows.append(row_i)
                 else:
                     continue
+                seen_instances.add(inst_i.name)
                 origin_counts[orig_i] = origin_counts.get(orig_i, 0) + 1
-                (output_dir / "train.jsonl").write_text(
-                    "\n".join(json.dumps(r, allow_nan=False) for r in train_rows) + ("\n" if train_rows else ""),
-                    encoding="utf-8",
-                )
-                (output_dir / "val.jsonl").write_text(
-                    "\n".join(json.dumps(r, allow_nan=False) for r in val_rows) + ("\n" if val_rows else ""),
-                    encoding="utf-8",
-                )
                 print(
                     f"[collect {len(train_rows):2d}/{num_train_episodes} train, {len(val_rows):2d}/{num_val_episodes} val] "
                     f"{inst_i.name} (n={inst_i.n_atoms:4d}, {orig_i}) -> MDE={rec_i['mde']:.2e}, LDE={rec_i['lde']:.2e}",
@@ -1060,50 +1102,66 @@ def collect_synthetic_sft_dataset(
                     break
 
     # Phase 2: Multi-archetype adaptive continuation + adversarial DAGGER recovery episodes
-    attempt = 200
-    max_attempts = 200 + (num_train_episodes + num_val_episodes) * 4
-    while (len(train_rows) < num_train_episodes or len(val_rows) < num_val_episodes) and attempt < max_attempts:
-        attempt += 1
-        is_val = len(val_rows) < num_val_episodes and (attempt % 4 == 0 or len(train_rows) >= num_train_episodes)
-        split = "validation" if is_val else "train"
-        inst, n_res = _make_diverse_synth(attempt, is_val)
-        outcome, raw_messages, skip_until_idx = run_synthetic_expert_episode(
-            inst, variant=attempt, device=device
-        )
-        arch_id = attempt % 7
-        origin = f"dagger_arch{arch_id}" if skip_until_idx > 0 else f"continuation_arch{arch_id}"
-        row = _format_row(inst, n_res, split, origin, outcome, raw_messages, skip_until_idx)
-        if row is None:
-            rejected += 1
+    if source in ("hybrid", "continuation-expert"):
+        attempt = 200
+        max_attempts = 200 + (num_train_episodes + num_val_episodes) * 4
+        while (len(train_rows) < num_train_episodes or len(val_rows) < num_val_episodes) and attempt < max_attempts:
+            attempt += 1
+            is_val = len(val_rows) < num_val_episodes and (attempt % 4 == 0 or len(train_rows) >= num_train_episodes)
+            split = "validation" if is_val else "train"
+            inst, n_res = _make_diverse_synth(attempt, is_val)
+            if inst.name in seen_instances:
+                continue
+            outcome, raw_messages, skip_until_idx = run_synthetic_expert_episode(
+                inst, variant=attempt, device=device
+            )
+            arch_id = attempt % 7
+            origin = f"dagger_arch{arch_id}" if skip_until_idx > 0 else f"continuation_arch{arch_id}"
+            row = _format_row(inst, n_res, split, origin, outcome, raw_messages, skip_until_idx)
+            if row is None:
+                rejected += 1
+                print(
+                    f"[collect skip] {inst.name} (n={inst.n_atoms}, {origin}) strict_pass=False "
+                    f"MDE={outcome['mde']:.2e}, LDE={outcome['lde']:.2e}",
+                    flush=True,
+                )
+                continue
+            if is_val and len(val_rows) < num_val_episodes:
+                val_rows.append(row)
+            elif not is_val and len(train_rows) < num_train_episodes:
+                train_rows.append(row)
+            else:
+                continue
+            seen_instances.add(inst.name)
+            origin_counts[origin] = origin_counts.get(origin, 0) + 1
             print(
-                f"[collect skip] {inst.name} (n={inst.n_atoms}, {origin}) strict_pass=False "
-                f"MDE={outcome['mde']:.2e}, LDE={outcome['lde']:.2e}",
+                f"[collect {len(train_rows):2d}/{num_train_episodes} train, {len(val_rows):2d}/{num_val_episodes} val] "
+                f"{inst.name} (n={inst.n_atoms:4d}, {origin}) -> MDE={outcome['mde']:.2e}, LDE={outcome['lde']:.2e}",
                 flush=True,
             )
-            continue
-        if is_val and len(val_rows) < num_val_episodes:
-            val_rows.append(row)
-        elif not is_val and len(train_rows) < num_train_episodes:
-            train_rows.append(row)
-        origin_counts[origin] = origin_counts.get(origin, 0) + 1
-        print(
-            f"[collect {len(train_rows):2d}/{num_train_episodes} train, {len(val_rows):2d}/{num_val_episodes} val] "
-            f"{inst.name} (n={inst.n_atoms:4d}, {origin}) -> MDE={outcome['mde']:.2e}, LDE={outcome['lde']:.2e}",
-            flush=True,
-        )
 
     train_path = output_dir / "train.jsonl"
     val_path = output_dir / "val.jsonl"
-    train_path.write_text(
-        "\n".join(json.dumps(r, allow_nan=False) for r in train_rows) + "\n", encoding="utf-8"
+    manifest_path = output_dir / "dataset_manifest.json"
+    tmp_train = output_dir / f".train.{generation_id}.tmp"
+    tmp_val = output_dir / f".val.{generation_id}.tmp"
+    tmp_manifest = output_dir / f".dataset_manifest.{generation_id}.tmp"
+
+    train_payload = ("\n".join(json.dumps(r, allow_nan=False) for r in train_rows) + ("\n" if train_rows else "")).encode(
+        "utf-8"
     )
-    val_path.write_text(
-        "\n".join(json.dumps(r, allow_nan=False) for r in val_rows) + "\n", encoding="utf-8"
+    val_payload = ("\n".join(json.dumps(r, allow_nan=False) for r in val_rows) + ("\n" if val_rows else "")).encode(
+        "utf-8"
     )
+    tmp_train.write_bytes(train_payload)
+    tmp_val.write_bytes(val_payload)
 
     manifest = {
+        "generation_id": generation_id,
         "created_utc": _utc_now(),
+        "source": source,
         "benchmark_pdb_overlap": 0,
+        "train_val_instance_overlap": len({r["instance"] for r in train_rows} & {r["instance"] for r in val_rows}),
         "enable_thinking": enable_thinking,
         "origin_counts": origin_counts,
         "train_episodes": len(train_rows),
@@ -1111,12 +1169,13 @@ def collect_synthetic_sft_dataset(
         "train_actions": sum(len(r["target_assistant_indices"]) for r in train_rows),
         "val_actions": sum(len(r["target_assistant_indices"]) for r in val_rows),
         "rejected_episodes": rejected,
-        "train_sha256": hashlib.sha256(train_path.read_bytes()).hexdigest(),
-        "val_sha256": hashlib.sha256(val_path.read_bytes()).hexdigest(),
+        "train_sha256": hashlib.sha256(train_payload).hexdigest(),
+        "val_sha256": hashlib.sha256(val_payload).hexdigest(),
     }
-    (output_dir / "dataset_manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
+    tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_train, train_path)
+    os.replace(tmp_val, val_path)
+    os.replace(tmp_manifest, manifest_path)
     return manifest
 
 
@@ -1125,16 +1184,105 @@ def collect_synthetic_sft_dataset(
 # ==============================================================================
 
 
-def _resolve_jsonl_shards(jsonl_input: Path | Sequence[Path]) -> list[Path]:
-    """Expand a single JSONL path, directory, or sequence of shard paths into sorted files."""
+def _resolve_jsonl_shards(
+    jsonl_input: Path | Sequence[Path],
+    *,
+    split: str | None = None,
+) -> list[Path]:
+    """Expand a single JSONL path, directory, or sequence of shard paths into sorted files.
+
+    When ``split`` is ``'train'`` or ``'val'``, directory expansion selects only matching
+    ``train*.jsonl`` or ``val*.jsonl`` shards and rejects cross-split files so training
+    and validation splits cannot be mixed accidentally.
+    """
+    if split not in (None, "train", "val"):
+        raise ValueError(f"sft::train: unsupported split {split!r} (expected None, 'train', or 'val').")
     items = [Path(jsonl_input)] if isinstance(jsonl_input, (str, Path)) else [Path(p) for p in jsonl_input]
     resolved: list[Path] = []
     for p in items:
         if p.is_dir():
-            resolved.extend(sorted(p.glob("*.jsonl")))
+            all_jsonl = sorted(p.glob("*.jsonl"))
+            if split == "train":
+                matched = [f for f in all_jsonl if f.name.startswith("train")]
+                if not matched:
+                    raise ValueError(
+                        f"sft::train: directory {p} has no 'train*.jsonl' shards "
+                        f"(found {[f.name for f in all_jsonl]}). "
+                        "Fix: name training shards 'train*.jsonl' or pass explicit file paths."
+                    )
+                resolved.extend(matched)
+            elif split == "val":
+                matched = [f for f in all_jsonl if f.name.startswith("val")]
+                if not matched:
+                    raise ValueError(
+                        f"sft::train: directory {p} has no 'val*.jsonl' shards "
+                        f"(found {[f.name for f in all_jsonl]}). "
+                        "Fix: name validation shards 'val*.jsonl' or pass explicit file paths."
+                    )
+                resolved.extend(matched)
+            else:
+                resolved.extend(all_jsonl)
         else:
+            if split == "train" and p.name.startswith("val"):
+                raise ValueError(
+                    f"sft::train: validation file {p} passed as training data. "
+                    "Fix: pass only training JSONL shards to --train-data."
+                )
+            if split == "val" and p.name.startswith("train"):
+                raise ValueError(
+                    f"sft::train: training file {p} passed as validation data. "
+                    "Fix: pass only validation JSONL shards to --val-data."
+                )
             resolved.append(p)
     return resolved
+
+
+def _assert_disjoint_train_val_shards(
+    train_jsonl: Path | Sequence[Path],
+    val_jsonl: Path | Sequence[Path],
+) -> tuple[list[Path], list[Path]]:
+    """Verify resolved train and validation JSONL shards share neither file paths nor instance IDs."""
+    train_shards = _resolve_jsonl_shards(train_jsonl, split="train")
+    val_shards = _resolve_jsonl_shards(val_jsonl, split="val")
+    shared_files = {p.resolve() for p in train_shards} & {p.resolve() for p in val_shards}
+    if shared_files:
+        raise ValueError(
+            f"sft::train: train and validation splits share JSONL file(s): {sorted(str(p) for p in shared_files)}. "
+            "Fix: provide disjoint train and validation shard paths."
+        )
+
+    def _instances_in(shards: Sequence[Path], expected_row_split: str) -> set[str]:
+        insts: set[str] = set()
+        for shard in shards:
+            for line in shard.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                inst_name = str(row.get("instance") or "")
+                if inst_name in ALL_FORBIDDEN_EVAL_PDB_IDS:
+                    raise ValueError(
+                        f"sft::train: benchmark PDB ID {inst_name} detected in SFT data ({shard})! "
+                        "Fix: train strictly on synthetic polypeptide trajectories."
+                    )
+                row_split = row.get("split")
+                if row_split is not None and str(row_split) not in (expected_row_split,):
+                    raise ValueError(
+                        f"sft::train: row in {shard} has split={row_split!r} (expected {expected_row_split!r}). "
+                        "Fix: keep train and validation episodes in separate split files."
+                    )
+                if inst_name:
+                    insts.add(inst_name)
+        return insts
+
+    train_instances = _instances_in(train_shards, "train")
+    val_instances = _instances_in(val_shards, "validation")
+    overlap_instances = sorted(train_instances & val_instances)
+    if overlap_instances:
+        raise ValueError(
+            f"sft::train: train/val instance leakage detected ({len(overlap_instances)} shared instances, "
+            f"e.g. {overlap_instances[:5]}). Fix: regenerate disjoint train/val synthetic splits."
+        )
+    return train_shards, val_shards
 
 
 def _prepare_action_examples(
@@ -1143,12 +1291,13 @@ def _prepare_action_examples(
     max_length: int,
     *,
     enable_thinking: bool = False,
+    split: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Tokenize multi-turn tool episodes (across one or more JSONL shards) with prefix-verified masks."""
     examples: list[dict[str, Any]] = []
     dropped = 0
     raw_lines: list[str] = []
-    for shard in _resolve_jsonl_shards(jsonl_path):
+    for shard in _resolve_jsonl_shards(jsonl_path, split=split):
         raw_lines.extend(shard.read_text(encoding="utf-8").splitlines())
     for line in raw_lines:
         if not line.strip():
@@ -1487,16 +1636,17 @@ def train_nemotron_lora(
     import torch.nn.functional as F
     from transformers import AutoTokenizer
 
+    train_shards, val_shards = _assert_disjoint_train_val_shards(train_jsonl, val_jsonl)
     output_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
     train_examples, train_dropped = _prepare_action_examples(
-        train_jsonl, tokenizer, max_length, enable_thinking=enable_thinking
+        train_shards, tokenizer, max_length, enable_thinking=enable_thinking, split="train"
     )
     val_examples, val_dropped = _prepare_action_examples(
-        val_jsonl, tokenizer, max_length, enable_thinking=enable_thinking
+        val_shards, tokenizer, max_length, enable_thinking=enable_thinking, split="val"
     )
     if not train_examples:
         raise ValueError("sft::train: 0 usable assistant-action examples in train_jsonl.")

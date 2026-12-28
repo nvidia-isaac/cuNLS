@@ -232,3 +232,191 @@ def test_bundled_sft_shards_and_synthetic_protein_export(tmp_path):
             raw_messages=[],
             tool_schemas=[],
         )
+
+
+def test_torsion_problem_retains_third_predecessor_edges():
+    """Stage B torsion problem must retain active (p3, v) edges while dropping NeRF-fixed (p1, p2) edges."""
+    inst, coords_gt = make_synthetic_mdgp_instance(n_residues=10, seed=19)
+    _, _, _, _, refs = build_torsion_problem(inst, coords_gt[None, :, :])
+    eu = inst.edges[:, 0]
+    ev = inst.edges[:, 1]
+    p1_or_p2 = ((ev >= 1) & (eu == inst.predecessors[ev, 0])) | (
+        (ev >= 2) & (eu == inst.predecessors[ev, 1])
+    )
+    p3_active = (
+        (ev >= 3)
+        & (eu == inst.predecessors[ev, 2])
+        & np.any(inst.edge_kinematic_sign != 0, axis=1)
+    )
+    assert np.any(p3_active), "Expected active (p3, v) interval restraints on synthetic instance"
+    expected_all = (~p1_or_p2) & np.any(inst.edge_kinematic_sign != 0, axis=1)
+    assert refs["active_edges"] == int(np.sum(expected_all))
+
+
+def test_submit_conformation_no_leakage_and_post_done_rejection():
+    """Submission tool must strip private pass flags and reject calls once episode is closed."""
+    inst, coords_gt = make_synthetic_mdgp_instance(n_residues=10, seed=29)
+    harness = MDGPHarness(inst, max_submissions=3)
+    samp = harness.execute("sample_conformations", {"mode": "constructive", "count": 8})
+    bad_cid = samp["best_candidate_id"]
+    # Inject exact ground-truth candidate alongside an unrefined candidate
+    good_cid = "cand-gt"
+    harness.candidates[good_cid] = {
+        "coords": coords_gt.copy(),
+        "stage": "torsion",
+        "eval": evaluate_conformation(coords_gt, inst),
+    }
+
+    pub_res = harness.execute("submit_conformation", {"candidate_id": good_cid})
+    for forbidden_key in ("official_pass", "joint_distance_pass", "strict_pass"):
+        assert forbidden_key not in pub_res
+    assert pub_res["done"] is True
+    assert harness.episode_outcome()["strict_pass"] is True
+    assert harness.episode_outcome()["selected_candidate_id"] == good_cid
+
+    # Second submission in the same turn (even with budget remaining) must be rejected and preserve good_cid
+    late_res = harness.execute("submit_conformation", {"candidate_id": bad_cid})
+    assert late_res["rejected"] is True
+    assert late_res["done"] is True
+    assert len(harness.submissions) == 1
+    assert harness.episode_outcome()["selected_candidate_id"] == good_cid
+    assert harness.episode_outcome()["strict_pass"] is True
+
+
+def test_official_and_strict_grading_gates():
+    """Verify official_pass and strict_pass match documented stereochemistry + MDE/LDE gates."""
+    from dataclasses import replace
+
+    inst, coords_gt = make_synthetic_mdgp_instance(n_residues=12, seed=41)
+    # 1. Mirror reflection preserves all pairwise distances (MDE=0, LDE=0) but flips chirality:
+    #    both official_pass and strict_pass must be False!
+    mirrored = coords_gt.copy()
+    mirrored[:, 0] *= -1.0
+    ev_mirror = evaluate_conformation(mirrored, inst)
+    assert ev_mirror["mde"] < 1.0e-12
+    assert ev_mirror["stereochemical_valid"] is False
+    assert ev_mirror["official_pass"] is False
+    assert ev_mirror["strict_pass"] is False
+
+    # 2. Perturb non-predecessor upper bounds slightly on valid NeRF geometry so 1e-4 < MDE <= 1e-3 and LDE <= 1e-2:
+    #    official_pass must be True while strict_pass must be False!
+    nonpred = np.flatnonzero(~inst.is_predecessor_edge)
+    dists_gt = np.linalg.norm(
+        coords_gt[inst.edges[:, 0]] - coords_gt[inst.edges[:, 1]], axis=1
+    )
+    tweaked_bounds = inst.bounds.copy()
+    # Give every non-predecessor edge a tiny 0.08% relative violation (LDE = 8e-4 <= 1e-2)
+    # chosen on enough edges so MDE lands around ~4e-4 (in (1e-4, 1e-3]).
+    for e_i in nonpred:
+        d_e = dists_gt[e_i]
+        tweaked_bounds[e_i, 0] = d_e / (1.0 - 8.0e-4)
+        tweaked_bounds[e_i, 1] = d_e * 1.05
+    inst_mid = replace(inst, bounds=tweaked_bounds)
+    ev_mid = evaluate_conformation(coords_gt, inst_mid)
+    assert ev_mid["stereochemical_valid"] is True
+    assert 1.0e-4 < ev_mid["mde"] <= 1.0e-3
+    assert ev_mid["lde"] <= 1.0e-2
+    assert ev_mid["official_pass"] is True
+    assert ev_mid["strict_pass"] is False
+
+    # 3. Single-edge 0.5% violation with MDE > 1e-3 would not happen on 1 edge, so test MDE > 1e-3 with LDE <= 1e-2:
+    tweaked_bounds2 = inst.bounds.copy()
+    for e_i in nonpred:
+        d_e = dists_gt[e_i]
+        tweaked_bounds2[e_i, 0] = d_e / (1.0 - 5.0e-3)
+        tweaked_bounds2[e_i, 1] = d_e * 1.05
+    inst_hi_mde = replace(inst, bounds=tweaked_bounds2)
+    ev_hi_mde = evaluate_conformation(coords_gt, inst_hi_mde)
+    assert ev_hi_mde["lde"] <= 1.0e-2
+    if ev_hi_mde["mde"] > 1.0e-3:
+        assert ev_hi_mde["official_pass"] is False
+
+
+def test_filter_sft_episode_handles_malformed_json_gracefully():
+    """Malformed tool call arguments or tool payloads must return None without raising."""
+    from cunls_mdgp.sft import filter_sft_episode
+
+    outcome_ok = {"strict_pass": True, "mde": 1.0e-6, "lde": 5.0e-6}
+    for bad_args in ("{malformed_json", "[1, 2, 3]", "42"):
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "solve"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Sampling initial constructive conformations to assess fold strain.",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "sample_conformations", "arguments": bad_args},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "sample_conformations", "content": "{}"},
+        ]
+        assert (
+            filter_sft_episode(
+                instance_name="SYNTH_TEST_40",
+                n_atoms=160,
+                n_residues=32,
+                outcome=outcome_ok,
+                raw_messages=msgs,
+                tool_schemas=tools(),
+                enable_thinking=True,
+            )
+            is None
+        )
+
+
+def test_disjoint_sft_splits_and_directory_resolution(tmp_path):
+    """Verify split-aware shard expansion, disjoint train/val verification, and SFT flag hygiene."""
+    import json
+    from pathlib import Path
+
+    from cunls_mdgp.sft import (
+        _assert_disjoint_train_val_shards,
+        _resolve_jsonl_shards,
+        collect_synthetic_sft_dataset,
+    )
+
+    sft_dir = Path(__file__).resolve().parent.parent / "data" / "sft_dataset"
+    tr_resolved = _resolve_jsonl_shards(sft_dir, split="train")
+    va_resolved = _resolve_jsonl_shards(sft_dir, split="val")
+    assert [p.name for p in tr_resolved] == [
+        "train_part1.jsonl",
+        "train_part2.jsonl",
+        "train_part3.jsonl",
+    ]
+    assert [p.name for p in va_resolved] == ["val.jsonl"]
+
+    # Bundled SFT dataset must pass full train/val file + instance disjointness + zero flag leakage
+    tr_s, va_s = _assert_disjoint_train_val_shards(sft_dir, sft_dir)
+    assert len(tr_s) == 3 and len(va_s) == 1
+    for sf in [*tr_s, *va_s]:
+        for line in sf.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            for m in row["messages"]:
+                if m.get("role") == "tool" and m.get("name") == "submit_conformation":
+                    payload = json.loads(m["content"])
+                    for leak_k in ("official_pass", "joint_distance_pass", "strict_pass"):
+                        assert leak_k not in payload
+
+    # Cross-split file passing and duplicate instance leakage must raise ValueError immediately
+    with pytest.raises(ValueError, match="validation file"):
+        _resolve_jsonl_shards(sft_dir / "val.jsonl", split="train")
+    with pytest.raises(ValueError, match="training file"):
+        _resolve_jsonl_shards(sft_dir / "train_part1.jsonl", split="val")
+
+    dup_tr = tmp_path / "train.jsonl"
+    dup_va = tmp_path / "val.jsonl"
+    dup_tr.write_text('{"instance": "SYNTH_DUP_1", "split": "train", "messages": [], "tools": []}\n', encoding="utf-8")
+    dup_va.write_text('{"instance": "SYNTH_DUP_1", "split": "validation", "messages": [], "tools": []}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="instance leakage"):
+        _assert_disjoint_train_val_shards(tmp_path, tmp_path)
+
+    # Teacher/hybrid collection without --teacher-model must fail fast before creating files
+    with pytest.raises(ValueError, match="teacher-model"):
+        collect_synthetic_sft_dataset(tmp_path / "unused_out", source="teacher", teacher_model=None)

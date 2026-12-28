@@ -133,6 +133,7 @@ def _constructive_nerf_kernel(
         best_angle = wp.float64(0.0)
         best_pos = p1
         best_score = wp.float64(1.0e300)
+        flip_first = wp.randf(rng) < 0.5
 
         for k in range(num_cand):
             omega = wp.float64(0.0)
@@ -140,8 +141,7 @@ def _constructive_nerf_kernel(
                 if sgn != 0:
                     omega = wp.float64(sgn) * c_rad
                 else:
-                    # Randomize tie-break order between -c_rad and +c_rad
-                    flip_first = wp.randf(rng) < 0.5
+                    # Evaluate both +c_rad and -c_rad once in randomized order
                     use_pos = (k == 0) if flip_first else (k == 1)
                     omega = c_rad if use_pos else -c_rad
             else:
@@ -815,7 +815,7 @@ def _nerf_forward_lever_kernel(
     s = wp.tid()
     ptr = state_ptrs[s * stride_items_per_conf, 0]
     delta_var = wp.array(ptr=ptr, shape=(n_var,), dtype=float)
-    conf_id = s if stride_items_per_conf > 1 else 0
+    conf_id = s
 
     for a in range(3):
         out_coords[s, a] = wp.vec3d(base_triangle[a, 0], base_triangle[a, 1], base_triangle[a, 2])
@@ -1238,14 +1238,22 @@ def build_torsion_problem(
         delta_rad = np.radians(clamped_deg[var_atoms] - mid_deg)
         delta0[b] = np.clip(delta_rad, -half_var_rad[b], half_var_rad[b]).astype(np.float32)
 
-    # Keep only non-predecessor edges that actually depend on at least one active variable torsion
+    # Exclude only distances algebraically fixed by NeRF (first two predecessors p1, p2);
+    # retain third-predecessor (p3, v) and non-predecessor edges that depend on active torsions.
+    eu = instance.edges[:, 0]
+    ev = instance.edges[:, 1]
+    enforced_by_nerf = ((ev >= 1) & (eu == instance.predecessors[ev, 0])) | (
+        (ev >= 2) & (eu == instance.predecessors[ev, 1])
+    )
     kin_dep = np.any(instance.edge_kinematic_sign[:, sub_idx] != 0, axis=1)
-    edge_mask = (~instance.is_predecessor_edge) & kin_dep
+    edge_mask = (~enforced_by_nerf) & kin_dep
     if max_seq_sep is not None and max_seq_sep >= 0:
         edge_mask = edge_mask & (instance.edge_seq_sep <= int(max_seq_sep))
     edge_idx = np.flatnonzero(edge_mask)
     if len(edge_idx) == 0:
-        edge_idx = np.flatnonzero(~instance.is_predecessor_edge)
+        edge_idx = np.flatnonzero(~enforced_by_nerf)
+    if len(edge_idx) == 0:
+        edge_idx = np.arange(instance.n_edges, dtype=np.int64)
     m_edges = len(edge_idx)
 
     edges_sub = np.ascontiguousarray(instance.edges[edge_idx], dtype=np.int32)
@@ -1450,6 +1458,33 @@ def _reconstruct_nerf_batch_kernel(
         out_coords[b, v, 2] = pos[2]
 
 
+def _eval_problem_cost(
+    problem: pycunls.Problem,
+    stream: pycunls.CudaStream,
+    loss: str,
+    loss_scale: float,
+) -> float:
+    """Evaluate exact cuNLS scalar objective cost (matching L2 / HuberLoss / CauchyLoss) without solving."""
+    loss_norm = str(loss).lower()
+    if loss_norm == "l2":
+        return float(pycunls.evaluate(problem, stream=stream).total_cost)
+    ev = pycunls.evaluate(problem, stream=stream, keep_residuals=True)
+    d = max(float(loss_scale), 1.0e-12)
+    d2 = d * d
+    total = 0.0
+    for b in ev.batches:
+        r = np.asarray(b.residuals, dtype=np.float64).ravel()
+        r = r[np.isfinite(r)]
+        s = r * r
+        if loss_norm == "huber":
+            total += float(np.sum(np.where(s <= d2, s, 2.0 * d * np.abs(r) - d2)))
+        elif loss_norm == "cauchy":
+            total += float(np.sum(d2 * np.log1p(s / d2)))
+        else:
+            total += float(np.sum(s))
+    return total
+
+
 def solve_torsion_batch(
     instance: MDGPInstance,
     init_coords: np.ndarray,
@@ -1512,6 +1547,23 @@ def solve_torsion_batch(
             "sb_wp": wp.array(instance.sin_bond, dtype=wp.float64),
         }
         stream = pycunls.CudaStream()
+        multi_subspace = len(subspaces) > 1
+        if multi_subspace:
+            eval_prob_init, _, _, _, _ = build_torsion_problem(
+                instance,
+                angles_deg_batch=angles_deg_batch,
+                branch_signs_batch=branch_signs_batch,
+                var_subset=None,
+                max_seq_sep=max_seq_sep,
+                nonpred_weight=nonpred_weight,
+                vdw_weight=vdw_weight,
+                loss=loss,
+                loss_scale=loss_scale,
+                shared_static_wp=shared_static,
+                device=device,
+            )
+            wp.synchronize_stream(wp.get_stream(device))
+            first_initial_cost = _eval_problem_cost(eval_prob_init, stream, loss, loss_scale)
 
         for w_idx, sub in enumerate(subspaces):
             problem, delta_wp, _, mid_var_rad, refs = build_torsion_problem(
@@ -1536,7 +1588,7 @@ def solve_torsion_batch(
                 np.degrees(mid_var_rad + delta_opt), refs["lo_var_deg"], refs["hi_var_deg"]
             )
 
-            if w_idx == 0:
+            if not multi_subspace and w_idx == 0:
                 first_initial_cost = float(summary.initial_cost)
             last_final_cost = float(summary.final_cost)
             total_iters += int(summary.inner_iterations)
@@ -1544,6 +1596,24 @@ def solve_torsion_batch(
             last_status = str(summary.status)
             last_msg = str(summary.message)
             last_edges = int(refs["active_edges"])
+
+        if multi_subspace and len(subspaces[-1]) < total_var:
+            eval_prob_final, _, _, _, refs_full = build_torsion_problem(
+                instance,
+                angles_deg_batch=angles_deg_batch,
+                branch_signs_batch=branch_signs_batch,
+                var_subset=None,
+                max_seq_sep=max_seq_sep,
+                nonpred_weight=nonpred_weight,
+                vdw_weight=vdw_weight,
+                loss=loss,
+                loss_scale=loss_scale,
+                shared_static_wp=shared_static,
+                device=device,
+            )
+            wp.synchronize_stream(wp.get_stream(device))
+            last_final_cost = _eval_problem_cost(eval_prob_final, stream, loss, loss_scale)
+            last_edges = int(refs_full["active_edges"])
 
         # Single batched GPU float64 NeRF reconstruction (plus active-coupling pass for large chains)
         ang_rad_wp = wp.array(np.radians(angles_deg_batch), dtype=wp.float64)

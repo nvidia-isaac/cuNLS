@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 OFFICIAL_TOL_MDE = 1.0e-3
+STRICT_TOL_MDE = 1.0e-4
 OFFICIAL_TOL_LDE = 1.0e-2
 DEFAULT_TOL_EXACT = 1.0e-12
 DEFAULT_TOL_PLANAR_DEG = 20.0
@@ -605,8 +606,9 @@ def evaluate_conformation(coords: np.ndarray, instance: MDGPInstance) -> dict[st
         and max_torsion_excess <= 1.0e-4
         and max_bond_err <= 1.0e-4
     )
-    official_pass = (mde <= OFFICIAL_TOL_MDE) or (lde <= OFFICIAL_TOL_LDE)
+    official_pass = stereochemical_valid and (mde <= OFFICIAL_TOL_MDE)
     joint_pass = (mde <= OFFICIAL_TOL_MDE) and (lde <= OFFICIAL_TOL_LDE)
+    strict_pass = stereochemical_valid and (mde <= STRICT_TOL_MDE) and (lde <= OFFICIAL_TOL_LDE)
 
     # Pure kinematic rigid-subgraph floor in the current discrete sign chart
     rigid_floor_mde = 0.0
@@ -633,7 +635,7 @@ def evaluate_conformation(coords: np.ndarray, instance: MDGPInstance) -> dict[st
         "max_torsion_excess_deg": max_torsion_excess,
         "max_bond_error_angstrom": max_bond_err,
         "stereochemical_valid": bool(stereochemical_valid),
-        "strict_pass": bool(joint_pass and stereochemical_valid),
+        "strict_pass": bool(strict_pass),
         "rigid_chart_mde_floor": rigid_floor_mde,
         "rigid_chart_lde_floor": rigid_floor_lde,
         "violated_rigid_edges": violated_rigid_edges,

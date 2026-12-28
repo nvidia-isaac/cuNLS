@@ -94,8 +94,8 @@ instance specifies:
 
 For any candidate conformation $X \in \mathbb{R}^{N \times 3}$ with pairwise Euclidean distances
 $d_{uv}(X) = \lVert x_u - x_v \rVert_2$, `cunls_mdgp/kinematics.py` evaluates stereochemistry
-alongside the two standard `MDGP.jl` metrics — **Mean Distance Error (`MDE`, dimensionless relative
-error)** and **Largest Distance Error (`LDE`, worst single-edge violation in Å)**:
+alongside the two standard dimensionless `MDGP.jl` relative-error metrics — **Mean Distance Error
+(`MDE`)** and **Largest Distance Error (`LDE`)**:
 
 <!-- markdownlint-disable MD013 -->
 $$
@@ -103,7 +103,7 @@ $$
 $$
 
 $$
-\mathrm{LDE}(X) = \max_{(u,v) \in \mathcal{E}} \max\bigl(l_{uv} - d_{uv}(X), \thinspace \mathbf{1}[u_{uv} \lt \infty]\thinspace (d_{uv}(X) - u_{uv}), \thinspace 0\bigr).
+\mathrm{LDE}(X) = \max_{(u,v) \in \mathcal{E}} \left[ \frac{\max(l_{uv} - d_{uv}(X), \thinspace 0)}{l_{uv}} + \mathbf{1}[u_{uv} \lt \infty]\thinspace \frac{\max(d_{uv}(X) - u_{uv}, \thinspace 0)}{u_{uv}} \right].
 $$
 <!-- markdownlint-enable MD013 -->
 
@@ -113,7 +113,7 @@ Every episode is graded against two explicit-submission gates, both requiring an
 | Evaluation Gate | Criterion | Physical Meaning |
 | --- | --- | --- |
 | **Official `MDGP.jl` Pass** (`official_pass`) | Valid stereochemistry and $\mathrm{MDE} \le 10^{-3}$ | Matches the Secchin et al. ([Table 1](https://arxiv.org/html/2510.19970#S4.T1)) feasibility criterion |
-| **Strict High-Precision Pass** (`strict_pass`) | Valid stereochemistry, $\mathrm{MDE} \le 10^{-4}$, and $\mathrm{LDE} \le 10^{-2}$ Å | Every covalent, VdW, and long-range NOE restraint satisfied within $0.01$ Å |
+| **Strict High-Precision Pass** (`strict_pass`) | Valid stereochemistry, $\mathrm{MDE} \le 10^{-4}$, and $\mathrm{LDE} \le 10^{-2}$ | Worst-case relative violation $\le 1\%$ across every covalent, VdW, and long-range NOE restraint |
 
 > **Zero threshold leakage:** Neither `official_pass`, `strict_pass`, nor the numerical cutoffs
 > $10^{-3}$, $10^{-4}$, or $10^{-2}$ are ever exposed to the agent prompt, observation tools, or
@@ -311,15 +311,16 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 </p>
 
 > **Figure 2 — 30-Protein Benchmark Comparison.** **(a)** Official ($\mathrm{MDE} \le 10^{-3}$),
-> overall Strict ($\mathrm{MDE} \le 10^{-4}$ and $\mathrm{LDE} \le 10^{-2}$ Å), and
+> overall Strict ($\mathrm{MDE} \le 10^{-4}$ and $\mathrm{LDE} \le 10^{-2}$), and
 > 6-Paper-Unsolved Official pass rates across all 30
 > [MDGP benchmark](https://arxiv.org/html/2510.19970#S4.T1) proteins. **(b)** Log-scale Largest
-> Distance Error (`LDE`, Å) across all 30 proteins ordered by atom count ($N = 87 \to 1{,}347$),
+> Distance Error (`LDE`, relative) across all 30 proteins ordered by atom count ($N = 87 \to 1{,}347$),
 > showing `cuNLS`, `Nemotron 3.5 Super VL`, and `Nemotron Cascade 3 LoRA` reducing worst-case
 > restraint violations by 3–5 orders of magnitude below `MDGP.jl` Algorithm 3 across the first
 > 25 proteins (`87–1,002` atoms) and solving all 6 paper-unsolved large cases officially.
 
-| Method / Agent Workflow | Regime | Valid Submissions | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$ Å) | Paper-Unsolved Official (`6` cases) | Paper-Unsolved Strict (`6` cases) | Median `LDE` (Å) |
+<!-- markdownlint-disable-next-line MD013 -->
+| Method / Agent Workflow | Regime | Valid Submissions | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$) | Paper-Unsolved Official (`6` cases) | Paper-Unsolved Strict (`6` cases) | Median `LDE` |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | ---: |
 | `MDjeep` *(Branch-and-Prune)* | CPU (`7,200 s` cap; 11 timeouts) | 19/30 (63.3%) | 19/30 (63.3%) | 3/30 (10.0%) | 0/6 (0.0%) | 0/6 (0.0%) | $2.49 \times 10^{-2}$ |
 | `MDGP.jl` Algorithm 3 *(Julia SPG, 50 starts)* | CPU constructive multi-start | **30/30 (100%)** | 24/30 (80.0%) | 1/30 (3.3%) | 0/6 (0.0%) | 0/6 (0.0%) | $3.77 \times 10^{-2}$ |
@@ -329,11 +330,11 @@ zero-shot `Nemotron Cascade 3`, and `Nemotron Cascade 3 LoRA` (trained solely on
 | `Nemotron Cascade 3 LoRA` | `cuNLS` harness (30B-A3B + LoRA, avg `8.1` turns) | **30/30 (100%)** | **30/30 (100%)** | 26/30 (86.7%) | **6/6 (100%)** | 2/6 (33.3%) | $7.25 \times 10^{-6}$ |
 
 > **\*Footnote:** Across single-sweep and two-sweep coupled NeRF configurations, pure `cuNLS`
-> reaches strict $\mathrm{LDE} \le 10^{-2}$ Å on **5 of the 6** paper-unsolved proteins (`2VB5`,
-> `1A66`, `1JCU`, `1EZA`, and 1,347-atom `1AH2` at $\mathrm{LDE} = 3.25 \times 10^{-3}$ Å), while
+> reaches strict $\mathrm{LDE} \le 10^{-2}$ on **5 of the 6** paper-unsolved proteins (`2VB5`,
+> `1A66`, `1JCU`, `1EZA`, and 1,347-atom `1AH2` at $\mathrm{LDE} = 3.25 \times 10^{-3}$), while
 > `Nemotron 3.5 Super VL` solves `5/6` strictly including `1AP8`
-> ($\mathrm{LDE} = 4.84 \times 10^{-3}$ Å), and `Nemotron Cascade 3 LoRA` solves all **`25/25`
-> proteins up to `1,002` atoms (`1BC9`)** plus `2VB5` and `1,297`-atom `1EZA` (`LDE = 9.03e-6` Å)
+> ($\mathrm{LDE} = 4.84 \times 10^{-3}$), and `Nemotron Cascade 3 LoRA` solves all **`25/25`
+> proteins up to `1,002` atoms (`1BC9`)** plus `2VB5` and `1,297`-atom `1EZA` (`LDE = 9.03e-6`)
 > strictly (`30/30` officially).
 
 ### 4.2 Per-Protein Breakdown on the 6 Paper-Unsolved Large Proteins (502–1,347 Atoms)
@@ -367,7 +368,7 @@ across sparse NMR, dense all-pairs van der Waals (`0/16` strict zero-shot), and 
    $\binom{N}{2}$ steric cages instead of staged sequence-separation continuation followed by
    coupled box-bounded NeRF refinement (`0/16` strict zero-shot on All-Pairs VdW).
 3. **Accepting loose official candidates without Stage B polish:** Submitting candidates with
-   $\mathrm{LDE} \sim 2\text{-}30 \times 10^{-2}$ Å instead of inspecting top restraint violations
+   $\mathrm{LDE} \sim 2\text{-}30 \times 10^{-2}$ instead of inspecting top restraint violations
    and running targeted coupled NeRF torsion/chirality recovery.
 
 To eliminate all three failure modes, `cunls_mdgp/synthetic.py` and `cunls_mdgp/sft.py` provide a
@@ -467,6 +468,8 @@ for _turn in range(16):
     messages.append(entry)
 
     for tc in msg.tool_calls or []:
+        if harness.done:
+            break
         args = json.loads(tc.function.arguments or "{}")
         result = harness.execute(tc.function.name, args)
         messages.append(
@@ -595,9 +598,10 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
 > `5/16 = 31.2%`, and 12-hour CPU `iABP`/`iTBP` at `0/16`). **(b)** On 8 unseen large RCSB NMR
 > proteins (`537–1,107` atoms), `Nemotron Cascade 3 LoRA` lifts solve rates from `75.0% → 100.0%`
 > official and `37.5% → 62.5%` strict (`42%` fewer turns than zero-shot, including 1,107-atom
-> `2M8P` to $\mathrm{LDE} = 7.66 \times 10^{-6}$ Å in 6 turns).
+> `2M8P` to $\mathrm{LDE} = 7.66 \times 10^{-6}$ in 6 turns).
 
-| Blind Out-of-Distribution Benchmark | Method / Workflow | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | High-Precision ($\mathrm{MDE} \le 10^{-4}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$ Å) | Median `MDE` | Median `LDE` (Å) |
+<!-- markdownlint-disable-next-line MD013 -->
+| Blind Out-of-Distribution Benchmark | Method / Workflow | Official Pass ($\mathrm{MDE} \le 10^{-3}$) | High-Precision ($\mathrm{MDE} \le 10^{-4}$) | Strict Pass ($\mathrm{LDE} \le 10^{-2}$) | Median `MDE` | Median `LDE` |
 | --- | --- | :---: | :---: | :---: | ---: | ---: |
 | **Blind #1: 16 All-Pairs VdW PDBs** *(arXiv:2508.09143, up to 20,301 edges)* | `iABP` *(Published 12h CPU)* | 14/16 (87.5%) | 14/16 (87.5%) | 0/16 (0.0%) | `4.19e-5` | `1.13e-1` |
 | | `iTBP` *(Published 12h CPU)* | **16/16 (100%)** | **16/16 (100%)** | 0/16 (0.0%) | `4.54e-5` | `1.07e-1` |
@@ -621,23 +625,23 @@ prompt edits) on two independent blind out-of-distribution (OOD) benchmarks:
   <img src="assets/cascade3_mdgp_trajectory_case_studies.png" alt="Recorded Tool-Step LDE Trajectories on 1BC9 and 1E8L_HC1" width="100%">
 </p>
 
-> **Figure 5 — Recorded Tool-Step Trajectories.** Best-candidate `LDE` (Å, log scale) across issued
-> tool calls on two large NMR proteins. **(a) `1BC9`** ($N = 1{,}002$, $M = 4{,}674$, `MDGP.jl`):
-> Zero-shot `Nemotron Cascade 3` spends 18 turns bouncing between Cartesian and torsion stages
-> without untangling the 1,002-atom backbone, stalling at $\mathrm{LDE} = 2.75 \times 10^{-2}$ Å
-> (and submitting $2.29 \times 10^{-1}$ Å, Fail strict). `Nemotron Cascade 3 LoRA` runs medium-range
+> **Figure 5 — Recorded Tool-Step Trajectories.** Best-candidate `LDE` (relative, log scale) across
+> issued tool calls on two large NMR proteins. **(a) `1BC9`** ($N = 1{,}002$, $M = 4{,}674$,
+> `MDGP.jl`): Zero-shot `Nemotron Cascade 3` spends 18 turns bouncing between Cartesian and torsion
+> stages without untangling the 1,002-atom backbone, stalling at $\mathrm{LDE} = 2.75 \times 10^{-2}$
+> (and submitting $2.29 \times 10^{-1}$, Fail strict). `Nemotron Cascade 3 LoRA` runs medium-range
 > Cartesian continuation (`max_seq_sep=5`, Step 3) followed by coupled Stage B NeRF torsion
-> refinement (`Step 4`), dropping `LDE` to **`9.88e-6` Å (`MDE = 3.20e-8`, Strict Pass)** in just
+> refinement (`Step 4`), dropping `LDE` to **`9.88e-6` (`MDE = 3.20e-8`, Strict Pass)** in just
 > **7 turns** (`2.6×` fewer turns than zero-shot), matching `Nemotron 3.5 Super VL`. **(b)
 > `1E8L_HC1`** ($N = 647$, $M = 3{,}121$, Blind RCSB NMR OOD #2): Zero-shot `Nemotron Cascade 3`
-> stalls across 18 turns at $\mathrm{LDE} = 1.60 \times 10^{-1}$ Å (`3.26e-1` Å submitted, Fail
+> stalls across 18 turns at $\mathrm{LDE} = 1.60 \times 10^{-1}$ (`3.26e-1` submitted, Fail
 > official & strict). `Nemotron Cascade 3 LoRA` executes a 3-stage Cartesian homotopy (`Steps 4–6`),
-> submits $\mathrm{LDE} = 1.17 \times 10^{-1}$ Å at `Step 10`, diagnoses the remaining residual
+> submits $\mathrm{LDE} = 1.17 \times 10^{-1}$ at `Step 10`, diagnoses the remaining residual
 > violation, and **self-corrects via Stage B coupled torsion refinement at `Step 11`** down to
-> **`9.12e-6` Å (`MDE = 2.30e-8`, Strict Pass)** — `48×` tighter than `Nemotron 3.5 Super VL`
-> ($4.35 \times 10^{-4}$ Å). Similarly, on dense All-Pairs VdW `1O53`, `Nemotron Cascade 3 LoRA`
-> reaches $\mathrm{LDE} = 1.57 \times 10^{-5}$ Å in 7 turns (`2,900×` tighter than
-> `Nemotron 3.5 Super VL`'s $4.57 \times 10^{-2}$ Å).
+> **`9.12e-6` (`MDE = 2.30e-8`, Strict Pass)** — `48×` tighter than `Nemotron 3.5 Super VL`
+> ($4.35 \times 10^{-4}$). Similarly, on dense All-Pairs VdW `1O53`, `Nemotron Cascade 3 LoRA`
+> reaches $\mathrm{LDE} = 1.57 \times 10^{-5}$ in 7 turns (`2,900×` tighter than
+> `Nemotron 3.5 Super VL`'s $4.57 \times 10^{-2}$).
 
 ### 6.2 Continuous-vs.-Combinatorial Boundary (`ddgpHCorder9`) and Future Directions
 

@@ -604,11 +604,19 @@ class MDGPHarness:
             return {"candidates": rows, "total_saved_candidates": len(self.candidates)}
 
         if name == "submit_conformation":
+            if self.done:
+                return {
+                    "rejected": True,
+                    "done": True,
+                    "remaining_submissions": max(0, self.max_submissions - len(self.submissions)),
+                    "error": "Episode is already closed; earlier final submission is preserved.",
+                }
             if len(self.submissions) >= self.max_submissions:
                 self.done = True
                 return {
                     "rejected": True,
                     "done": True,
+                    "remaining_submissions": 0,
                     "error": f"Submission budget ({self.max_submissions}) exhausted.",
                 }
             cid = str(args["candidate_id"])
@@ -634,7 +642,15 @@ class MDGPHarness:
             if ev["strict_pass"] or len(self.submissions) >= self.max_submissions:
                 self.done = True
             return {
-                **sub_record,
+                "submission_index": sub_record["submission_index"],
+                "candidate_id": sub_record["candidate_id"],
+                "stage": sub_record["stage"],
+                "mde": sub_record["mde"],
+                "lde": sub_record["lde"],
+                "stereochemical_valid": sub_record["stereochemical_valid"],
+                "chirality_flips": sub_record["chirality_flips"],
+                "max_bond_error_angstrom": sub_record["max_bond_error_angstrom"],
+                "max_torsion_excess_deg": sub_record["max_torsion_excess_deg"],
                 "remaining_submissions": self.max_submissions - len(self.submissions),
                 "done": self.done,
             }
