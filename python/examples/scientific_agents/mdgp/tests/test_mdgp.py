@@ -104,11 +104,11 @@ def test_harness_strict_submission_contract_and_no_leakage():
 
 def test_endpoint_security_validation():
     _validate_endpoint_security("http://127.0.0.1:8000/v1", "token-local")
-    _validate_endpoint_security("https://inference-api.nvidia.com/v1", "nvapi-secret")
+    _validate_endpoint_security("https://api.example.com/v1", "sk-test-secret")
     with pytest.raises(ValueError):
         _validate_endpoint_security("http://example.com/v1", "token-local")
     with pytest.raises(ValueError):
-        _validate_endpoint_security("http://127.0.0.1:8000/v1", "nvapi-real-secret")
+        _validate_endpoint_security("http://127.0.0.1:8000/v1", "sk-real-secret")
 
 
 def test_end_to_end_fixed_workflow_solves_synthetic_protein():
@@ -178,5 +178,52 @@ def test_sample_sft_trajectories_schema_and_device_resolver():
             assert r["messages"][a_idx].get("tool_calls")
     assert has_dagger, "Expected at least one DAGGER recovery trajectory in sample JSONL"
     assert _resolve_training_devices(["cuda:0"]) == ["cuda:0"]
+
+
+def test_bundled_sft_shards_and_synthetic_protein_export(tmp_path):
+    """Verify <5 MB SFT shards, synthetic_proteins round-trip, and filter_sft_episode."""
+    import json
+    from pathlib import Path
+    from cunls_mdgp import evaluate_conformation, filter_sft_episode, load_mdgp_instance, save_mdgp_instance
+    from cunls_mdgp.sft import ALL_FORBIDDEN_EVAL_PDB_IDS
+
+    data_root = Path(__file__).resolve().parent.parent / "data"
+    sft_dir = data_root / "sft_dataset"
+    train_shards = sorted(sft_dir.glob("train_part*.jsonl"))
+    val_file = sft_dir / "val.jsonl"
+    assert len(train_shards) == 3 and val_file.is_file()
+
+    total_train = 0
+    for sf in train_shards + [val_file]:
+        assert sf.stat().st_size < 5 * 1024 * 1024, f"{sf.name} exceeds 5 MiB!"
+        rows = [json.loads(l) for l in sf.read_text(encoding="utf-8").splitlines() if l.strip()]
+        for r in rows:
+            assert r["instance"] not in ALL_FORBIDDEN_EVAL_PDB_IDS
+            assert r["strict_pass"] is True
+        if sf != val_file:
+            total_train += len(rows)
+    assert total_train == 397
+
+    # Round-trip save_mdgp_instance -> load_mdgp_instance + bundled synthetic_proteins check
+    inst, coords_gt = make_synthetic_mdgp_instance(n_residues=10, seed=77, all_pairs_vdw=True)
+    saved_dir = save_mdgp_instance(inst, tmp_path)
+    reloaded = load_mdgp_instance(saved_dir)
+    assert evaluate_conformation(coords_gt, reloaded)["strict_pass"] is True
+    for sub in sorted((data_root / "synthetic_proteins").iterdir()):
+        if sub.is_dir():
+            loaded_ex = load_mdgp_instance(sub)
+            assert loaded_ex.n_atoms >= 90
+
+    # filter_sft_episode rejects benchmark PDBs
+    with pytest.raises(ValueError, match="forbidden"):
+        filter_sft_episode(
+            instance_name="1EZA",
+            n_atoms=1297,
+            n_residues=259,
+            outcome={"strict_pass": True, "mde": 0.0, "lde": 0.0},
+            raw_messages=[],
+            tool_schemas=[],
+        )
+
 
 

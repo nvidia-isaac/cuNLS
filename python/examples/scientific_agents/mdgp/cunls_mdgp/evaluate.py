@@ -4,18 +4,18 @@
 """Command-line evaluation runner for the cuNLS-MDGP scientific agent harness.
 
 Connects any OpenAI-compatible chat-completions server (such as a local vLLM server hosting
-``nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8`` or a LoRA-adapted Nemotron Nano checkpoint) to
-the in-process ``pycunls`` GPU molecular distance geometry harness, and also provides a
-deterministic ``--mode fixed-workflow`` non-LLM ablation.
+``nvidia/Nemotron-Labs-Cascade-3-30B-A3B`` or its LoRA-adapted checkpoint) to the in-process
+``pycunls`` GPU molecular distance geometry harness, and also provides a deterministic
+``--mode fixed-workflow`` non-LLM ablation.
 
-Example (local Nemotron Nano agent on all 30 MDGP.jl instances)::
+Example (local Nemotron Cascade 3 agent on all 30 MDGP.jl instances)::
 
     python -m cunls_mdgp.evaluate \\
         --dataset-root /path/to/MDGP_multistart/dataset \\
         --base-url http://127.0.0.1:8000/v1 \\
-        --model nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 \\
+        --model nemotron-cascade-3 \\
         --api-key token-local \\
-        --output ./outputs/mdgp_nano_eval
+        --output ./outputs/mdgp_cascade3_eval
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ def _validate_endpoint_security(base_url: str, api_key: str) -> None:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(
             "evaluate: embedded userinfo credentials in base_url are not allowed. "
-            "Fix: pass credentials via --api-key or OPENAI_API_KEY / NVIDIA_API_KEY."
+            "Fix: pass credentials via --api-key or OPENAI_API_KEY."
         )
     key_norm = (api_key or "").strip().lower()
     if scheme == "https":
@@ -201,6 +201,7 @@ def run_llm_episode(
     max_turns: int = 18,
     max_tokens_per_turn: int = 2048,
     temperature: float = 0.2,
+    top_p: Optional[float] = None,
     enable_thinking: Optional[bool] = None,
     audit_path: Optional[Path] = None,
     transcript_path: Optional[Path] = None,
@@ -246,6 +247,8 @@ def run_llm_episode(
             "max_tokens": max_tokens_per_turn,
             "temperature": temperature,
         }
+        if top_p is not None:
+            kwargs["top_p"] = float(top_p)
         if extra_body:
             kwargs["extra_body"] = extra_body
 
@@ -261,6 +264,9 @@ def run_llm_episode(
 
         msg = resp.choices[0].message
         assistant_entry: Dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
+        reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+        if isinstance(reasoning, str) and reasoning.strip():
+            assistant_entry["reasoning_content"] = reasoning
         tcalls = msg.tool_calls or []
 
         if tcalls:
@@ -357,7 +363,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Run LLM agent ('llm') or non-LLM fixed homotopy ablation ('fixed-workflow').",
     )
     parser.add_argument("--base-url", type=str, default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--model", type=str, default="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8")
+    parser.add_argument("--model", type=str, default="nemotron-cascade-3")
     parser.add_argument("--api-key", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--instances", nargs="*", default=None, help="Optional PDB ID subset.")
@@ -387,7 +393,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     api_key = (
         args.api_key
         if args.api_key is not None
-        else os.environ.get("OPENAI_API_KEY", os.environ.get("NVIDIA_API_KEY", "token-local"))
+        else os.environ.get("OPENAI_API_KEY", "token-local")
     )
     if args.mode == "llm":
         _validate_endpoint_security(args.base_url, api_key)
