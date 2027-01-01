@@ -568,12 +568,63 @@ TEST(SchurSystemSetupTest, RejectsInvalidPartitions) {
   }
 }
 
-/** The Schur complement has its own reduced solver: sparse_linear_solver_type is not read. */
-TEST(SchurSystemSetupTest, IgnoresSparseLinearSolverType) {
+/** BlockTridiagonal falls back to BlockSparseCholesky on SchurComplement. */
+TEST(SchurSystemSetupTest, BlockTridiagonalFallsBackOnSchur) {
   MinimizerOptions options;
   options.linear_system = LinearSystemType::SchurComplement;
   options.sparse_linear_solver_type = SparseLinearSolverType::BlockTridiagonal;
   EXPECT_NO_THROW(internal::CreateLinearSystem(options));
+}
+
+/** SchurComplement with BlockSparsePCG converges to the same cost as Cholesky. */
+TEST(SchurSystemPcgTest, MatchesCholeskyOnSmallBundle) {
+  CudaStream stream;
+  auto run = [&](SparseLinearSolverType solver_type, const BundleOptions &bundle_opts) {
+    SmallBundle bundle(bundle_opts);
+    Problem &problem = bundle.GetProblem();
+    problem.SetEliminatedStateBatches({bundle.Points()});
+    LevenbergMarquardtMinimizerOptions options;
+    options.base_options.linear_system = LinearSystemType::SchurComplement;
+    options.base_options.sparse_linear_solver_type = solver_type;
+    options.base_options.column_scaling = ColumnScaling::HessianDiagonal;
+    options.base_options.max_num_iterations = 30;
+    options.base_options.sparse_linear_solver_config.block_sparse_pcg_options.max_iterations = 200;
+    options.base_options.sparse_linear_solver_config.block_sparse_pcg_options.relative_tolerance =
+        1e-4f;
+    LevenbergMarquardtMinimizer lm(options);
+    return lm.Minimize(stream.GetStream(), problem);
+  };
+
+  for (const BundleOptions &bundle_opts :
+       std::vector<BundleOptions>{{/*rings=*/1, /*retained_points=*/0},
+                                  {/*rings=*/1, /*retained_points=*/20},
+                                  {/*rings=*/2, /*retained_points=*/0}}) {
+    const MinimizerSummary chol = run(SparseLinearSolverType::BlockSparseCholesky, bundle_opts);
+    const MinimizerSummary pcg = run(SparseLinearSolverType::BlockSparsePCG, bundle_opts);
+    ASSERT_TRUE(chol.Converged());
+    ASSERT_TRUE(pcg.Converged()) << pcg.message;
+    EXPECT_LT(pcg.final_cost, 1e-2f * pcg.initial_cost);
+    EXPECT_NEAR(pcg.final_cost, chol.final_cost, std::max(1e-2f, 5e-2f * chol.final_cost));
+  }
+}
+
+/** GaussNewtonMinimizer also works with SchurComplement + BlockSparsePCG. */
+TEST(SchurSystemPcgTest, GaussNewtonWithBlockSparsePCG) {
+  CudaStream stream;
+  SmallBundle bundle;
+  Problem &problem = bundle.GetProblem();
+  problem.SetEliminatedStateBatches({bundle.Points()});
+  MinimizerOptions options;
+  options.linear_system = LinearSystemType::SchurComplement;
+  options.sparse_linear_solver_type = SparseLinearSolverType::BlockSparsePCG;
+  options.column_scaling = ColumnScaling::HessianDiagonal;
+  options.max_num_iterations = 20;
+  options.sparse_linear_solver_config.block_sparse_pcg_options.max_iterations = 200;
+  options.sparse_linear_solver_config.block_sparse_pcg_options.relative_tolerance = 1e-4f;
+  GaussNewtonMinimizer gn(options);
+  const MinimizerSummary summary = gn.Minimize(stream.GetStream(), problem);
+  ASSERT_TRUE(summary.Converged()) << summary.message;
+  EXPECT_LT(summary.final_cost, 1e-2f * summary.initial_cost);
 }
 
 }  // namespace

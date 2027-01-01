@@ -331,17 +331,17 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
   switch (options.linear_system) {
     case LinearSystemType::Assembled:
       return std::make_unique<NormalEquations>(create_solver(options.sparse_linear_solver_type));
-    case LinearSystemType::SchurComplement:
-      // The reduced system has a sparse block pattern (dense covisibility
-      // blocks, banded for visual-inertial chains) and must be solved exactly.
-      if (options.sparse_linear_solver_type != SparseLinearSolverType::BlockSparseCholesky) {
+    case LinearSystemType::SchurComplement: {
+      SparseLinearSolverType reduced_solver = options.sparse_linear_solver_type;
+      if (reduced_solver == SparseLinearSolverType::BlockTridiagonal) {
         LogWarning(
-            "LinearSystemType::SchurComplement solves the reduced system with "
-            "BlockSparseCholesky; MinimizerOptions::sparse_linear_solver_type is not used");
+            "LinearSystemType::SchurComplement does not support BlockTridiagonal; "
+            "falling back to BlockSparseCholesky");
+        reduced_solver = SparseLinearSolverType::BlockSparseCholesky;
       }
-      return std::make_unique<SchurSystem>(
-          create_solver(SparseLinearSolverType::BlockSparseCholesky),
-          !options.disable_safety_checks);
+      return std::make_unique<SchurSystem>(create_solver(reduced_solver),
+                                           !options.disable_safety_checks);
+    }
   }
   throw std::invalid_argument("MinimizerOptions::linear_system: unknown LinearSystemType");
 }

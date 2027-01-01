@@ -183,17 +183,19 @@ then override individual fields.
   (requires SPD); ``DenseQR`` converts to dense and uses cuSOLVER QR
   factorization (works for any non-singular matrix); ``BlockTridiagonal`` runs a
   block Cholesky of systems that are block tridiagonal in time (trajectories, MPC;
-  needs ``Problem.set_state_stages``). Not used with
-  ``LinearSystemType.SchurComplement``. How to choose: :doc:`../linear_solvers`.
+  needs ``Problem.set_state_stages``). With ``LinearSystemType.SchurComplement``,
+  selects the solver for the reduced Schur system (``BlockTridiagonal`` falls
+  back to ``BlockSparseCholesky``). How to choose: :doc:`../linear_solvers`.
 - **linear_system** (``LinearSystemType``, default ``Assembled``) — how each
   iteration's linear system is formed. ``Assembled`` assembles the full normal
   equations and solves them with ``sparse_linear_solver_type``.
   ``SchurComplement`` eliminates the state batches declared with
   ``Problem.set_eliminated_state_batches`` (the landmarks of a bundle
-  adjustment), factors the reduced system of the other states with
-  ``BlockSparseCholesky`` and recovers the eliminated states: the same step,
-  much cheaper when the eliminated states outnumber the others. See
-  :doc:`../linear_solvers`.
+  adjustment), solves the reduced system of the other states with
+  ``sparse_linear_solver_type`` (``BlockSparseCholesky`` by default;
+  ``BlockSparsePCG`` avoids Cholesky fill-in on large dense covisibility
+  graphs) and recovers the eliminated states: the same step, much cheaper when
+  the eliminated states outnumber the others. See :doc:`../linear_solvers`.
 - **reuse_structure** (``bool``, default ``False``) — the problem's structure
   is unchanged since this minimizer's previous ``minimize`` or ``initialize``
   on it (same batches, connectivity, active and constant counts, partition;
@@ -845,13 +847,14 @@ criterion is applied per subproblem.
   via cuSOLVER QR factorization; works for any non-singular matrix), and
   ``BlockTridiagonal`` (block Cholesky of systems that are block tridiagonal in
   time; needs ``Problem::SetStateStages``).
-  Default: ``BlockSparseCholesky``. Not used with
-  ``LinearSystemType::SchurComplement``. See :doc:`../linear_solvers`.
+  Default: ``BlockSparseCholesky``. With ``LinearSystemType::SchurComplement``,
+  selects the solver for the reduced Schur system (``BlockTridiagonal`` falls
+  back to ``BlockSparseCholesky``). See :doc:`../linear_solvers`.
 - **linear_system** [in]: How each iteration's linear system is formed:
   ``LinearSystemType::Assembled`` (the full normal equations, solved with
   ``sparse_linear_solver_type``) or ``LinearSystemType::SchurComplement`` (the
   states of :cpp:func:`Problem::SetEliminatedStateBatches` eliminated, the
-  reduced system factored with ``BlockSparseCholesky``). Default:
+  reduced system solved with ``sparse_linear_solver_type``). Default:
   ``Assembled``.
 - **sparse_linear_solver_config** [in]: Backend-specific options. For
   ``BlockSparsePCG`` contains :code:`block_sparse_pcg_options`

@@ -285,8 +285,10 @@ struct MinimizerOptions {
    *  - BlockTridiagonal: block-tridiagonal Cholesky for stage-ordered
    *    problems (Problem::SetStateStages).
    *
-   * Not used with LinearSystemType::SchurComplement (always
-   * BlockSparseCholesky).
+   * With LinearSystemType::SchurComplement, selects the solver for the reduced
+   * Schur system S (BlockSparseCholesky by default; BlockSparsePCG avoids
+   * Cholesky fill-in on large dense covisibility graphs; BlockTridiagonal falls
+   * back to BlockSparseCholesky).
    *
    * Default: BlockSparseCholesky.
    */
