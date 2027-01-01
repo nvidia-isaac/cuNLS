@@ -17,9 +17,11 @@ of ``MinimizerOptions`` decide how this system is formed and solved:
   the full system; ``SchurComplement`` eliminates the landmark states of a
   bundle adjustment first and solves a much smaller reduced system.
 - ``sparse_linear_solver_type`` (``SparseLinearSolverType``): the solver of the
-  assembled system. The default, ``BlockSparseCholesky``, is cuNLS's own
-  supernodal sparse Cholesky factorization; the Schur complement always uses
-  it for its reduced system.
+  assembled or reduced Schur system. The default, ``BlockSparseCholesky``, is
+  cuNLS's own supernodal sparse Cholesky factorization; ``BlockSparsePCG`` can
+  also be selected on ``SchurComplement`` to avoid Cholesky fill-in on large
+  dense covisibility graphs (``BlockTridiagonal`` is rejected on
+  ``SchurComplement``).
 
 This page explains what the minimizers build and factor, how to choose, then
 how the two main pieces work.
@@ -85,11 +87,11 @@ Choosing
    * - Bundle adjustment: poses and landmarks, each landmark observed by
        several poses
      - ``SchurComplement``
-     - (not used: ``BlockSparseCholesky``)
+     - ``BlockSparseCholesky`` (default) or ``BlockSparsePCG`` (dense graphs)
    * - Visual-inertial bundle adjustment (keyframe poses, velocities, biases
        and landmarks)
      - ``SchurComplement``
-     - (not used)
+     - ``BlockSparseCholesky`` (default)
    * - Pose graphs, trajectories, SLAM back ends: graphs whose edges are
        mostly local (odometry, loop closures between nearby places)
      - ``Assembled``

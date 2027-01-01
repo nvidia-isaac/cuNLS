@@ -231,10 +231,14 @@ class BlockSparsePCGSolver : public SparseLinearSolver {
    * When @p problem has registered state batches, the block-Jacobi layout is
    * derived from `problem.GetStateBatches()`: each batch contributes one
    * segment with `size = TangentSize()` and `count = NumActiveStates() -
-   * NumConstStates()` (consecutive equal sizes merged). It takes precedence
-   * over @ref BlockSparsePCGOptions::block_layout; a problem without state
-   * batches uses @c block_layout, or the uniform
-   * @ref BlockSparsePCGOptions::block_size when that is empty.
+   * NumConstStates()` (consecutive equal sizes merged). When solving the
+   * reduced system of @ref LinearSystemType::SchurComplement
+   * (`problem.EliminatedStateBatches()` non-empty and its retained dimension
+   * matches @p pattern), eliminated batches are skipped so the preconditioner
+   * matches the retained blocks. It takes precedence over @ref
+   * BlockSparsePCGOptions::block_layout; a problem without state batches uses
+   * @c block_layout, or the uniform @ref BlockSparsePCGOptions::block_size
+   * when that is empty.
    */
   bool Analyze(cudaStream_t stream, const Problem &problem, const SparsityPattern &pattern) final;
 

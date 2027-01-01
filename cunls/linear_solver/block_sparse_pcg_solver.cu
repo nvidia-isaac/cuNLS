@@ -1069,27 +1069,51 @@ bool BlockSparsePCGSolver::Analyze(cudaStream_t stream, const Problem &problem,
 /** @brief Checks sizes and sets up the block layout, segment tables, BA product and scratch. */
 bool BlockSparsePCGSolver::AnalyzeCommon(cudaStream_t stream, const Problem &problem, int n) {
   // The layout follows the problem's state batches (when it has any): each
-  // non-empty batch contributes a segment with `size = TangentSize()` and
-  // `count = NumActiveStates() - NumConstStates()`; consecutive segments of
-  // equal size are merged (typically 1 entry for PGO, 2 for SBA). Re-deriving
-  // on every Analyze lets one solver serve a stream of differently-sized
-  // problems. A problem without state batches (a raw matrix) uses
-  // options_.block_layout or the uniform block_size. options_ is never modified.
-  problem_layout_.clear();
+  // non-empty batch with positive tangent size contributes a segment with
+  // `size = TangentSize()` and `count = NumActiveStates() - NumConstStates()`;
+  // consecutive segments of equal size are merged (typically 1 entry for PGO,
+  // 2 for SBA). When the matrix is the reduced Schur complement
+  // (Problem::EliminatedStateBatches() non-empty and its retained dimension
+  // matches `n`), eliminated batches are skipped so the preconditioner covers
+  // the retained blocks (e.g. 6-DOF poses and 3-DOF retained points).
+  // Re-deriving on every Analyze lets one solver serve a stream of
+  // differently-sized problems. A problem without state batches (a raw matrix)
+  // uses options_.block_layout or the uniform block_size. options_ is never
+  // modified.
+  const auto &eliminated = problem.EliminatedStateBatches();
+  std::vector<std::pair<int, int>> full_layout, retained_layout;
+  long long full_rows = 0, retained_rows = 0;
+  auto append_segment = [](std::vector<std::pair<int, int>> &layout, int count, int t) {
+    if (!layout.empty() && layout.back().second == t) {
+      layout.back().first += count;
+    } else {
+      layout.emplace_back(count, t);
+    }
+  };
   for (const auto *sb : problem.GetStateBatches()) {
     if (sb == nullptr) {
       continue;
     }
-    int t = static_cast<int>(sb->TangentSize());
-    int count = static_cast<int>(sb->NumActiveStates() - sb->NumConstStates());
-    if (count == 0) {
+    const int t = static_cast<int>(sb->TangentSize());
+    const int count = static_cast<int>(sb->NumActiveStates() - sb->NumConstStates());
+    if (t == 0 || count == 0) {
       continue;
     }
-    if (!problem_layout_.empty() && problem_layout_.back().second == t) {
-      problem_layout_.back().first += count;
-    } else {
-      problem_layout_.emplace_back(count, t);
+    const long long seg_rows = static_cast<long long>(count) * t;
+    full_rows += seg_rows;
+    append_segment(full_layout, count, t);
+    if (!eliminated.empty() &&
+        std::find(eliminated.begin(), eliminated.end(), sb) == eliminated.end()) {
+      retained_rows += seg_rows;
+      append_segment(retained_layout, count, t);
     }
+  }
+  if (full_rows == n) {
+    problem_layout_ = std::move(full_layout);
+  } else if (!eliminated.empty() && retained_rows == n) {
+    problem_layout_ = std::move(retained_layout);
+  } else {
+    problem_layout_.clear();
   }
   if (!BuildSegmentTables(n)) {
     return false;

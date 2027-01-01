@@ -41,8 +41,9 @@ enum class LinearSystemType {
   /**
    * Eliminate the state batches of Problem::SetEliminatedStateBatches (the
    * landmarks of a bundle adjustment) with a Schur complement, solve the
-   * reduced system of the remaining states with BlockSparseCholeskySolver
-   * (sparse_linear_solver_type is not used), and recover the eliminated
+   * reduced system of the remaining states with
+   * MinimizerOptions::sparse_linear_solver_type (BlockSparseCholesky by
+   * default; BlockTridiagonal is unsupported), and recover the eliminated
    * states per landmark.
    */
   SchurComplement,

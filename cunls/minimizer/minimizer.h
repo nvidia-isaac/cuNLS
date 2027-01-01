@@ -285,8 +285,12 @@ struct MinimizerOptions {
    *  - BlockTridiagonal: block-tridiagonal Cholesky for stage-ordered
    *    problems (Problem::SetStateStages).
    *
-   * Not used with LinearSystemType::SchurComplement (always
-   * BlockSparseCholesky).
+   * With LinearSystemType::SchurComplement, selects the solver for the reduced
+   * Schur system S (BlockSparseCholesky by default; BlockSparsePCG avoids
+   * Cholesky fill-in on large dense covisibility graphs; BlockTridiagonal is
+   * rejected). Note that BlockSparsePCG uses whole-batch dot products and
+   * host-polled convergence checks, so it is not graph-capturable and does not
+   * isolate non-finite subproblems in partitioned solves.
    *
    * Default: BlockSparseCholesky.
    */
@@ -541,7 +545,7 @@ bool StreamIsCapturing(cudaStream_t stream);
  * @return Whether the stream is being captured (the call passed the checks).
  */
 bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
-                  bool safety_checks, bool set_up);
+                  bool safety_checks, bool set_up, bool solver_capturable = true);
 
 /**
  * @brief The problem Minimizer::Initialize() set up last (null while none is, or
@@ -592,12 +596,12 @@ void SetUpStructure(cudaStream_t stream, const Problem &problem, const Minimizer
 
 /**
  * @brief The linear system MinimizerOptions::linear_system selects: the
- * assembled normal equations with the solver of
- * MinimizerOptions::sparse_linear_solver_type, or the Schur complement with
- * BlockSparseCholesky (sparse_linear_solver_type ignored, with a warning when
- * set to another solver).
+ * assembled normal equations or the Schur complement, each solved with the
+ * backend of MinimizerOptions::sparse_linear_solver_type (BlockTridiagonal is
+ * rejected on SchurComplement).
  *
- * @throws std::invalid_argument for an unknown LinearSystemType.
+ * @throws std::invalid_argument for an unknown LinearSystemType or an
+ *         unsupported linear_system / sparse_linear_solver_type combination.
  */
 std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options);
 

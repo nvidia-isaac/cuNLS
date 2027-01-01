@@ -650,8 +650,10 @@ MinimizerSummary AugmentedLagrangianMinimizer::Minimize(cudaStream_t stream, Pro
   // the structure of an earlier call. Checked before any work, so the capture
   // stays valid.
   const MinimizerOptions &base = options_.base_options;
-  if (internal::CheckCapture(stream, "AugmentedLagrangianMinimizer::Minimize", base.real_time,
-                             !base.disable_safety_checks, reuse) &&
+  if (internal::CheckCapture(
+          stream, "AugmentedLagrangianMinimizer::Minimize", base.real_time,
+          !base.disable_safety_checks, reuse,
+          base.sparse_linear_solver_type != SparseLinearSolverType::BlockSparsePCG) &&
       !constraints.empty()) {
     const std::string msg =
         "AugmentedLagrangianMinimizer::Minimize: the stream is being captured into a CUDA "

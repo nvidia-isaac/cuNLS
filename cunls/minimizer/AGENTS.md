@@ -142,7 +142,9 @@ User guides: `docs/sphinx/constraints.rst`, `docs/sphinx/ransac.rst`.
   must hold across graph replays live on the device (the QP warm start per subproblem).
 - Failed linear solves stay in their subproblem: a solver whose factorization or solve fails
   returns false but still writes `x`, non-finite only in the entries that depend on the failed
-  pivot (BlockSparseCholesky, BlockTridiagonal per subproblem; dense solvers everywhere). GN
+  pivot (BlockSparseCholesky, BlockTridiagonal per subproblem; dense solvers everywhere;
+  BlockSparsePCG shares whole-batch dot products across partitions and does not isolate
+  non-finite subproblems). GN
   throws on a failed solve; LM rejects the non-finite steps (that subproblem's damping grows);
   the SQP stops the affected QPs (`QpOutcome::kStopped` / `kFailed`).
 - `AugmentedLagrangianMinimizer` owns a private `LevenbergMarquardtMinimizer` built from its

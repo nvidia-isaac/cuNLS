@@ -300,8 +300,8 @@ void bind_types(nb::module_ &m) {
 
   nb::enum_<cunls::SparseLinearSolverType>(
       m, "SparseLinearSolverType",
-      "Solver of the assembled system (MinimizerOptions.sparse_linear_solver_type; not used "
-      "with LinearSystemType.SchurComplement). Default: BlockSparseCholesky.")
+      "Solver of the normal equations or the reduced Schur system "
+      "(MinimizerOptions.sparse_linear_solver_type). Default: BlockSparseCholesky.")
       .value("cuDSS", cunls::SparseLinearSolverType::cuDSS,
              "NVIDIA cuDSS sparse direct solver (optional dependency, loaded at run time).")
       .value("DenseLDLT", cunls::SparseLinearSolverType::DenseLDLT,
@@ -325,9 +325,9 @@ void bind_types(nb::module_ &m) {
              "The full normal equations, solved with sparse_linear_solver_type.")
       .value("SchurComplement", cunls::LinearSystemType::SchurComplement,
              "Eliminate the state batches of Problem.set_eliminated_state_batches (the "
-             "landmarks of a bundle adjustment) and solve the reduced system with the "
-             "built-in supernodal Cholesky (BlockSparseCholesky; sparse_linear_solver_type "
-             "is not used).");
+             "landmarks of a bundle adjustment) and solve the reduced system with "
+             "sparse_linear_solver_type (BlockSparseCholesky by default; BlockTridiagonal "
+             "is unsupported).");
 
   nb::enum_<cunls::ColumnScaling>(
       m, "ColumnScaling",

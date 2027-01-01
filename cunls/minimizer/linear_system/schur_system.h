@@ -81,9 +81,10 @@ struct ColumnRange {
  *     S_pq = C^R_pq - Σ_i V_pi V_qiᵀ,           g_p = b_r,p - Σ_i V_pi h_i.
  *
  * S (upper block triangle, variable block sizes) is expanded to the full
- * scalar CSR and solved with BlockSparseCholeskySolver (CreateLinearSystem;
- * S is sparse, and banded for visual-inertial chains, so a dense
- * factorization does not scale and an iterative one is not exact enough).
+ * scalar CSR and solved with the configured reduced solver
+ * (CreateLinearSystem; BlockSparseCholesky by default for exact steps on
+ * sparse / banded graphs, or BlockSparsePCG on large dense covisibility graphs
+ * where Cholesky fill-in dominates).
  *
  * Requirements (checked in Initialize()): every factor touches at most one
  * free landmark; landmarks have tangent size 1 to 3; the retained states that

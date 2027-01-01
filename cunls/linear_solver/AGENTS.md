@@ -32,8 +32,8 @@ Factory: `sparse_linear_solver.h` (`SparseLinearSolverType`, `CreateSparseLinear
 - `BlockTridiagonalSolver`: Riccati recursion for systems block tridiagonal in time (needs
   `Problem::SetStateStages`; stage blocks <= 32); one warp per subproblem, cp.async prefetch;
   graph-capturable unless safety checks read back the singular-pivot count.
-- `BlockSparseCholeskySolver` (`block_sparse_cholesky_{solver,analysis}.h`): the default and the
-  Schur complement's solver. `Analyze`: supervariables and their graph on the GPU,
+- `BlockSparseCholeskySolver` (`block_sparse_cholesky_{solver,analysis}.h`): the default solver
+  for both assembled normal equations and the Schur complement. `Analyze`: supervariables and their graph on the GPU,
   minimum-degree or nested-dissection ordering by a cost model (`AnalyzeCholesky`, host),
   supernodes amalgamated and cut into panels of <= 64 columns, level schedule, assembly and
   update maps. Every policy of the numeric phase (warps or CTAs, warp width, which panels have

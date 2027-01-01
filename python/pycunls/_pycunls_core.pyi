@@ -70,7 +70,7 @@ def set_log_verbosity(verbosity: Verbosity) -> None:
 
 class SparseLinearSolverType(enum.Enum):
     """
-    Solver of the assembled system (MinimizerOptions.sparse_linear_solver_type; not used with LinearSystemType.SchurComplement). Default: BlockSparseCholesky.
+    Solver of the normal equations or the reduced Schur system (MinimizerOptions.sparse_linear_solver_type). Default: BlockSparseCholesky.
     """
 
     cuDSS = 0
@@ -112,7 +112,7 @@ class LinearSystemType(enum.Enum):
 
     SchurComplement = 1
     """
-    Eliminate the state batches of Problem.set_eliminated_state_batches (the landmarks of a bundle adjustment) and solve the reduced system with the built-in supernodal Cholesky (BlockSparseCholesky; sparse_linear_solver_type is not used).
+    Eliminate the state batches of Problem.set_eliminated_state_batches (the landmarks of a bundle adjustment) and solve the reduced system with sparse_linear_solver_type (BlockSparseCholesky by default; BlockTridiagonal is unsupported).
     """
 
 class ColumnScaling(enum.Enum):
