@@ -329,9 +329,10 @@ void bind_types(nb::module_ &m) {
              "built-in supernodal Cholesky (BlockSparseCholesky; sparse_linear_solver_type "
              "is not used).")
       .value("ImplicitSchur", cunls::LinearSystemType::ImplicitSchur,
-             "Matrix-free Schur complement solved by block-Jacobi PCG (tuned via "
-             "BlockSparsePCGOptions): eliminates landmarks without assembling off-diagonal "
-             "blocks of S or its covisibility graph, keeping memory O(observations + states).");
+             "Matrix-free Schur complement solved by block-Jacobi PCG without assembling "
+             "off-diagonal blocks of S or its covisibility graph, keeping memory "
+             "O(observations + states). Uses host-polled convergence checks (not CUDA "
+             "graph-capturable) and whole-batch reductions.");
 
   nb::enum_<cunls::ColumnScaling>(
       m, "ColumnScaling",

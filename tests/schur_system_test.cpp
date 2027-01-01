@@ -40,6 +40,8 @@
 #include "cunls/factor/between/se3_between_factor_batch.h"
 #include "cunls/factor/between/vector_between_factor_batch.h"
 #include "cunls/factor/reprojection_factor_batch.h"
+#include "cunls/factor/sized_factor_batch.h"
+#include "cunls/minimizer/linear_system/schur_system.h"
 #include "cunls/minimizer/minimizer.h"
 #include "cunls/minimizer/problem/problem.h"
 #include "cunls/minimizer/problem_partition.h"
@@ -577,14 +579,15 @@ TEST(SchurSystemSetupTest, IgnoresSparseLinearSolverType) {
 }
 
 /** Matrix-free ImplicitSchur step matches explicit SchurComplement under column scaling,
- * damping, active-bound masks, and heterogeneous retained blocks. */
+ * damping, properly masked RHS (both retained and eliminated coordinates), and heterogeneous
+ * retained blocks. */
 TEST(ImplicitSchurTest, StepMatchesExplicitSchur) {
   CudaStream stream;
   SmallBundle bundle({/*rings=*/1, /*retained_points=*/15});
   Problem &problem = bundle.GetProblem();
   problem.SetEliminatedStateBatches({bundle.Points()});
 
-  auto solve_one = [&](LinearSystemType type) {
+  auto solve_one = [&](LinearSystemType type, size_t *elim_col_out) {
     BuiltSystem built(stream.GetStream(), problem, type, ColumnScaling::HessianDiagonal);
     if (type == LinearSystemType::ImplicitSchur) {
       MinimizerOptions opts = built.options;
@@ -598,23 +601,239 @@ TEST(ImplicitSchurTest, StepMatchesExplicitSchur) {
       built.system.step.resize(built.system.rhs.size());
     }
     const size_t n = built.system.rhs.size();
+    // Poses (66 cols), then eliminated landmarks (897 cols), then retained points (45 cols).
+    const size_t elim_col = 66;
+    *elim_col_out = elim_col;
     std::vector<float> h_damp(n, 0.25f), h_mask(n, 1.f);
-    h_mask[0] = 0.f;
-    h_mask[n - 1] = 0.f;
-    dvector<float> d_damp(h_damp), d_mask(h_mask);
+    h_mask[0] = 0.f;         // held retained pose coordinate
+    h_mask[elim_col] = 0.f;  // held eliminated landmark coordinate
+    h_mask[n - 1] = 0.f;     // held retained point coordinate
+    std::vector<float> h_rhs = ToHost(built.system.rhs);
+    for (size_t i = 0; i < n; ++i) {
+      h_rhs[i] *= h_mask[i];
+    }
+    dvector<float> d_damp(h_damp), d_mask(h_mask), d_rhs(h_rhs);
     built.system.modifications.damping = &d_damp;
     built.system.modifications.mask = &d_mask;
     EXPECT_TRUE(
         built.system.linear_system->Factorize(stream.GetStream(), built.system.modifications));
-    EXPECT_TRUE(built.system.linear_system->Solve(stream.GetStream(), built.system.rhs,
-                                                  built.system.step));
+    EXPECT_TRUE(built.system.linear_system->Solve(stream.GetStream(), d_rhs, built.system.step));
     THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
     return ToHost(built.system.step);
   };
 
-  const std::vector<float> step_exp = solve_one(LinearSystemType::SchurComplement);
-  const std::vector<float> step_imp = solve_one(LinearSystemType::ImplicitSchur);
+  size_t elim_col = 0;
+  const std::vector<float> step_exp = solve_one(LinearSystemType::SchurComplement, &elim_col);
+  const std::vector<float> step_imp = solve_one(LinearSystemType::ImplicitSchur, &elim_col);
+  EXPECT_EQ(step_imp[0], 0.f);
+  EXPECT_EQ(step_imp[elim_col], 0.f);
+  EXPECT_EQ(step_imp.back(), 0.f);
   EXPECT_LT(RelativeError(step_imp, step_exp), 1e-3);
+}
+
+/** Direct MultiplyReduced matches explicit Schur S*x on random vectors and rejects aliasing. */
+TEST(ImplicitSchurTest, DirectMultiplyReducedMatchesExplicit) {
+  CudaStream stream;
+  SmallBundle bundle({/*rings=*/1, /*retained_points=*/15});
+  Problem &problem = bundle.GetProblem();
+  problem.SetEliminatedStateBatches({bundle.Points()});
+
+  auto run_sys = [&](LinearSystemType type, const dvector<float> &x_in,
+                     std::vector<float> *y_out) {
+    BuiltSystem built(stream.GetStream(), problem, type, ColumnScaling::HessianDiagonal);
+    const size_t n = built.system.rhs.size();
+    std::vector<float> h_damp(n, 0.1f), h_mask(n, 1.f);
+    h_mask[0] = 0.f;
+    h_mask[66] = 0.f;
+    std::vector<float> h_rhs = ToHost(built.system.rhs);
+    for (size_t i = 0; i < n; ++i) h_rhs[i] *= h_mask[i];
+    dvector<float> d_damp(h_damp), d_mask(h_mask), d_rhs(h_rhs);
+    built.system.modifications.damping = &d_damp;
+    built.system.modifications.mask = &d_mask;
+    ASSERT_TRUE(
+        built.system.linear_system->Factorize(stream.GetStream(), built.system.modifications));
+    ASSERT_TRUE(built.system.linear_system->Solve(stream.GetStream(), d_rhs, built.system.step));
+    auto *schur = dynamic_cast<SchurSystem *>(built.system.linear_system.get());
+    ASSERT_NE(schur, nullptr);
+    dvector<float> y_dev;
+    schur->MultiplyReduced(stream.GetStream(), x_in, y_dev);
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    *y_out = ToHost(y_dev);
+    if (type == LinearSystemType::ImplicitSchur) {
+      EXPECT_THROW(schur->MultiplyReduced(stream.GetStream(), y_dev, y_dev), std::invalid_argument);
+    }
+  };
+
+  std::mt19937 rng(123);
+  std::uniform_real_distribution<float> dist(-1.f, 1.f);
+  std::vector<float> hx(111);  // 66 pose cols + 45 retained point cols
+  for (float &v : hx) v = dist(rng);
+  dvector<float> dx(hx);
+  std::vector<float> y_exp, y_imp;
+  run_sys(LinearSystemType::SchurComplement, dx, &y_exp);
+  run_sys(LinearSystemType::ImplicitSchur, dx, &y_imp);
+  EXPECT_LT(RelativeError(y_imp, y_exp), 1e-5);
+}
+
+/** Rejects invalid ImplicitSchur options and CUDA graph capture before enqueueing GPU work. */
+TEST(ImplicitSchurTest, RejectsInvalidOptionsAndCapturedCall) {
+  {
+    MinimizerOptions opts;
+    opts.linear_system = LinearSystemType::ImplicitSchur;
+    opts.sparse_linear_solver_config.block_sparse_pcg_options.deterministic_mode = true;
+    EXPECT_THROW(internal::CreateLinearSystem(opts), std::invalid_argument);
+  }
+  {
+    MinimizerOptions opts;
+    opts.linear_system = LinearSystemType::ImplicitSchur;
+    opts.sparse_linear_solver_config.block_sparse_pcg_options.pivot_floor = 0.f;
+    EXPECT_THROW(internal::CreateLinearSystem(opts), std::invalid_argument);
+  }
+  {
+    MinimizerOptions opts;
+    opts.linear_system = LinearSystemType::ImplicitSchur;
+    opts.sparse_linear_solver_config.block_sparse_pcg_options.check_period = 0;
+    EXPECT_THROW(internal::CreateLinearSystem(opts), std::invalid_argument);
+  }
+  // CUDA graph capture must throw before any GPU work.
+  CudaStream stream;
+  SmallBundle bundle;
+  Problem &problem = bundle.GetProblem();
+  problem.SetEliminatedStateBatches({bundle.Points()});
+  LevenbergMarquardtMinimizerOptions options;
+  options.base_options.linear_system = LinearSystemType::ImplicitSchur;
+  options.base_options.real_time = true;
+  options.base_options.reuse_structure = true;
+  options.base_options.disable_safety_checks = true;
+  options.base_options.max_num_iterations = 2;
+  LevenbergMarquardtMinimizer lm(options);
+  lm.Initialize(stream.GetStream(), problem);
+
+  THROW_ON_CUDA_ERROR(cudaStreamBeginCapture(stream.GetStream(), cudaStreamCaptureModeThreadLocal));
+  EXPECT_THROW(lm.Minimize(stream.GetStream(), problem), std::invalid_argument);
+  cudaGraph_t graph = nullptr;
+  EXPECT_EQ(cudaStreamEndCapture(stream.GetStream(), &graph), cudaSuccess);
+  if (graph != nullptr) {
+    cudaGraphDestroy(graph);
+  }
+}
+
+/** Non-finite RHS returns false and poisons step with NaN so LM rejects the step;
+ * large finite RHS (||b|| ~ 1e20, overflowing float32 norm^2) still solves cleanly in double. */
+TEST(ImplicitSchurTest, HandlesOverflowingNormAndFailureNanContract) {
+  CudaStream stream;
+  SmallBundle bundle;
+  Problem &problem = bundle.GetProblem();
+  problem.SetEliminatedStateBatches({bundle.Points()});
+  BuiltSystem built(stream.GetStream(), problem, LinearSystemType::ImplicitSchur,
+                    ColumnScaling::None);
+  ASSERT_TRUE(
+      built.system.linear_system->Factorize(stream.GetStream(), built.system.modifications));
+
+  // Case 1: Large finite RHS whose float32 squared norm would overflow to Inf.
+  std::vector<float> h_rhs = ToHost(built.system.rhs);
+  const float scale = 1e19f;
+  for (float &v : h_rhs) v = (v >= 0.f ? scale : -scale);
+  dvector<float> d_big_rhs(h_rhs);
+  EXPECT_TRUE(built.system.linear_system->Solve(stream.GetStream(), d_big_rhs, built.system.step));
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+  const std::vector<float> big_step = ToHost(built.system.step);
+  EXPECT_TRUE(std::all_of(big_step.begin(), big_step.end(),
+                          [](float v) { return std::isfinite(v); }));
+
+  // Case 2: Non-finite RHS must return false AND write NaN into step (not finite zeros).
+  h_rhs[0] = std::numeric_limits<float>::quiet_NaN();
+  dvector<float> d_nan_rhs(h_rhs);
+  EXPECT_FALSE(built.system.linear_system->Solve(stream.GetStream(), d_nan_rhs, built.system.step));
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+  const std::vector<float> nan_step = ToHost(built.system.step);
+  EXPECT_TRUE(std::any_of(nan_step.begin(), nan_step.end(),
+                          [](float v) { return !std::isfinite(v); }));
+}
+
+/** Eliminates FP32 large-minus-large diagonal cancellation (r1 = 8192*(x+e), r2 = x-1). */
+TEST(ImplicitSchurTest, AvoidsLargeMinusLargeDiagonalCancellation) {
+  CudaStream stream;
+  // 1 retained 6-DOF state (VectorStateBatch<6>) and 1 eliminated 1-DOF state (VectorStateBatch<1>).
+  dvector<float> x_vals(std::vector<float>(6, 0.f));
+  dvector<float> e_vals(std::vector<float>(1, 0.f));
+  VectorStateBatch<6> x_batch(x_vals.data(), 1);
+  x_batch.SetNumActiveStates(1);
+  VectorStateBatch<1> e_batch(e_vals.data(), 1);
+  e_batch.SetNumActiveStates(1);
+
+  // Use a tiny local analytic factor: r = 8192 * (x_0 + e_0) and prior r = x - (1, 0, ..., 0).
+  class CouplingBatch : public SizedFactorBatch<1, 6, 1> {
+   public:
+    CouplingBatch() : SizedFactorBatch<1, 6, 1>(1) { SetNumActiveFactors(1); }
+    bool Evaluate(float *residuals, float *jacobians, const float *const *states,
+                  cudaStream_t s, const int *, size_t) const override {
+      float hx[6], he[1];
+      const float *ptrs[2];
+      THROW_ON_CUDA_ERROR(cudaMemcpyAsync(ptrs, states, sizeof(ptrs), cudaMemcpyDeviceToHost, s));
+      THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
+      THROW_ON_CUDA_ERROR(cudaMemcpy(hx, ptrs[0], sizeof(hx), cudaMemcpyDeviceToHost));
+      THROW_ON_CUDA_ERROR(cudaMemcpy(he, ptrs[1], sizeof(he), cudaMemcpyDeviceToHost));
+      if (residuals != nullptr) {
+        const float r = 8192.f * (hx[0] + he[0]);
+        THROW_ON_CUDA_ERROR(cudaMemcpy(residuals, &r, sizeof(r), cudaMemcpyHostToDevice));
+      }
+      if (jacobians != nullptr) {
+        const float J[7] = {8192.f, 0.f, 0.f, 0.f, 0.f, 0.f, 8192.f};
+        THROW_ON_CUDA_ERROR(cudaMemcpy(jacobians, J, sizeof(J), cudaMemcpyHostToDevice));
+      }
+      return true;
+    }
+  };
+  class PriorBatch : public SizedFactorBatch<6, 6> {
+   public:
+    PriorBatch() : SizedFactorBatch<6, 6>(1) { SetNumActiveFactors(1); }
+    bool Evaluate(float *residuals, float *jacobians, const float *const *states,
+                  cudaStream_t s, const int *, size_t) const override {
+      float hx[6];
+      const float *ptr = nullptr;
+      THROW_ON_CUDA_ERROR(cudaMemcpyAsync(&ptr, states, sizeof(ptr), cudaMemcpyDeviceToHost, s));
+      THROW_ON_CUDA_ERROR(cudaStreamSynchronize(s));
+      THROW_ON_CUDA_ERROR(cudaMemcpy(hx, ptr, sizeof(hx), cudaMemcpyDeviceToHost));
+      if (residuals != nullptr) {
+        float r[6] = {hx[0] - 1.f, hx[1], hx[2], hx[3], hx[4], hx[5]};
+        THROW_ON_CUDA_ERROR(cudaMemcpy(residuals, r, sizeof(r), cudaMemcpyHostToDevice));
+      }
+      if (jacobians != nullptr) {
+        float J[36] = {};
+        for (int i = 0; i < 6; ++i) J[i * 6 + i] = 1.f;
+        THROW_ON_CUDA_ERROR(cudaMemcpy(jacobians, J, sizeof(J), cudaMemcpyHostToDevice));
+      }
+      return true;
+    }
+  };
+
+  CouplingBatch coupling;
+  PriorBatch prior;
+  Problem problem;
+  problem.AddStateBatch(&x_batch);
+  problem.AddStateBatch(&e_batch);
+  problem.AddFactorBatch(&coupling, {x_batch.StateDevicePtr(0), e_batch.StateDevicePtr(0)});
+  problem.AddFactorBatch(&prior, {x_batch.StateDevicePtr(0)});
+  problem.SetEliminatedStateBatches({&e_batch});
+
+  BuiltSystem built(stream.GetStream(), problem, LinearSystemType::ImplicitSchur,
+                    ColumnScaling::None);
+  ASSERT_TRUE(
+      built.system.linear_system->Factorize(stream.GetStream(), built.system.modifications));
+  ASSERT_TRUE(built.system.linear_system->Solve(stream.GetStream(), built.system.rhs,
+                                                built.system.step));
+  auto *schur = dynamic_cast<SchurSystem *>(built.system.linear_system.get());
+  ASSERT_NE(schur, nullptr);
+  dvector<float> e0(std::vector<float>{1.f, 0.f, 0.f, 0.f, 0.f, 0.f});
+  dvector<float> Se0;
+  schur->MultiplyReduced(stream.GetStream(), e0, Se0);
+  THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+  const std::vector<float> h_Se0 = ToHost(Se0);
+  const std::vector<float> h_step = ToHost(built.system.step);
+  // Exact Schur diagonal S_00 = (2^26 - 2^26) + 1 = 1, step_0 = 1.
+  EXPECT_NEAR(h_Se0[0], 1.f, 1e-5f);
+  EXPECT_NEAR(h_step[0], 1.f, 1e-4f);
 }
 
 /** ImplicitSchur converges to the same cost as SchurComplement across standard, heterogeneous,

@@ -372,10 +372,14 @@ SequentialQuadraticMinimizer::SequentialQuadraticMinimizer(
            ", expected > 0). Fix: e.g. 25 and 30.");
   }
   if (options.base_options.linear_system != LinearSystemType::Assembled) {
+    const std::string got =
+        options.base_options.linear_system == LinearSystemType::ImplicitSchur
+            ? "ImplicitSchur"
+            : "SchurComplement";
     reject(
-        "base_options.linear_system is not Assembled (got SchurComplement, expected "
-        "Assembled): the interior point adds its row weights to the assembled normal equations. "
-        "Fix: set LinearSystemType::Assembled.");
+        "base_options.linear_system is not Assembled (got " + got +
+        ", expected Assembled): the interior point adds its row weights to the assembled normal "
+        "equations. Fix: set LinearSystemType::Assembled.");
   }
   if (options.base_options.column_scaling != ColumnScaling::None) {
     reject(

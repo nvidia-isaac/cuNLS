@@ -1015,7 +1015,7 @@ __global__ void __launch_bounds__(kThreads)
     // and rejected.
     if (!factored) {
       h[0] = CUDART_NAN_F;
-      *failure = 1;
+      atomicExch(failure, 1);
     }
     // V = W L⁻ᵀ, row by row (L v = w for each row w of W).
     float V[DP][DE];
@@ -1281,51 +1281,112 @@ __global__ void CopyIntoStorageKernel(size_t n, const float *__restrict__ values
 constexpr int kMaxImplicitBlockDim = 16;
 constexpr int kImplicitDotBlocks = 128;
 
-/** Diagonal-only setup: block sizes d_p^2, identity diagonal map, and max block dim. */
+/** Diagonal-only setup: block sizes d_p^2 and identity diagonal map. */
 __global__ void DiagBlockSizesKernel(int num_blocks, const int *block_dim, int *diag_block,
-                                     int *block_sizes, int *max_dim) {
+                                     int *block_sizes) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= num_blocks) return;
   const int d = block_dim[p];
   diag_block[p] = p;
   block_sizes[p] = d * d;
-  atomicMax(max_dim, d);
 }
 
-/** Keeps only diagonal (row == col) C^R items; marks off-diagonal items -1. */
-__global__ void MarkDiagonalRrKernel(int num_rr, const unsigned long long *rr_keys, int block_bits,
-                                     int *rr_block) {
+/** Decodes (state_a, state_b) per C^R item from rr_keys and rr_slots' transposed bit. */
+__global__ void DecodeRrStatePairsKernel(int num_rr, const unsigned long long *rr_keys,
+                                         const int *rr_slots, int block_bits,
+                                         int2 *rr_state_pair) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_rr) return;
   const unsigned long long mask = (1ull << block_bits) - 1ull;
   const int row = static_cast<int>(rr_keys[i] >> block_bits);
   const int col = static_cast<int>(rr_keys[i] & mask);
-  rr_block[i] = (row == col) ? row : -1;
+  const bool transposed = (rr_slots[i] >> 16) != 0;
+  rr_state_pair[i] = transposed ? make_int2(col, row) : make_int2(row, col);
 }
 
-/** Scatters masked, column-scaled retained vector x into full-system vector (eliminated stay 0). */
-__global__ void ScatterMaskedScaledKernel(int num_cols, const int *__restrict__ col_natural,
-                                          Modifiers mod, const float *__restrict__ x,
-                                          float *__restrict__ full_x) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= num_cols) return;
-  const int nat = col_natural[c];
-  full_x[nat] = mod.Mask(nat) * mod.Scale(nat) * x[c];
+/** Keeps only diagonal (state_a == state_b) C^R items; marks off-diagonal items -1. */
+__global__ void MarkDiagonalRrKernel(int num_rr, const int2 *rr_state_pair, int *rr_block) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_rr) return;
+  const int2 ab = rr_state_pair[i];
+  rr_block[i] = (ab.x == ab.y) ? ab.x : -1;
 }
 
-/** Gathers scaled, masked C x from full-system vector and adds diagonal damping (or x if masked). */
-__global__ void GatherScaledDampedKernel(int num_cols, const int *__restrict__ col_natural,
-                                         Modifiers mod, const float *__restrict__ x,
-                                         const float *__restrict__ full_y,
-                                         float *__restrict__ y) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= num_cols) return;
-  const int nat = col_natural[c];
-  const float m = mod.Mask(nat);
-  y[c] = (m == 0.f) ? x[c] : (m * mod.Scale(nat) * full_y[nat] + mod.Damping(nat) * x[c]);
+/** Applies the assembled diagonal blocks S_pp directly: y_p = S_pp x_p (no FP32 cancellation). */
+__global__ void ApplyDiagonalBlocksMatvecKernel(int num_blocks, const int *__restrict__ state_dim,
+                                                const int *__restrict__ state_col,
+                                                const int *__restrict__ state_diagonal,
+                                                const int *__restrict__ value_offsets,
+                                                const float *__restrict__ s_values,
+                                                const float *__restrict__ x,
+                                                float *__restrict__ y) {
+  const int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= num_blocks) return;
+  const int d = state_dim[p];
+  const int c0 = state_col[p];
+  const float *S = s_values + value_offsets[state_diagonal[p]];
+  for (int r = 0; r < d; ++r) {
+    float acc = 0.f;
+    for (int c = 0; c < d; ++c) {
+      const int lo = r < c ? r : c;
+      const int hi = r < c ? c : r;
+      acc += S[lo * d + hi] * x[c0 + c];
+    }
+    y[c0 + r] = acc;
+  }
 }
 
-/** One thread per landmark: t_l = Σ_p V_plᵀ x_p. */
+/** Adds off-diagonal C_pq x_q (state_a != state_b) across all C^R slot pairs. */
+__global__ void OffDiagonalRetainedMatvecKernel(
+    int num_rr, const int *__restrict__ rr_factor, const int *__restrict__ rr_slots,
+    const int2 *__restrict__ rr_state_pair, const BatchGeometry *batches, int num_batches,
+    const int *__restrict__ slot_sizes, const int *__restrict__ slot_offsets,
+    const int *__restrict__ factor_cols, const int *__restrict__ factor_item,
+    const int *__restrict__ state_col, const float *__restrict__ jacobians, Modifiers mod,
+    const float *__restrict__ x, float *y) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_rr) return;
+  const int2 ab = rr_state_pair[i];
+  if (ab.x == ab.y) return;  // Diagonal contribution already in S_pp.
+  const int f = rr_factor[i];
+  const int packed = rr_slots[i];
+  const int a = packed & 0xff, b = (packed >> 8) & 0xff;
+  const BatchGeometry &batch = batches[FindBatch(batches, num_batches, f)];
+  const int local = f - batch.factor_begin;
+  const int item = factor_item[f];
+  const int m = batch.num_residuals, n = batch.tangent_dim;
+  const float *J = jacobians + batch.jacobian_offset + static_cast<long long>(item) * m * n;
+  const int da = slot_sizes[batch.slot_begin + a], db = slot_sizes[batch.slot_begin + b];
+  const int oa = slot_offsets[batch.slot_begin + a], ob = slot_offsets[batch.slot_begin + b];
+  const int *cols = factor_cols + batch.col_offset + local * batch.num_slots;
+  const int nat_a = cols[a], nat_b = cols[b];
+  const int ca = state_col[ab.x], cb = state_col[ab.y];
+  for (int row = 0; row < m; ++row) {
+    float ua = 0.f, ub = 0.f;
+    for (int r = 0; r < da; ++r) {
+      ua += J[row * n + oa + r] * mod.Mask(nat_a + r) * mod.Scale(nat_a + r) * x[ca + r];
+    }
+    for (int c = 0; c < db; ++c) {
+      ub += J[row * n + ob + c] * mod.Mask(nat_b + c) * mod.Scale(nat_b + c) * x[cb + c];
+    }
+    if (ub != 0.f) {
+      for (int r = 0; r < da; ++r) {
+        const float w = mod.Mask(nat_a + r) * mod.Scale(nat_a + r);
+        const float val = w * J[row * n + oa + r] * ub;
+        if (val != 0.f) atomicAdd(y + ca + r, val);
+      }
+    }
+    if (ua != 0.f) {
+      for (int c = 0; c < db; ++c) {
+        const float w = mod.Mask(nat_b + c) * mod.Scale(nat_b + c);
+        const float val = w * J[row * n + ob + c] * ua;
+        if (val != 0.f) atomicAdd(y + cb + c, val);
+      }
+    }
+  }
+}
+
+/** One thread per landmark: t_l = Σ_q V_qlᵀ x_q. */
 template <int DE, int DP>
 __global__ void ImplicitSchurVtKernel(int num_landmarks,
                                       const int *__restrict__ landmark_pair_offsets,
@@ -1356,15 +1417,17 @@ __global__ void ImplicitSchurVtKernel(int num_landmarks,
   for (int j = 0; j < DE; ++j) landmark_t[static_cast<long long>(l) * DE + j] = t[j];
 }
 
-/** Pose-major pass over pairs: y_p -= Σ_l V_pl t_l with warp-segmented reduction. */
+/** Pose-major pass over pairs: y_p -= Σ_l V_pl (t_l - V_plᵀ x_p) (off-diagonal only; self-term
+ * already lives in diagonal block S_pp). */
 template <int DE, int DP>
 __global__ void __launch_bounds__(kThreads)
-    ImplicitSchurSubtractVKernel(int num_pairs, const int *__restrict__ pm_pair,
-                                 const int *__restrict__ pair_landmark,
-                                 const int *__restrict__ pair_block,
-                                 const int *__restrict__ block_col,
-                                 const float *__restrict__ pair_v,
-                                 const float *__restrict__ landmark_t, float *y) {
+    ImplicitSchurSubtractOffDiagVKernel(int num_pairs, const int *__restrict__ pm_pair,
+                                        const int *__restrict__ pair_landmark,
+                                        const int *__restrict__ pair_block,
+                                        const int *__restrict__ block_col,
+                                        const float *__restrict__ pair_v,
+                                        const float *__restrict__ landmark_t,
+                                        const float *__restrict__ x, float *y) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   const int lane = threadIdx.x & 31;
   float acc[DP];
@@ -1375,16 +1438,23 @@ __global__ void __launch_bounds__(kThreads)
     const int pair = pm_pair[t];
     p = pair_block[pair];
     const int l = pair_landmark[pair];
+    const int c0 = block_col[p];
     float tl[DE];
 #pragma unroll
     for (int j = 0; j < DE; ++j) tl[j] = landmark_t[static_cast<long long>(l) * DE + j];
+    float V[DP][DE];
 #pragma unroll
     for (int r = 0; r < DP; ++r) {
-      float vr[DE];
-      VRow<DE>::Load(pair_v + (static_cast<long long>(t) * DP + r) * VRow<DE>::kFloats, vr);
+      VRow<DE>::Load(pair_v + (static_cast<long long>(t) * DP + r) * VRow<DE>::kFloats, V[r]);
+      const float xr = x[c0 + r];
+#pragma unroll
+      for (int j = 0; j < DE; ++j) tl[j] -= V[r][j] * xr;
+    }
+#pragma unroll
+    for (int r = 0; r < DP; ++r) {
       float s = 0.f;
 #pragma unroll
-      for (int j = 0; j < DE; ++j) s += vr[j] * tl[j];
+      for (int j = 0; j < DE; ++j) s += V[r][j] * tl[j];
       acc[r] = s;
     }
   }
@@ -1400,7 +1470,9 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
-/** One thread per retained state: symmetric LDLT of its diagonal block S_pp (upper triangle). */
+/** One thread per retained state: SPD LDLT of diagonal block S_pp (upper triangle). Non-positive
+ * pivots are clamped to +pivot_floor so M is guaranteed SPD for PCG; non-finite blocks fall back
+ * to the identity preconditioner (the residual itself catches non-finite values). */
 template <int MaxD>
 __global__ void FactorDiagonalBlocksKernel(int num_blocks, const int *__restrict__ state_dim,
                                            const int *__restrict__ value_offsets,
@@ -1411,12 +1483,21 @@ __global__ void FactorDiagonalBlocksKernel(int num_blocks, const int *__restrict
   const int d = state_dim[p];
   const int off = value_offsets[p];
   float A[MaxD * MaxD];
+  bool all_finite = true;
   for (int r = 0; r < d; ++r) {
     for (int c = 0; c < d; ++c) {
       const int lo = r < c ? r : c;
       const int hi = r < c ? c : r;
-      A[r * d + c] = s_values[off + lo * d + hi];
+      const float v = s_values[off + lo * d + hi];
+      all_finite = all_finite && isfinite(v);
+      A[r * d + c] = v;
     }
+  }
+  if (!all_finite) {
+    for (int r = 0; r < d; ++r) {
+      for (int c = 0; c < d; ++c) factors[off + r * d + c] = (r == c) ? 1.f : 0.f;
+    }
+    return;
   }
   for (int j = 0; j < d; ++j) {
     float dj = A[j * d + j];
@@ -1424,8 +1505,8 @@ __global__ void FactorDiagonalBlocksKernel(int num_blocks, const int *__restrict
       const float ljk = A[j * d + k];
       dj -= ljk * ljk * A[k * d + k];
     }
-    if (!isfinite(dj) || fabsf(dj) < pivot_floor) {
-      dj = (dj < 0.f) ? -pivot_floor : pivot_floor;
+    if (!isfinite(dj) || dj < pivot_floor) {
+      dj = pivot_floor;
     }
     A[j * d + j] = dj;
     const float inv_dj = 1.f / dj;
@@ -1434,7 +1515,8 @@ __global__ void FactorDiagonalBlocksKernel(int num_blocks, const int *__restrict
       for (int k = 0; k < j; ++k) {
         s -= A[i * d + k] * A[j * d + k] * A[k * d + k];
       }
-      A[i * d + j] = s * inv_dj;
+      const float lij = s * inv_dj;
+      A[i * d + j] = isfinite(lij) ? lij : 0.f;
     }
   }
   for (int i = 0; i < d * d; ++i) factors[off + i] = A[i];
@@ -1469,80 +1551,118 @@ __global__ void ApplyDiagonalBlocksKernel(int num_blocks, const int *__restrict_
   for (int i = 0; i < d; ++i) z[c0 + i] = v[i];
 }
 
-__device__ inline float ImplicitBlockSum(float local) {
+__device__ inline double ImplicitBlockSumDouble(double local) {
   for (int off = 16; off > 0; off >>= 1) local += __shfl_down_sync(kFullMask, local, off);
-  __shared__ float warp_sums[32];
+  __shared__ double warp_sums[32];
   __syncthreads();
   const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
   if (lane == 0) warp_sums[wid] = local;
   __syncthreads();
-  float s = 0.f;
+  double s = 0.0;
   if (wid == 0) {
     const int nw = (blockDim.x + 31) >> 5;
-    s = (lane < nw) ? warp_sums[lane] : 0.f;
+    s = (lane < nw) ? warp_sums[lane] : 0.0;
     for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(kFullMask, s, off);
   }
   return s;
 }
 
-__global__ void ImplicitDotKernel(const float *__restrict__ a, const float *__restrict__ b, int n,
-                                  float *out) {
-  float local = 0.f;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-    local += a[i] * b[i];
+__global__ void ImplicitDotKernel(const float *__restrict__ a, const float *__restrict__ b,
+                                  int64_t n, double *out) {
+  double local = 0.0;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    local += static_cast<double>(a[i]) * static_cast<double>(b[i]);
   }
-  const float s = ImplicitBlockSum(local);
+  const double s = ImplicitBlockSumDouble(local);
   if (threadIdx.x == 0) atomicAdd(out, s);
 }
 
 __global__ void ImplicitDualDotKernel(const float *__restrict__ a, const float *__restrict__ b,
-                                      const float *__restrict__ c, int n, float *out_ab,
-                                      float *out_ac) {
-  float ab = 0.f, ac = 0.f;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-    const float ai = a[i];
-    ab += ai * b[i];
-    ac += ai * c[i];
+                                      const float *__restrict__ c, int64_t n, double *out_ab,
+                                      double *out_ac) {
+  double ab = 0.0, ac = 0.0;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    const double ai = static_cast<double>(a[i]);
+    ab += ai * static_cast<double>(b[i]);
+    ac += ai * static_cast<double>(c[i]);
   }
-  const float sab = ImplicitBlockSum(ab);
-  const float sac = ImplicitBlockSum(ac);
+  const double sab = ImplicitBlockSumDouble(ab);
+  const double sac = ImplicitBlockSumDouble(ac);
   if (threadIdx.x == 0) {
     atomicAdd(out_ab, sab);
     atomicAdd(out_ac, sac);
   }
 }
 
-__global__ void ImplicitPcgUpdateKernel(const float *__restrict__ rz_old_ptr,
-                                        const float *__restrict__ pAp_ptr,
-                                        const float *__restrict__ p, const float *__restrict__ Ap,
-                                        float *__restrict__ x, float *__restrict__ r, int n) {
+__global__ void ImplicitPcgUpdateKernel(const double *__restrict__ rz_old_ptr,
+                                        const double *__restrict__ pAp_ptr,
+                                        const double *__restrict__ r_norm2_ptr, double tol2,
+                                        int *status, const float *__restrict__ p,
+                                        const float *__restrict__ Ap, float *__restrict__ x,
+                                        float *__restrict__ r, int n) {
   __shared__ float alpha;
   if (threadIdx.x == 0) {
-    const float denom = pAp_ptr[0];
-    alpha = (denom > 0.f && isfinite(denom)) ? (rz_old_ptr[0] / denom) : 0.f;
+    const double r2 = r_norm2_ptr[0];
+    const double rz = rz_old_ptr[0];
+    const double denom = pAp_ptr[0];
+    if (status[0] != 0 || status[1] != 0) {
+      alpha = 0.f;
+    } else if (isfinite(r2) && r2 <= tol2) {
+      atomicExch(status + 1, 1);
+      alpha = 0.f;
+    } else if (isfinite(rz) && rz > 0.0 && isfinite(denom) && denom > 0.0) {
+      const double a = rz / denom;
+      if (isfinite(a)) {
+        alpha = static_cast<float>(a);
+      } else {
+        atomicExch(status, 1);
+        alpha = 0.f;
+      }
+    } else {
+      atomicExch(status, 1);
+      alpha = 0.f;
+    }
   }
   __syncthreads();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
+  if (i < n && alpha != 0.f) {
     x[i] += alpha * p[i];
     r[i] -= alpha * Ap[i];
   }
 }
 
-__global__ void ImplicitPcgDirectionKernel(const float *__restrict__ rz_new_ptr,
-                                           const float *__restrict__ rz_old_ptr,
+__global__ void ImplicitPcgDirectionKernel(const double *__restrict__ rz_new_ptr,
+                                           const double *__restrict__ rz_old_ptr,
+                                           const int *__restrict__ status,
                                            const float *__restrict__ z, float *__restrict__ p,
                                            int n) {
   __shared__ float beta;
+  __shared__ bool active;
   if (threadIdx.x == 0) {
-    const float denom = rz_old_ptr[0];
-    beta = (fabsf(denom) > 0.f && isfinite(denom)) ? (rz_new_ptr[0] / denom) : 0.f;
+    active = (status[0] == 0 && status[1] == 0);
+    const double num = rz_new_ptr[0];
+    const double denom = rz_old_ptr[0];
+    if (active && isfinite(num) && num >= 0.0 && isfinite(denom) && denom > 0.0) {
+      const double b = num / denom;
+      beta = isfinite(b) ? static_cast<float>(b) : 0.f;
+    } else {
+      beta = 0.f;
+    }
   }
   __syncthreads();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
+  if (i < n && active) {
     p[i] = z[i] + beta * p[i];
   }
+}
+
+__global__ void FillNanKernel(int n, float *x) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = CUDART_NAN_F;
 }
 
 /**
@@ -1602,7 +1722,20 @@ SchurSystem::SchurSystem(BlockSparsePCGOptions pcg_options, bool check_failures)
   if (pcg_options_.max_iterations < 0) {
     throw std::invalid_argument(
         "SchurSystem::SchurSystem: max_iterations must be non-negative (got " +
-        std::to_string(pcg_options_.max_iterations) + ", expected >= 0).");
+        std::to_string(pcg_options_.max_iterations) +
+        ", expected >= 0). Fix: set a non-negative PCG iteration budget (e.g. 200).");
+  }
+  if (!std::isfinite(pcg_options_.pivot_floor) || pcg_options_.pivot_floor <= 0.f) {
+    throw std::invalid_argument(
+        "SchurSystem::SchurSystem: pivot_floor must be finite and positive (got " +
+        std::to_string(pcg_options_.pivot_floor) +
+        ", expected > 0). Fix: use the default 1e-12f.");
+  }
+  if (pcg_options_.deterministic_mode) {
+    throw std::invalid_argument(
+        "SchurSystem::SchurSystem: LinearSystemType::ImplicitSchur does not support "
+        "deterministic_mode (got true, expected false): the matrix-free operator uses float "
+        "atomics. Fix: set deterministic_mode=false, or use LinearSystemType::SchurComplement.");
   }
 }
 
@@ -1722,6 +1855,10 @@ void SchurSystem::SetUpGeometry(cudaStream_t stream, const Problem &problem,
   std::vector<ColumnRange> ranges;
   int col = 0, landmarks = 0, blocks = 0, reduced_col = 0;
   landmark_dim_ = 0;
+  pcg_.max_state_dim = 0;
+  pcg_.total_diag_floats = 0;
+  const char *mode_name =
+      implicit_ ? "LinearSystemType::ImplicitSchur" : "LinearSystemType::SchurComplement";
   for (const StateBatch *batch : problem.GetStateBatches()) {
     const int num_free = static_cast<int>(batch->NumActiveStates() - batch->NumConstStates());
     const int tangent = static_cast<int>(batch->TangentSize());
@@ -1730,11 +1867,14 @@ void SchurSystem::SetUpGeometry(cudaStream_t stream, const Problem &problem,
         std::find(eliminated.begin(), eliminated.end(), batch) != eliminated.end();
     if (is_eliminated) {
       if (landmark_dim_ != 0 && landmark_dim_ != tangent) {
-        throw std::invalid_argument(
-            "LinearSystemType::SchurComplement: the eliminated state batches have different "
-            "tangent sizes");
+        throw std::invalid_argument(std::string(mode_name) +
+                                    ": the eliminated state batches have different tangent sizes");
       }
       landmark_dim_ = tangent;
+    } else {
+      pcg_.max_state_dim = std::max(pcg_.max_state_dim, tangent);
+      pcg_.total_diag_floats +=
+          static_cast<int64_t>(num_free) * static_cast<int64_t>(tangent) * tangent;
     }
     ranges.push_back({col, col + num_free * tangent, tangent, is_eliminated ? landmarks : blocks,
                       is_eliminated ? 1 : 0});
@@ -1746,12 +1886,29 @@ void SchurSystem::SetUpGeometry(cudaStream_t stream, const Problem &problem,
     }
   }
   if (landmark_dim_ > 3) {
-    throw std::invalid_argument(
-        "LinearSystemType::SchurComplement: eliminated states must have tangent size 1 to 3");
+    throw std::invalid_argument(std::string(mode_name) +
+                                ": eliminated states must have tangent size 1 to 3");
+  }
+  if (implicit_) {
+    if (pcg_.max_state_dim > kMaxImplicitBlockDim) {
+      throw std::invalid_argument(
+          "LinearSystemType::ImplicitSchur: retained state tangent size exceeds block-Jacobi "
+          "preconditioner limit (got " +
+          std::to_string(pcg_.max_state_dim) + ", expected <= " +
+          std::to_string(kMaxImplicitBlockDim) + "). Fix: use LinearSystemType::SchurComplement.");
+    }
+    if (pcg_.total_diag_floats >= INT_MAX) {
+      throw std::invalid_argument(
+          "LinearSystemType::ImplicitSchur: diagonal preconditioner storage exceeds 32-bit "
+          "indexing (got " +
+          std::to_string(pcg_.total_diag_floats) + " floats, expected < 2^31). Fix: reduce the "
+          "number of retained states.");
+    }
   }
 
   scratch.ranges = dvector<ColumnRange>(ranges);
   scratch.block_dim.resize(blocks);
+  pcg_.state_dim.resize(blocks);
   pattern_.state_col.resize(blocks);
   pattern_.state_natural_col.resize(blocks);
   pattern_.landmark_natural_col.resize(landmarks);
@@ -1846,6 +2003,7 @@ void SchurSystem::BuildPairs(cudaStream_t stream, SetupScratch &scratch) {
   dvector<int2> entry_values(E), entry_values_sorted(E);
   pattern_.rr_factor.resize(R);
   pattern_.rr_slots.resize(R);
+  pattern_.rr_state_pair.resize(R);
   dvector<unsigned long long> &rr_keys = scratch.rr_keys;
   rr_keys.resize(R);
   if (F > 0) {
@@ -1855,6 +2013,11 @@ void SchurSystem::BuildPairs(cudaStream_t stream, SetupScratch &scratch) {
         factors_.landmark_slot.data(), entry_offsets.data(), rr_offsets.data(), block_bits,
         entry_keys.data(), entry_values.data(), pattern_.rr_factor.data(), pattern_.rr_slots.data(),
         rr_keys.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
+  if (R > 0) {
+    DecodeRrStatePairsKernel<<<Blocks(R), kThreads, 0, stream>>>(
+        R, rr_keys.data(), pattern_.rr_slots.data(), block_bits, pattern_.rr_state_pair.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
   SortPairs(stream, temp, entry_keys.data(), entry_keys_sorted.data(), entry_values.data(),
@@ -1906,8 +2069,8 @@ void SchurSystem::BuildPairs(cudaStream_t stream, SetupScratch &scratch) {
   }
 
   // Pose-major runs of the retained states, cut into chunks for the
-  // off-diagonal pass.
-  {
+  // off-diagonal pass (explicit mode only).
+  if (!implicit_) {
     dvector<int> pm_row_offsets(NumRetainedStates() + 1);
     THROW_ON_CUDA_ERROR(
         cudaMemsetAsync(pm_row_offsets.data(), 0, (NumRetainedStates() + 1) * sizeof(int), stream));
@@ -1929,6 +2092,8 @@ void SchurSystem::BuildPairs(cudaStream_t stream, SetupScratch &scratch) {
       }
     }
     pairs_.chunks = dvector<int3>(chunks);
+  } else {
+    pairs_.chunks.resize(0);
   }
 }
 
@@ -2182,30 +2347,20 @@ void SchurSystem::BuildDiagonalPattern(cudaStream_t stream, SetupScratch &scratc
   const int NB = NumRetainedStates(), R = scratch.num_rr;
   pattern_.state_diagonal.resize(NB);
   pattern_.value_offsets.resize(NB + 1);
-  dvector<int> block_sizes(NB + 1), max_dim_dev(0, 1);
+  dvector<int> block_sizes(NB + 1);
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(block_sizes.data(), 0, (NB + 1) * sizeof(int), stream));
-  THROW_ON_CUDA_ERROR(cudaMemsetAsync(max_dim_dev.data(), 0, sizeof(int), stream));
   if (NB > 0) {
     DiagBlockSizesKernel<<<Blocks(NB), kThreads, 0, stream>>>(
-        NB, scratch.block_dim.data(), pattern_.state_diagonal.data(), block_sizes.data(),
-        max_dim_dev.data());
+        NB, scratch.block_dim.data(), pattern_.state_diagonal.data(), block_sizes.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
   ExclusiveSum(stream, temp, block_sizes.data(), pattern_.value_offsets.data(), NB + 1);
   scratch.num_s_blocks = NB;
-  scratch.num_values = ReadBack(stream, pattern_.value_offsets.data() + NB);
-  pcg_.max_state_dim = ReadBack(stream, max_dim_dev.data());
-  if (pcg_.max_state_dim > kMaxImplicitBlockDim) {
-    throw std::invalid_argument(
-        "LinearSystemType::ImplicitSchur: retained state tangent size exceeds block-Jacobi "
-        "preconditioner limit (got " +
-        std::to_string(pcg_.max_state_dim) + ", expected <= " +
-        std::to_string(kMaxImplicitBlockDim) + "). Fix: use LinearSystemType::SchurComplement.");
-  }
+  scratch.num_values = static_cast<int>(pcg_.total_diag_floats);
   pattern_.rr_block.resize(R);
   if (R > 0) {
-    MarkDiagonalRrKernel<<<Blocks(R), kThreads, 0, stream>>>(
-        R, scratch.rr_keys.data(), scratch.block_bits, pattern_.rr_block.data());
+    MarkDiagonalRrKernel<<<Blocks(R), kThreads, 0, stream>>>(R, pattern_.rr_state_pair.data(),
+                                                             pattern_.rr_block.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
   pattern_.col_natural.resize(num_retained_cols_);
@@ -2217,16 +2372,11 @@ void SchurSystem::BuildDiagonalPattern(cudaStream_t stream, SetupScratch &scratc
         pattern_.col_diagonal.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
-  pcg_.state_dim.resize(NB);
-  if (NB > 0) {
-    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.state_dim.data(), scratch.block_dim.data(),
-                                        NB * sizeof(int), cudaMemcpyDeviceToDevice, stream));
-  }
 }
 
 /** The per-solve buffers. */
 void SchurSystem::AllocateNumericBuffers(cudaStream_t stream, const SetupScratch &scratch) {
-  const int L = NumLandmarks(), P = NumPairs();
+  const int L = NumLandmarks(), P = NumPairs(), NB = NumRetainedStates();
   const int tri = landmark_dim_ * (landmark_dim_ + 1) / 2;
   hessian_diagonal_.resize(num_cols_);
   landmark_hessian_.resize(static_cast<size_t>(tri) * L);
@@ -2235,6 +2385,10 @@ void SchurSystem::AllocateNumericBuffers(cudaStream_t stream, const SetupScratch
                  (landmark_dim_ == 3 ? 4 : landmark_dim_));
   reduced_rhs_.resize(num_retained_cols_);
   reduced_step_.resize(num_retained_cols_);
+  if (NB > 0) {
+    THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.state_dim.data(), scratch.block_dim.data(),
+                                        NB * sizeof(int), cudaMemcpyDeviceToDevice, stream));
+  }
   if (implicit_) {
     pcg_.precond_factors.resize(scratch.num_values);
     pcg_.r.resize(num_retained_cols_);
@@ -2242,29 +2396,23 @@ void SchurSystem::AllocateNumericBuffers(cudaStream_t stream, const SetupScratch
     pcg_.p.resize(num_retained_cols_);
     pcg_.Ap.resize(num_retained_cols_);
     pcg_.landmark_t.resize(static_cast<size_t>(L) * landmark_dim_);
-    pcg_.full_x.resize(num_cols_);
-    pcg_.full_y.resize(num_cols_);
-    if (num_cols_ > 0) {
-      // Eliminated columns of full_x are never written and stay 0 forever.
-      THROW_ON_CUDA_ERROR(
-          cudaMemsetAsync(pcg_.full_x.data(), 0, num_cols_ * sizeof(float), stream));
-    }
     pcg_.scalars.resize(5);
+    pcg_.status.resize(2);
     pcg_.host_norms.resize(2);
+    pcg_.host_status.resize(2);
   }
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
   if (implicit_) {
     LogMessage(
         "Implicit Schur complement: {} landmarks (dim {}), {} retained states ({} columns, dim {} "
         "with landmarks), {} pairs, diagonal blocks: {} floats (matrix-free)",
-        L, landmark_dim_, NumRetainedStates(), num_retained_cols_, pair_block_dim_, P,
-        scratch.num_values);
+        L, landmark_dim_, NB, num_retained_cols_, pair_block_dim_, P, scratch.num_values);
   } else {
     LogMessage(
         "Schur complement: {} landmarks (dim {}), {} retained states ({} columns, dim {} with "
         "landmarks), {} pairs, {} clique products, S: {} blocks, {} nonzeros",
-        L, landmark_dim_, NumRetainedStates(), num_retained_cols_, pair_block_dim_, P,
-        scratch.num_cliques, scratch.num_s_blocks, scratch.num_nonzeros);
+        L, landmark_dim_, NB, num_retained_cols_, pair_block_dim_, P, scratch.num_cliques,
+        scratch.num_s_blocks, scratch.num_nonzeros);
   }
 }
 
@@ -2368,58 +2516,55 @@ void SchurSystem::FormReducedSystem(cudaStream_t stream, const dvector<float> &r
 
 void SchurSystem::MultiplyReduced(cudaStream_t stream, const dvector<float> &x,
                                   dvector<float> &y) const {
+  if (&x == &y) {
+    throw std::invalid_argument(
+        "SchurSystem::MultiplyReduced: x and y must not alias (got identical vectors, expected "
+        "distinct buffers). Fix: pass a separate output vector for y.");
+  }
   if (static_cast<int>(x.size()) != num_retained_cols_) {
     throw std::invalid_argument(
         "SchurSystem::MultiplyReduced: x size does not match retained columns (got " +
-        std::to_string(x.size()) + ", expected " + std::to_string(num_retained_cols_) + ").");
+        std::to_string(x.size()) + ", expected " + std::to_string(num_retained_cols_) +
+        "). Fix: pass a vector of size num_retained_cols.");
   }
   y.resize(num_retained_cols_);
   if (num_retained_cols_ == 0) {
     return;
   }
+  const int NB = NumRetainedStates();
   const Modifiers mod = ModifiersOf(modifications_);
-  // Ensure work buffers exist even if called on an explicit-mode SchurSystem.
-  if (static_cast<int>(pcg_.full_x.size()) != num_cols_) {
-    pcg_.full_x.resize(num_cols_);
-    pcg_.full_y.resize(num_cols_);
-    if (num_cols_ > 0) {
-      THROW_ON_CUDA_ERROR(
-          cudaMemsetAsync(pcg_.full_x.data(), 0, num_cols_ * sizeof(float), stream));
-    }
-  }
-  if (static_cast<int>(pcg_.landmark_t.size()) != NumLandmarks() * landmark_dim_) {
-    pcg_.landmark_t.resize(static_cast<size_t>(NumLandmarks()) * landmark_dim_);
-  }
 
-  ScatterMaskedScaledKernel<<<Blocks(num_retained_cols_), kThreads, 0, stream>>>(
-      num_retained_cols_, pattern_.col_natural.data(), mod, x.data(), pcg_.full_x.data());
+  // 1. Diagonal blocks: y_p = S_pp x_p directly from the cancellation-free assembled diagonal.
+  ApplyDiagonalBlocksMatvecKernel<<<Blocks(NB), kThreads, 0, stream>>>(
+      NB, pcg_.state_dim.data(), pattern_.state_col.data(), pattern_.state_diagonal.data(),
+      pattern_.value_offsets.data(), s_values_.data(), x.data(), y.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
-  if (num_cols_ > 0) {
-    THROW_ON_CUDA_ERROR(
-        cudaMemsetAsync(pcg_.full_y.data(), 0, num_cols_ * sizeof(float), stream));
-  }
-  if (NumFactors() > 0) {
-    FactorHessianProductKernel<<<Blocks(NumFactors()), kThreads, 0, stream>>>(
-        NumFactors(), factors_.batches.data(), NumBatches(), factors_.slot_sizes.data(),
-        factors_.slot_offsets.data(), factors_.item_cols.data(), jacobians_, pcg_.full_x.data(),
-        pcg_.full_y.data());
+
+  // 2. Off-diagonal C_pq x_q across distinct retained state pairs.
+  const int num_rr = static_cast<int>(pattern_.rr_factor.size());
+  if (num_rr > 0) {
+    OffDiagonalRetainedMatvecKernel<<<Blocks(num_rr), kThreads, 0, stream>>>(
+        num_rr, pattern_.rr_factor.data(), pattern_.rr_slots.data(),
+        pattern_.rr_state_pair.data(), factors_.batches.data(), NumBatches(),
+        factors_.slot_sizes.data(), factors_.slot_offsets.data(), structure_.FactorCols().data(),
+        factors_.item.data(), pattern_.state_col.data(), jacobians_, mod, x.data(), y.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
-  GatherScaledDampedKernel<<<Blocks(num_retained_cols_), kThreads, 0, stream>>>(
-      num_retained_cols_, pattern_.col_natural.data(), mod, x.data(), pcg_.full_y.data(),
-      y.data());
-  THROW_ON_CUDA_ERROR(cudaGetLastError());
 
+  // 3. Off-diagonal Schur terms: y_p -= Σ_l V_pl (t_l - V_plᵀ x_p).
   if (NumPairs() > 0) {
+    if (static_cast<int>(pcg_.landmark_t.size()) != NumLandmarks() * landmark_dim_) {
+      pcg_.landmark_t.resize(static_cast<size_t>(NumLandmarks()) * landmark_dim_);
+    }
     SCHUR_DISPATCH_DIMS(landmark_dim_, pair_block_dim_, {
       ImplicitSchurVtKernel<DE, DP><<<Blocks(NumLandmarks()), kThreads, 0, stream>>>(
           NumLandmarks(), pairs_.landmark_offsets.data(), pairs_.state.data(),
           pairs_.pose_major_position.data(), pattern_.state_col.data(), pair_v_.data(), x.data(),
           pcg_.landmark_t.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
-      ImplicitSchurSubtractVKernel<DE, DP><<<Blocks(NumPairs()), kThreads, 0, stream>>>(
+      ImplicitSchurSubtractOffDiagVKernel<DE, DP><<<Blocks(NumPairs()), kThreads, 0, stream>>>(
           NumPairs(), pairs_.pose_major.data(), pairs_.landmark.data(), pairs_.state.data(),
-          pattern_.state_col.data(), pair_v_.data(), pcg_.landmark_t.data(), y.data());
+          pattern_.state_col.data(), pair_v_.data(), pcg_.landmark_t.data(), x.data(), y.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     });
   }
@@ -2432,12 +2577,14 @@ bool SchurSystem::SolveImplicitPcg(cudaStream_t stream) {
   if (n == 0) {
     return true;
   }
+  auto fail_with_nan = [&]() {
+    FillNanKernel<<<Blocks(n), kThreads, 0, stream>>>(n, reduced_step_.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+    return false;
+  };
   THROW_ON_CUDA_ERROR(cudaMemsetAsync(reduced_step_.data(), 0, n * sizeof(float), stream));
-  if (pcg_options_.max_iterations == 0) {
-    return true;
-  }
 
-  // Factor diagonal blocks S_pp in place for block-Jacobi preconditioning.
+  // Factor diagonal blocks S_pp in place for SPD block-Jacobi preconditioning.
   auto launch_factor = [&]() {
     if (pcg_.max_state_dim <= 9) {
       FactorDiagonalBlocksKernel<9><<<Blocks(NB), kThreads, 0, stream>>>(
@@ -2472,70 +2619,83 @@ bool SchurSystem::SolveImplicitPcg(cudaStream_t stream) {
   THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.p.data(), pcg_.z.data(), n * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream));
 
-  // Scalar slots: 0 = rz_a, 1 = r_norm2, 2 = rz_b, 3 = pAp, 4 = b_norm2.
-  float *d_s = pcg_.scalars.data();
+  // Double scalar slots: 0 = rz_a, 1 = r_norm2, 2 = rz_b, 3 = pAp, 4 = b_norm2.
+  double *d_s = pcg_.scalars.data();
   const int dot_blocks = std::min(kImplicitDotBlocks, static_cast<int>(Blocks(n)));
-  THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s, 0, 5 * sizeof(float), stream));
+  THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s, 0, 5 * sizeof(double), stream));
+  THROW_ON_CUDA_ERROR(cudaMemsetAsync(pcg_.status.data(), 0, 2 * sizeof(int), stream));
   ImplicitDualDotKernel<<<dot_blocks, kThreads, 0, stream>>>(
-      pcg_.r.data(), pcg_.z.data(), pcg_.r.data(), n, d_s + 0, d_s + 4);
+      pcg_.r.data(), pcg_.z.data(), pcg_.r.data(), static_cast<int64_t>(n), d_s + 0, d_s + 4);
   THROW_ON_CUDA_ERROR(cudaGetLastError());
-
-  // Read initial ||b||^2 once so the relative tolerance is known.
+  // Initialize r_norm2 slot with b_norm2 for the first iteration's convergence guard.
   THROW_ON_CUDA_ERROR(
-      cudaMemcpyAsync(pcg_.host_norms.data() + 1, d_s + 4, sizeof(float),
-                      cudaMemcpyDeviceToHost, stream));
+      cudaMemcpyAsync(d_s + 1, d_s + 4, sizeof(double), cudaMemcpyDeviceToDevice, stream));
+
+  THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.host_norms.data() + 1, d_s + 4, sizeof(double),
+                                      cudaMemcpyDeviceToHost, stream));
   THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-  const float b_norm2 = pcg_.host_norms[1];
+  const double b_norm2 = pcg_.host_norms[1];
   if (!std::isfinite(b_norm2)) {
-    return false;
+    return fail_with_nan();
   }
-  const float abs2 = pcg_options_.absolute_tolerance * pcg_options_.absolute_tolerance;
-  const float rel2 = pcg_options_.relative_tolerance * pcg_options_.relative_tolerance;
-  const float tol2 = std::max(abs2, rel2 * b_norm2);
+  const double abs_tol = static_cast<double>(pcg_options_.absolute_tolerance);
+  const double rel_tol = static_cast<double>(pcg_options_.relative_tolerance);
+  const double tol2 = std::max(abs_tol * abs_tol, rel_tol * rel_tol * b_norm2);
   if (b_norm2 <= tol2) {
     return true;
+  }
+  if (pcg_options_.max_iterations == 0) {
+    return fail_with_nan();
   }
 
   int cur_rz = 0;
   for (int iter = 0; iter < pcg_options_.max_iterations; ++iter) {
     const int next_rz = cur_rz == 0 ? 2 : 0;
     MultiplyReduced(stream, pcg_.p, pcg_.Ap);
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s + 3, 0, sizeof(float), stream));
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s + 3, 0, sizeof(double), stream));
     ImplicitDotKernel<<<dot_blocks, kThreads, 0, stream>>>(
-        pcg_.p.data(), pcg_.Ap.data(), n, d_s + 3);
+        pcg_.p.data(), pcg_.Ap.data(), static_cast<int64_t>(n), d_s + 3);
     THROW_ON_CUDA_ERROR(cudaGetLastError());
 
     ImplicitPcgUpdateKernel<<<Blocks(n), kThreads, 0, stream>>>(
-        d_s + cur_rz, d_s + 3, pcg_.p.data(), pcg_.Ap.data(), reduced_step_.data(), pcg_.r.data(),
-        n);
+        d_s + cur_rz, d_s + 3, d_s + 1, tol2, pcg_.status.data(), pcg_.p.data(), pcg_.Ap.data(),
+        reduced_step_.data(), pcg_.r.data(), n);
     THROW_ON_CUDA_ERROR(cudaGetLastError());
 
     launch_apply(pcg_.r, pcg_.z);
 
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s + next_rz, 0, sizeof(float), stream));
-    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s + 1, 0, sizeof(float), stream));
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s + next_rz, 0, sizeof(double), stream));
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(d_s + 1, 0, sizeof(double), stream));
     ImplicitDualDotKernel<<<dot_blocks, kThreads, 0, stream>>>(
-        pcg_.r.data(), pcg_.z.data(), pcg_.r.data(), n, d_s + next_rz, d_s + 1);
+        pcg_.r.data(), pcg_.z.data(), pcg_.r.data(), static_cast<int64_t>(n), d_s + next_rz,
+        d_s + 1);
     THROW_ON_CUDA_ERROR(cudaGetLastError());
 
     const bool check =
         ((iter + 1) % pcg_options_.check_period == 0) || (iter + 1 == pcg_options_.max_iterations);
     if (check) {
-      THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.host_norms.data(), d_s + 1, sizeof(float),
+      THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.host_norms.data(), d_s + 1, sizeof(double),
                                           cudaMemcpyDeviceToHost, stream));
+      THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.host_status.data(), pcg_.status.data(),
+                                          2 * sizeof(int), cudaMemcpyDeviceToHost, stream));
       THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream));
-      const float r_norm2 = pcg_.host_norms[0];
+      const double r_norm2 = pcg_.host_norms[0];
+      const int breakdown = pcg_.host_status[0];
+      const int converged_early = pcg_.host_status[1];
       if (!std::isfinite(r_norm2)) {
-        return false;
+        return fail_with_nan();
       }
-      if (r_norm2 <= tol2) {
+      if (converged_early != 0 || r_norm2 <= tol2) {
         return true;
+      }
+      if (breakdown != 0) {
+        return fail_with_nan();
       }
     }
 
     if (iter + 1 < pcg_options_.max_iterations) {
       ImplicitPcgDirectionKernel<<<Blocks(n), kThreads, 0, stream>>>(
-          d_s + next_rz, d_s + cur_rz, pcg_.z.data(), pcg_.p.data(), n);
+          d_s + next_rz, d_s + cur_rz, pcg_.status.data(), pcg_.z.data(), pcg_.p.data(), n);
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     }
     cur_rz = next_rz;
