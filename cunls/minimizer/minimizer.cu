@@ -342,6 +342,10 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
       return std::make_unique<SchurSystem>(
           create_solver(SparseLinearSolverType::BlockSparseCholesky),
           !options.disable_safety_checks);
+    case LinearSystemType::ImplicitSchur:
+      return std::make_unique<SchurSystem>(
+          options.sparse_linear_solver_config.block_sparse_pcg_options,
+          !options.disable_safety_checks);
   }
   throw std::invalid_argument("MinimizerOptions::linear_system: unknown LinearSystemType");
 }

@@ -327,7 +327,11 @@ void bind_types(nb::module_ &m) {
              "Eliminate the state batches of Problem.set_eliminated_state_batches (the "
              "landmarks of a bundle adjustment) and solve the reduced system with the "
              "built-in supernodal Cholesky (BlockSparseCholesky; sparse_linear_solver_type "
-             "is not used).");
+             "is not used).")
+      .value("ImplicitSchur", cunls::LinearSystemType::ImplicitSchur,
+             "Matrix-free Schur complement solved by block-Jacobi PCG (tuned via "
+             "BlockSparsePCGOptions): eliminates landmarks without assembling off-diagonal "
+             "blocks of S or its covisibility graph, keeping memory O(observations + states).");
 
   nb::enum_<cunls::ColumnScaling>(
       m, "ColumnScaling",

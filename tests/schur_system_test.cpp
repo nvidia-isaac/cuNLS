@@ -576,5 +576,96 @@ TEST(SchurSystemSetupTest, IgnoresSparseLinearSolverType) {
   EXPECT_NO_THROW(internal::CreateLinearSystem(options));
 }
 
+/** Matrix-free ImplicitSchur step matches explicit SchurComplement under column scaling,
+ * damping, active-bound masks, and heterogeneous retained blocks. */
+TEST(ImplicitSchurTest, StepMatchesExplicitSchur) {
+  CudaStream stream;
+  SmallBundle bundle({/*rings=*/1, /*retained_points=*/15});
+  Problem &problem = bundle.GetProblem();
+  problem.SetEliminatedStateBatches({bundle.Points()});
+
+  auto solve_one = [&](LinearSystemType type) {
+    BuiltSystem built(stream.GetStream(), problem, type, ColumnScaling::HessianDiagonal);
+    if (type == LinearSystemType::ImplicitSchur) {
+      MinimizerOptions opts = built.options;
+      opts.sparse_linear_solver_config.block_sparse_pcg_options.max_iterations = 500;
+      opts.sparse_linear_solver_config.block_sparse_pcg_options.relative_tolerance = 1e-6f;
+      built.system.linear_system = internal::CreateLinearSystem(opts);
+      internal::SetUpStructure(stream.GetStream(), problem, opts, built.state_ops, built.system);
+      built.state.Recreate(stream.GetStream(), problem);
+      internal::BuildSystem(stream.GetStream(), problem, built.state, opts, built.system,
+                            built.scratch);
+      built.system.step.resize(built.system.rhs.size());
+    }
+    const size_t n = built.system.rhs.size();
+    std::vector<float> h_damp(n, 0.25f), h_mask(n, 1.f);
+    h_mask[0] = 0.f;
+    h_mask[n - 1] = 0.f;
+    dvector<float> d_damp(h_damp), d_mask(h_mask);
+    built.system.modifications.damping = &d_damp;
+    built.system.modifications.mask = &d_mask;
+    EXPECT_TRUE(
+        built.system.linear_system->Factorize(stream.GetStream(), built.system.modifications));
+    EXPECT_TRUE(built.system.linear_system->Solve(stream.GetStream(), built.system.rhs,
+                                                  built.system.step));
+    THROW_ON_CUDA_ERROR(cudaStreamSynchronize(stream.GetStream()));
+    return ToHost(built.system.step);
+  };
+
+  const std::vector<float> step_exp = solve_one(LinearSystemType::SchurComplement);
+  const std::vector<float> step_imp = solve_one(LinearSystemType::ImplicitSchur);
+  EXPECT_LT(RelativeError(step_imp, step_exp), 1e-3);
+}
+
+/** ImplicitSchur converges to the same cost as SchurComplement across standard, heterogeneous,
+ * and partitioned bundle adjustment problems. */
+TEST(ImplicitSchurTest, MatchesExplicitSchurOnSmallBundle) {
+  CudaStream stream;
+  auto run = [&](LinearSystemType type, const BundleOptions &bundle_opts) {
+    SmallBundle bundle(bundle_opts);
+    Problem &problem = bundle.GetProblem();
+    problem.SetEliminatedStateBatches({bundle.Points()});
+    LevenbergMarquardtMinimizerOptions options;
+    options.base_options.linear_system = type;
+    options.base_options.column_scaling = ColumnScaling::HessianDiagonal;
+    options.base_options.max_num_iterations = 30;
+    options.base_options.sparse_linear_solver_config.block_sparse_pcg_options.max_iterations = 200;
+    options.base_options.sparse_linear_solver_config.block_sparse_pcg_options.relative_tolerance =
+        1e-4f;
+    LevenbergMarquardtMinimizer lm(options);
+    return lm.Minimize(stream.GetStream(), problem);
+  };
+
+  for (const BundleOptions &bundle_opts :
+       std::vector<BundleOptions>{{/*rings=*/1, /*retained_points=*/0},
+                                  {/*rings=*/1, /*retained_points=*/20},
+                                  {/*rings=*/2, /*retained_points=*/0}}) {
+    const MinimizerSummary exp = run(LinearSystemType::SchurComplement, bundle_opts);
+    const MinimizerSummary imp = run(LinearSystemType::ImplicitSchur, bundle_opts);
+    ASSERT_TRUE(exp.Converged());
+    ASSERT_TRUE(imp.Converged()) << imp.message;
+    EXPECT_LT(imp.final_cost, 1e-2f * imp.initial_cost);
+    EXPECT_NEAR(imp.final_cost, exp.final_cost, std::max(1e-2f, 5e-2f * exp.final_cost));
+  }
+}
+
+/** GaussNewtonMinimizer also converges with LinearSystemType::ImplicitSchur. */
+TEST(ImplicitSchurTest, GaussNewtonWithImplicitSchur) {
+  CudaStream stream;
+  SmallBundle bundle;
+  Problem &problem = bundle.GetProblem();
+  problem.SetEliminatedStateBatches({bundle.Points()});
+  MinimizerOptions options;
+  options.linear_system = LinearSystemType::ImplicitSchur;
+  options.column_scaling = ColumnScaling::HessianDiagonal;
+  options.max_num_iterations = 20;
+  options.sparse_linear_solver_config.block_sparse_pcg_options.max_iterations = 200;
+  options.sparse_linear_solver_config.block_sparse_pcg_options.relative_tolerance = 1e-4f;
+  GaussNewtonMinimizer gn(options);
+  const MinimizerSummary summary = gn.Minimize(stream.GetStream(), problem);
+  ASSERT_TRUE(summary.Converged()) << summary.message;
+  EXPECT_LT(summary.final_cost, 1e-2f * summary.initial_cost);
+}
+
 }  // namespace
 }  // namespace cunls
