@@ -184,8 +184,9 @@ then override individual fields.
   factorization (works for any non-singular matrix); ``BlockTridiagonal`` runs a
   block Cholesky of systems that are block tridiagonal in time (trajectories, MPC;
   needs ``Problem.set_state_stages``). With ``LinearSystemType.SchurComplement``,
-  selects the solver for the reduced Schur system (``BlockTridiagonal`` falls
-  back to ``BlockSparseCholesky``). How to choose: :doc:`../linear_solvers`.
+  selects the solver for the reduced Schur system (``BlockTridiagonal`` is
+  rejected). ``BlockSparsePCG`` is not graph-capturable and does not isolate
+  non-finite subproblems in partitioned solves. How to choose: :doc:`../linear_solvers`.
 - **linear_system** (``LinearSystemType``, default ``Assembled``) — how each
   iteration's linear system is formed. ``Assembled`` assembles the full normal
   equations and solves them with ``sparse_linear_solver_type``.
@@ -194,8 +195,10 @@ then override individual fields.
   adjustment), solves the reduced system of the other states with
   ``sparse_linear_solver_type`` (``BlockSparseCholesky`` by default;
   ``BlockSparsePCG`` avoids Cholesky fill-in on large dense covisibility
-  graphs) and recovers the eliminated states: the same step, much cheaper when
-  the eliminated states outnumber the others. See :doc:`../linear_solvers`.
+  graphs) and recovers the eliminated states: much cheaper than the full system
+  when the eliminated states outnumber the others (exact step with direct
+  solvers, tolerance-limited iterative step with ``BlockSparsePCG``). See
+  :doc:`../linear_solvers`.
 - **reuse_structure** (``bool``, default ``False``) — the problem's structure
   is unchanged since this minimizer's previous ``minimize`` or ``initialize``
   on it (same batches, connectivity, active and constant counts, partition;
@@ -695,9 +698,9 @@ Enum used by ``MinimizerOptions.linear_system``:
 - ``LinearSystemType.Assembled`` (default) — the full normal equations,
   solved with ``sparse_linear_solver_type``. Works for every problem.
 - ``LinearSystemType.SchurComplement`` — eliminates the state batches of
-  ``Problem.set_eliminated_state_batches`` with a Schur complement and factors
-  the reduced system with ``BlockSparseCholesky`` (``sparse_linear_solver_type``
-  is not used).
+  ``Problem.set_eliminated_state_batches`` with a Schur complement and solves
+  the reduced system with ``sparse_linear_solver_type`` (``BlockSparseCholesky``
+  by default; ``BlockTridiagonal`` is rejected).
 
 --------------------------------------------------------------------------------
 ``pycunls.SparseLinearSolverType``
@@ -848,8 +851,8 @@ criterion is applied per subproblem.
   ``BlockTridiagonal`` (block Cholesky of systems that are block tridiagonal in
   time; needs ``Problem::SetStateStages``).
   Default: ``BlockSparseCholesky``. With ``LinearSystemType::SchurComplement``,
-  selects the solver for the reduced Schur system (``BlockTridiagonal`` falls
-  back to ``BlockSparseCholesky``). See :doc:`../linear_solvers`.
+  selects the solver for the reduced Schur system (``BlockTridiagonal`` is
+  rejected). See :doc:`../linear_solvers`.
 - **linear_system** [in]: How each iteration's linear system is formed:
   ``LinearSystemType::Assembled`` (the full normal equations, solved with
   ``sparse_linear_solver_type``) or ``LinearSystemType::SchurComplement`` (the

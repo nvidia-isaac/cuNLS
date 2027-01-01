@@ -59,7 +59,7 @@ enum class SparseLinearSolverType {
    * Supernodal sparse Cholesky on the GPU without external dependencies
    * (BlockSparseCholeskySolver): fill-reducing ordering, dense panels of at
    * most 64 columns, level-scheduled kernels. Requires an SPD matrix. The
-   * default backend, and the solver of the reduced system of
+   * default backend, and the default solver of the reduced system of
    * LinearSystemType::SchurComplement.
    */
   BlockSparseCholesky,

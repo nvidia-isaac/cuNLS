@@ -266,7 +266,7 @@ bool StreamIsCapturing(cudaStream_t stream) {
 }
 
 bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
-                  bool safety_checks, bool set_up) {
+                  bool safety_checks, bool set_up, bool solver_capturable) {
   if (!StreamIsCapturing(stream)) {
     return false;
   }
@@ -281,6 +281,11 @@ bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time
           "the solver safety checks read failures back after every solve (got "
           "disable_safety_checks=false, expected true). Fix: set "
           "MinimizerOptions::disable_safety_checks, or solve outside the capture.";
+  } else if (!solver_capturable) {
+    msg = capturing +
+          "the selected linear solver synchronizes per solve (got BlockSparsePCG, expected a "
+          "graph-capturable solver). Fix: select BlockSparseCholesky, BlockTridiagonal, or a "
+          "dense solver for captured calls, or solve outside the capture.";
   } else if (!set_up) {
     msg = capturing +
           "this call sets up the problem's structure, which synchronizes (got a problem that is "
@@ -332,14 +337,14 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
     case LinearSystemType::Assembled:
       return std::make_unique<NormalEquations>(create_solver(options.sparse_linear_solver_type));
     case LinearSystemType::SchurComplement: {
-      SparseLinearSolverType reduced_solver = options.sparse_linear_solver_type;
-      if (reduced_solver == SparseLinearSolverType::BlockTridiagonal) {
-        LogWarning(
-            "LinearSystemType::SchurComplement does not support BlockTridiagonal; "
-            "falling back to BlockSparseCholesky");
-        reduced_solver = SparseLinearSolverType::BlockSparseCholesky;
+      if (options.sparse_linear_solver_type == SparseLinearSolverType::BlockTridiagonal) {
+        throw std::invalid_argument(
+            "MinimizerOptions::linear_system: LinearSystemType::SchurComplement does not support "
+            "BlockTridiagonal (got BlockTridiagonal, expected a general sparse or dense solver). "
+            "Fix: select BlockSparseCholesky or BlockSparsePCG, or use "
+            "LinearSystemType::Assembled.");
       }
-      return std::make_unique<SchurSystem>(create_solver(reduced_solver),
+      return std::make_unique<SchurSystem>(create_solver(options.sparse_linear_solver_type),
                                            !options.disable_safety_checks);
     }
   }
@@ -680,8 +685,9 @@ MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cu
                       StructureSignature(problem) == structure.signature;
   // A call captured into a CUDA graph must not synchronize or allocate. Checked
   // before any work, so the capture stays valid.
-  internal::CheckCapture(stream, caller, inner.fixed_iterations, !m.options_.disable_safety_checks,
-                         set_up);
+  internal::CheckCapture(
+      stream, caller, inner.fixed_iterations, !m.options_.disable_safety_checks, set_up,
+      m.options_.sparse_linear_solver_type != SparseLinearSolverType::BlockSparsePCG);
   problem.CheckDevice(caller.c_str(), stream, &m.device_);
   auto range = m.profiler_domain_.CreateDomainRange("Minimize");
   const MinimizerOptions &options = m.options_;

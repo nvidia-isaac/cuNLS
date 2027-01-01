@@ -517,8 +517,9 @@ MinimizerSummary SequentialQuadraticMinimizer::Minimize(cudaStream_t stream, Pro
                       internal::StructureSignature(problem) == structure_.signature;
   // A call captured into a CUDA graph must not synchronize or allocate. Checked before any
   // work, so the capture stays valid.
-  if (internal::CheckCapture(stream, "SequentialQuadraticMinimizer::Minimize", fixed,
-                             !base.disable_safety_checks, set_up)) {
+  if (internal::CheckCapture(
+          stream, "SequentialQuadraticMinimizer::Minimize", fixed, !base.disable_safety_checks,
+          set_up, base.sparse_linear_solver_type != SparseLinearSolverType::BlockSparsePCG)) {
     // Numeric differentiation builds and synchronizes its cache, and the alternating iterate
     // buffers change its inputs between calls: not capturable, for objective and constraint
     // batches alike.
