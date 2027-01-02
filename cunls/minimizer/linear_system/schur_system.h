@@ -265,8 +265,9 @@ class SchurSystem : public LinearSystem {
     dvector<int> value_offsets;      ///< Per block of S (upper): its first value (row-major).
     dvector<int> rr_factor;          ///< Per C^R item: its factor.
     dvector<int> rr_slots;           ///< Per C^R item: slot a | slot b << 8 | transposed << 16.
-    dvector<int> rr_block;           ///< Per C^R item: its block of S (-1 if off-diagonal in implicit).
+    dvector<int> rr_block;           ///< Per C^R item: its block of S.
     dvector<int2> rr_state_pair;     ///< Per C^R item: (state_a, state_b) retained block indices.
+    dvector<int2> rr_off_blocks;     ///< Unique off-diagonal (row < col) C^R blocks in implicit mode.
     dvector<int> col_natural;        ///< Per column of S: column of the full system.
     dvector<int> col_diagonal;       ///< Per column of S: position of its diagonal value.
     dvector<int> csr_source;         ///< Per nonzero of the scalar CSR: position in the values.

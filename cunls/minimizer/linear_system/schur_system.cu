@@ -21,6 +21,7 @@
 #include <climits>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
+#include <cub/device/device_select.cuh>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1304,12 +1305,118 @@ __global__ void DecodeRrStatePairsKernel(int num_rr, const unsigned long long *r
   rr_state_pair[i] = transposed ? make_int2(col, row) : make_int2(row, col);
 }
 
-/** Keeps only diagonal (state_a == state_b) C^R items; marks off-diagonal items -1. */
-__global__ void MarkDiagonalRrKernel(int num_rr, const int2 *rr_state_pair, int *rr_block) {
+/** Marks off-diagonal C^R keys with a 0/1 flag (row < col) for CUB selection. */
+__global__ void FlagOffDiagRrKernel(int num_rr, const unsigned long long *rr_keys, int block_bits,
+                                    uint8_t *flags) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= num_rr) return;
-  const int2 ab = rr_state_pair[i];
-  rr_block[i] = (ab.x == ab.y) ? ab.x : -1;
+  const unsigned long long mask = (1ull << block_bits) - 1ull;
+  const int row = static_cast<int>(rr_keys[i] >> block_bits);
+  const int col = static_cast<int>(rr_keys[i] & mask);
+  flags[i] = (row != col) ? 1 : 0;
+}
+
+/** Unpacks unique off-diagonal C^R keys into (row, col) pairs and writes their block sizes. */
+__global__ void UnpackOffDiagRrBlocksKernel(int num_off, int num_diag,
+                                            const unsigned long long *unique_off_keys,
+                                            int block_bits, const int *block_dim,
+                                            int2 *rr_off_blocks, int *block_sizes) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= num_off) return;
+  const unsigned long long mask = (1ull << block_bits) - 1ull;
+  const int row = static_cast<int>(unique_off_keys[k] >> block_bits);
+  const int col = static_cast<int>(unique_off_keys[k] & mask);
+  rr_off_blocks[k] = make_int2(row, col);
+  block_sizes[num_diag + k] = block_dim[row] * block_dim[col];
+}
+
+/** Maps each C^R item to its block index: diagonal [0..NB-1], off-diagonal [NB..NB+NB_off-1]. */
+__global__ void MapRrBlocksKernel(int num_rr, const unsigned long long *rr_keys, int block_bits,
+                                  int num_diag, const unsigned long long *unique_off_keys,
+                                  int num_off, int *rr_block) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_rr) return;
+  const unsigned long long key = rr_keys[i];
+  const unsigned long long mask = (1ull << block_bits) - 1ull;
+  const int row = static_cast<int>(key >> block_bits);
+  const int col = static_cast<int>(key & mask);
+  if (row == col) {
+    rr_block[i] = row;
+    return;
+  }
+  int lo = 0, hi = num_off;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (unique_off_keys[mid] < key) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  rr_block[i] = num_diag + lo;
+}
+
+/** Applies assembled off-diagonal C^R blocks (row < col) in s_values_: y_p += B x_q, y_q += Bᵀ x_p. */
+__global__ void ApplyOffDiagonalRrBlocksMatvecKernel(int num_off, int num_diag,
+                                                     const int2 *__restrict__ rr_off_blocks,
+                                                     const int *__restrict__ state_dim,
+                                                     const int *__restrict__ state_col,
+                                                     const int *__restrict__ value_offsets,
+                                                     const float *__restrict__ s_values,
+                                                     const float *__restrict__ x, float *y) {
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= num_off) return;
+  const int2 pq = rr_off_blocks[k];
+  const int p = pq.x, q = pq.y;
+  const int dp = state_dim[p], dq = state_dim[q];
+  const int cp = state_col[p], cq = state_col[q];
+  const float *B = s_values + value_offsets[num_diag + k];
+  float xq[kMaxImplicitBlockDim];
+  for (int c = 0; c < dq; ++c) xq[c] = x[cq + c];
+  for (int r = 0; r < dp; ++r) {
+    float acc = 0.f;
+    for (int c = 0; c < dq; ++c) acc += B[r * dq + c] * xq[c];
+    if (acc != 0.f) atomicAdd(y + cp + r, acc);
+  }
+  float xp[kMaxImplicitBlockDim];
+  for (int r = 0; r < dp; ++r) xp[r] = x[cp + r];
+  for (int c = 0; c < dq; ++c) {
+    float acc = 0.f;
+    for (int r = 0; r < dp; ++r) acc += B[r * dq + c] * xp[r];
+    if (acc != 0.f) atomicAdd(y + cq + c, acc);
+  }
+}
+
+/** Pose-major coalesced pass over pairs: t_l += V_plᵀ x_p (100% coalesced float4 loads of pair_v_). */
+template <int DE, int DP>
+__global__ void __launch_bounds__(kThreads)
+    ImplicitSchurVtPoseMajorKernel(int num_pairs, const int *__restrict__ pm_pair,
+                                   const int *__restrict__ pair_landmark,
+                                   const int *__restrict__ pair_block,
+                                   const int *__restrict__ block_col,
+                                   const float *__restrict__ pair_v,
+                                   const float *__restrict__ x, float *landmark_t) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= num_pairs) return;
+  const int pair = pm_pair[t];
+  const int p = pair_block[pair];
+  const int l = pair_landmark[pair];
+  const int c0 = block_col[p];
+  float out[DE];
+#pragma unroll
+  for (int j = 0; j < DE; ++j) out[j] = 0.f;
+#pragma unroll
+  for (int r = 0; r < DP; ++r) {
+    const float xr = x[c0 + r];
+    float vr[DE];
+    VRow<DE>::Load(pair_v + (static_cast<long long>(t) * DP + r) * VRow<DE>::kFloats, vr);
+#pragma unroll
+    for (int j = 0; j < DE; ++j) out[j] += vr[j] * xr;
+  }
+#pragma unroll
+  for (int j = 0; j < DE; ++j) {
+    if (out[j] != 0.f) atomicAdd(landmark_t + static_cast<long long>(l) * DE + j, out[j]);
+  }
 }
 
 /** Applies the assembled diagonal blocks S_pp directly: y_p = S_pp x_p (no FP32 cancellation). */
@@ -1384,37 +1491,6 @@ __global__ void OffDiagonalRetainedMatvecKernel(
       }
     }
   }
-}
-
-/** One thread per landmark: t_l = Σ_q V_qlᵀ x_q. */
-template <int DE, int DP>
-__global__ void ImplicitSchurVtKernel(int num_landmarks,
-                                      const int *__restrict__ landmark_pair_offsets,
-                                      const int *__restrict__ pair_block,
-                                      const int *__restrict__ pair_pm,
-                                      const int *__restrict__ block_col,
-                                      const float *__restrict__ pair_v,
-                                      const float *__restrict__ x,
-                                      float *__restrict__ landmark_t) {
-  const int l = blockIdx.x * blockDim.x + threadIdx.x;
-  if (l >= num_landmarks) return;
-  float t[DE];
-#pragma unroll
-  for (int j = 0; j < DE; ++j) t[j] = 0.f;
-  for (int pair = landmark_pair_offsets[l]; pair < landmark_pair_offsets[l + 1]; ++pair) {
-    const int c0 = block_col[pair_block[pair]];
-    const int pm = pair_pm[pair];
-#pragma unroll
-    for (int r = 0; r < DP; ++r) {
-      const float xr = x[c0 + r];
-      float vr[DE];
-      VRow<DE>::Load(pair_v + (static_cast<long long>(pm) * DP + r) * VRow<DE>::kFloats, vr);
-#pragma unroll
-      for (int j = 0; j < DE; ++j) t[j] += vr[j] * xr;
-    }
-  }
-#pragma unroll
-  for (int j = 0; j < DE; ++j) landmark_t[static_cast<long long>(l) * DE + j] = t[j];
 }
 
 /** Pose-major pass over pairs: y_p -= Σ_l V_pl (t_l - V_plᵀ x_p) (off-diagonal only; self-term
@@ -2341,26 +2417,80 @@ void SchurSystem::BuildReducedCsr(cudaStream_t stream, SetupScratch &scratch) {
   }
 }
 
-/** Diagonal-only block pattern of S_pp for matrix-free ImplicitSchur PCG. */
+/** Diagonal + direct retained-retained (C^R) block pattern for matrix-free ImplicitSchur PCG
+ * (no covisibility cliques; memory stays O(observations + states)). */
 void SchurSystem::BuildDiagonalPattern(cudaStream_t stream, SetupScratch &scratch) {
   dvector<uint8_t> &temp = scratch.temp;
   const int NB = NumRetainedStates(), R = scratch.num_rr;
+
+  // Deduplicate off-diagonal C^R keys (e.g. pose-camera pairs: O(N_states), never O(N^2) cliques).
+  int NB_off = 0;
+  dvector<unsigned long long> unique_off_keys;
+  if (R > 0) {
+    dvector<uint8_t> off_flags(R);
+    FlagOffDiagRrKernel<<<Blocks(R), kThreads, 0, stream>>>(
+        R, scratch.rr_keys.data(), scratch.block_bits, off_flags.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+    dvector<unsigned long long> off_keys(R);
+    dvector<int> num_selected(0, 1);
+    size_t bytes = 0;
+    THROW_ON_CUDA_ERROR(cub::DeviceSelect::Flagged(nullptr, bytes, scratch.rr_keys.data(),
+                                                   off_flags.data(), off_keys.data(),
+                                                   num_selected.data(), R, stream));
+    if (temp.size() < bytes) temp.resize(bytes);
+    THROW_ON_CUDA_ERROR(cub::DeviceSelect::Flagged(temp.data(), bytes, scratch.rr_keys.data(),
+                                                   off_flags.data(), off_keys.data(),
+                                                   num_selected.data(), R, stream));
+    const int num_off_raw = ReadBack(stream, num_selected.data());
+    if (num_off_raw > 0) {
+      dvector<unsigned long long> sorted_off(num_off_raw);
+      size_t sort_bytes = 0;
+      THROW_ON_CUDA_ERROR(cub::DeviceRadixSort::SortKeys(
+          nullptr, sort_bytes, off_keys.data(), sorted_off.data(), num_off_raw, 0,
+          2 * scratch.block_bits, stream));
+      if (temp.size() < sort_bytes) temp.resize(sort_bytes);
+      THROW_ON_CUDA_ERROR(cub::DeviceRadixSort::SortKeys(
+          temp.data(), sort_bytes, off_keys.data(), sorted_off.data(), num_off_raw, 0,
+          2 * scratch.block_bits, stream));
+      unique_off_keys.resize(num_off_raw);
+      size_t uniq_bytes = 0;
+      THROW_ON_CUDA_ERROR(cub::DeviceSelect::Unique(nullptr, uniq_bytes, sorted_off.data(),
+                                                    unique_off_keys.data(), num_selected.data(),
+                                                    num_off_raw, stream));
+      if (temp.size() < uniq_bytes) temp.resize(uniq_bytes);
+      THROW_ON_CUDA_ERROR(cub::DeviceSelect::Unique(temp.data(), uniq_bytes, sorted_off.data(),
+                                                    unique_off_keys.data(), num_selected.data(),
+                                                    num_off_raw, stream));
+      NB_off = ReadBack(stream, num_selected.data());
+    }
+  }
+
+  const int total_blocks = NB + NB_off;
   pattern_.state_diagonal.resize(NB);
-  pattern_.value_offsets.resize(NB + 1);
-  dvector<int> block_sizes(NB + 1);
-  THROW_ON_CUDA_ERROR(cudaMemsetAsync(block_sizes.data(), 0, (NB + 1) * sizeof(int), stream));
+  pattern_.rr_off_blocks.resize(NB_off);
+  pattern_.value_offsets.resize(total_blocks + 1);
+  dvector<int> block_sizes(total_blocks + 1);
+  THROW_ON_CUDA_ERROR(
+      cudaMemsetAsync(block_sizes.data(), 0, (total_blocks + 1) * sizeof(int), stream));
   if (NB > 0) {
     DiagBlockSizesKernel<<<Blocks(NB), kThreads, 0, stream>>>(
         NB, scratch.block_dim.data(), pattern_.state_diagonal.data(), block_sizes.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
-  ExclusiveSum(stream, temp, block_sizes.data(), pattern_.value_offsets.data(), NB + 1);
-  scratch.num_s_blocks = NB;
-  scratch.num_values = static_cast<int>(pcg_.total_diag_floats);
+  if (NB_off > 0) {
+    UnpackOffDiagRrBlocksKernel<<<Blocks(NB_off), kThreads, 0, stream>>>(
+        NB_off, NB, unique_off_keys.data(), scratch.block_bits, scratch.block_dim.data(),
+        pattern_.rr_off_blocks.data(), block_sizes.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
+  ExclusiveSum(stream, temp, block_sizes.data(), pattern_.value_offsets.data(), total_blocks + 1);
+  scratch.num_s_blocks = total_blocks;
+  scratch.num_values = ReadBack(stream, pattern_.value_offsets.data() + total_blocks);
   pattern_.rr_block.resize(R);
   if (R > 0) {
-    MarkDiagonalRrKernel<<<Blocks(R), kThreads, 0, stream>>>(R, pattern_.rr_state_pair.data(),
-                                                             pattern_.rr_block.data());
+    MapRrBlocksKernel<<<Blocks(R), kThreads, 0, stream>>>(
+        R, scratch.rr_keys.data(), scratch.block_bits, NB,
+        NB_off > 0 ? unique_off_keys.data() : nullptr, NB_off, pattern_.rr_block.data());
     THROW_ON_CUDA_ERROR(cudaGetLastError());
   }
   pattern_.col_natural.resize(num_retained_cols_);
@@ -2390,7 +2520,7 @@ void SchurSystem::AllocateNumericBuffers(cudaStream_t stream, const SetupScratch
                                         NB * sizeof(int), cudaMemcpyDeviceToDevice, stream));
   }
   if (implicit_) {
-    pcg_.precond_factors.resize(scratch.num_values);
+    pcg_.precond_factors.resize(static_cast<size_t>(pcg_.total_diag_floats));
     pcg_.r.resize(num_retained_cols_);
     pcg_.z.resize(num_retained_cols_);
     pcg_.p.resize(num_retained_cols_);
@@ -2540,27 +2670,41 @@ void SchurSystem::MultiplyReduced(cudaStream_t stream, const dvector<float> &x,
       pattern_.value_offsets.data(), s_values_.data(), x.data(), y.data());
   THROW_ON_CUDA_ERROR(cudaGetLastError());
 
-  // 2. Off-diagonal C_pq x_q across distinct retained state pairs.
-  const int num_rr = static_cast<int>(pattern_.rr_factor.size());
-  if (num_rr > 0) {
-    OffDiagonalRetainedMatvecKernel<<<Blocks(num_rr), kThreads, 0, stream>>>(
-        num_rr, pattern_.rr_factor.data(), pattern_.rr_slots.data(),
-        pattern_.rr_state_pair.data(), factors_.batches.data(), NumBatches(),
-        factors_.slot_sizes.data(), factors_.slot_offsets.data(), structure_.FactorCols().data(),
-        factors_.item.data(), pattern_.state_col.data(), jacobians_, mod, x.data(), y.data());
-    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  // 2. Off-diagonal C^R blocks: pre-assembled O(N_states) blocks in implicit mode (zero cliques),
+  //    or direct factor-slot matvec when called on an explicit-mode SchurSystem.
+  if (implicit_) {
+    const int num_off = static_cast<int>(pattern_.rr_off_blocks.size());
+    if (num_off > 0) {
+      ApplyOffDiagonalRrBlocksMatvecKernel<<<Blocks(num_off), kThreads, 0, stream>>>(
+          num_off, NB, pattern_.rr_off_blocks.data(), pcg_.state_dim.data(),
+          pattern_.state_col.data(), pattern_.value_offsets.data(), s_values_.data(), x.data(),
+          y.data());
+      THROW_ON_CUDA_ERROR(cudaGetLastError());
+    }
+  } else {
+    const int num_rr = static_cast<int>(pattern_.rr_factor.size());
+    if (num_rr > 0) {
+      OffDiagonalRetainedMatvecKernel<<<Blocks(num_rr), kThreads, 0, stream>>>(
+          num_rr, pattern_.rr_factor.data(), pattern_.rr_slots.data(),
+          pattern_.rr_state_pair.data(), factors_.batches.data(), NumBatches(),
+          factors_.slot_sizes.data(), factors_.slot_offsets.data(), structure_.FactorCols().data(),
+          factors_.item.data(), pattern_.state_col.data(), jacobians_, mod, x.data(), y.data());
+      THROW_ON_CUDA_ERROR(cudaGetLastError());
+    }
   }
 
-  // 3. Off-diagonal Schur terms: y_p -= Σ_l V_pl (t_l - V_plᵀ x_p).
+  // 3. Off-diagonal Schur terms: pose-major coalesced t_l = Σ_q V_qlᵀ x_q, then
+  //    y_p -= Σ_l V_pl (t_l - V_plᵀ x_p).
   if (NumPairs() > 0) {
-    if (static_cast<int>(pcg_.landmark_t.size()) != NumLandmarks() * landmark_dim_) {
-      pcg_.landmark_t.resize(static_cast<size_t>(NumLandmarks()) * landmark_dim_);
+    const size_t lt_size = static_cast<size_t>(NumLandmarks()) * landmark_dim_;
+    if (pcg_.landmark_t.size() != lt_size) {
+      pcg_.landmark_t.resize(lt_size);
     }
+    THROW_ON_CUDA_ERROR(cudaMemsetAsync(pcg_.landmark_t.data(), 0, lt_size * sizeof(float), stream));
     SCHUR_DISPATCH_DIMS(landmark_dim_, pair_block_dim_, {
-      ImplicitSchurVtKernel<DE, DP><<<Blocks(NumLandmarks()), kThreads, 0, stream>>>(
-          NumLandmarks(), pairs_.landmark_offsets.data(), pairs_.state.data(),
-          pairs_.pose_major_position.data(), pattern_.state_col.data(), pair_v_.data(), x.data(),
-          pcg_.landmark_t.data());
+      ImplicitSchurVtPoseMajorKernel<DE, DP><<<Blocks(NumPairs()), kThreads, 0, stream>>>(
+          NumPairs(), pairs_.pose_major.data(), pairs_.landmark.data(), pairs_.state.data(),
+          pattern_.state_col.data(), pair_v_.data(), x.data(), pcg_.landmark_t.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       ImplicitSchurSubtractOffDiagVKernel<DE, DP><<<Blocks(NumPairs()), kThreads, 0, stream>>>(
           NumPairs(), pairs_.pose_major.data(), pairs_.landmark.data(), pairs_.state.data(),
