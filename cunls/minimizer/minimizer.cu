@@ -266,7 +266,7 @@ bool StreamIsCapturing(cudaStream_t stream) {
 }
 
 bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
-                  bool safety_checks, bool set_up) {
+                  bool safety_checks, bool set_up, bool solver_capturable) {
   if (!StreamIsCapturing(stream)) {
     return false;
   }
@@ -281,6 +281,11 @@ bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time
           "the solver safety checks read failures back after every solve (got "
           "disable_safety_checks=false, expected true). Fix: set "
           "MinimizerOptions::disable_safety_checks, or solve outside the capture.";
+  } else if (!solver_capturable) {
+    msg = capturing +
+          "the selected linear solver synchronizes per solve (got a non-capturable PCG solver, "
+          "expected a graph-capturable solver). Fix: use LinearSystemType::SchurComplement or "
+          "Assembled with BlockSparseCholesky for captured calls, or solve outside the capture.";
   } else if (!set_up) {
     msg = capturing +
           "this call sets up the problem's structure, which synchronizes (got a problem that is "
@@ -341,6 +346,10 @@ std::unique_ptr<LinearSystem> CreateLinearSystem(const MinimizerOptions &options
       }
       return std::make_unique<SchurSystem>(
           create_solver(SparseLinearSolverType::BlockSparseCholesky),
+          !options.disable_safety_checks);
+    case LinearSystemType::ImplicitSchur:
+      return std::make_unique<SchurSystem>(
+          options.sparse_linear_solver_config.block_sparse_pcg_options,
           !options.disable_safety_checks);
   }
   throw std::invalid_argument("MinimizerOptions::linear_system: unknown LinearSystemType");
@@ -680,8 +689,12 @@ MinimizerSummary internal::InnerMinimize(internal::UnconstrainedMinimizer &m, cu
                       StructureSignature(problem) == structure.signature;
   // A call captured into a CUDA graph must not synchronize or allocate. Checked
   // before any work, so the capture stays valid.
+  const bool solver_capturable =
+      m.options_.linear_system != LinearSystemType::ImplicitSchur &&
+      !(m.options_.linear_system == LinearSystemType::Assembled &&
+        m.options_.sparse_linear_solver_type == SparseLinearSolverType::BlockSparsePCG);
   internal::CheckCapture(stream, caller, inner.fixed_iterations, !m.options_.disable_safety_checks,
-                         set_up);
+                         set_up, solver_capturable);
   problem.CheckDevice(caller.c_str(), stream, &m.device_);
   auto range = m.profiler_domain_.CreateDomainRange("Minimize");
   const MinimizerOptions &options = m.options_;

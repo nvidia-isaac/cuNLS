@@ -46,6 +46,17 @@ enum class LinearSystemType {
    * states per landmark.
    */
   SchurComplement,
+  /**
+   * Matrix-free Schur complement solved by block-Jacobi preconditioned
+   * conjugate gradient (tuned via BlockSparsePCGOptions: max_iterations,
+   * relative_tolerance, absolute_tolerance, pivot_floor, check_period).
+   * Eliminates the landmark batches of Problem::SetEliminatedStateBatches like
+   * SchurComplement without forming off-diagonal blocks of S or its
+   * covisibility graph, keeping memory O(observations + states) for large,
+   * densely connected bundle adjustment problems. Uses host-polled convergence
+   * checks (not CUDA graph-capturable) and whole-batch PCG reductions.
+   */
+  ImplicitSchur,
 };
 
 /**

@@ -849,10 +849,12 @@ criterion is applied per subproblem.
   ``LinearSystemType::SchurComplement``. See :doc:`../linear_solvers`.
 - **linear_system** [in]: How each iteration's linear system is formed:
   ``LinearSystemType::Assembled`` (the full normal equations, solved with
-  ``sparse_linear_solver_type``) or ``LinearSystemType::SchurComplement`` (the
+  ``sparse_linear_solver_type``), ``LinearSystemType::SchurComplement`` (the
   states of :cpp:func:`Problem::SetEliminatedStateBatches` eliminated, the
-  reduced system factored with ``BlockSparseCholesky``). Default:
-  ``Assembled``.
+  reduced system factored with ``BlockSparseCholesky``), or
+  ``LinearSystemType::ImplicitSchur`` (matrix-free Schur complement solved with
+  block-Jacobi PCG using ``block_sparse_pcg_options``, without assembling
+  off-diagonal blocks of :math:`S`). Default: ``Assembled``.
 - **sparse_linear_solver_config** [in]: Backend-specific options. For
   ``BlockSparsePCG`` contains :code:`block_sparse_pcg_options`
   (``block_size`` / ``block_layout``, ``max_iterations``,

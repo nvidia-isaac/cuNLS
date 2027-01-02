@@ -22,7 +22,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "cunls/common/pinned_vector.h"
 #include "cunls/common/types.h"
+#include "cunls/linear_solver/block_sparse_pcg_solver.h"
 #include "cunls/linear_solver/sparse_linear_solver.h"
 #include "cunls/minimizer/linear_system/hessian_structure.h"
 #include "cunls/minimizer/linear_system/linear_system.h"
@@ -58,7 +60,7 @@ struct ColumnRange {
 
 /**
  * @brief The linear system with the landmark states eliminated
- * (LinearSystemType::SchurComplement).
+ * (LinearSystemType::SchurComplement or LinearSystemType::ImplicitSchur).
  *
  * (Here S is the Schur complement; the column scale of LinearSystem is
  * applied to the full system before the elimination.)
@@ -80,29 +82,24 @@ struct ColumnRange {
  *                                               no large-minus-large cancellation)
  *     S_pq = C^R_pq - Σ_i V_pi V_qiᵀ,           g_p = b_r,p - Σ_i V_pi h_i.
  *
- * S (upper block triangle, variable block sizes) is expanded to the full
- * scalar CSR and solved with BlockSparseCholeskySolver (CreateLinearSystem;
- * S is sparse, and banded for visual-inertial chains, so a dense
- * factorization does not scale and an iterative one is not exact enough).
+ * In explicit mode (SchurComplement), S (upper block triangle) is expanded to
+ * scalar CSR and solved with the provided SparseLinearSolverPtr. In matrix-free
+ * mode (ImplicitSchur), only the diagonal blocks S_pp are formed (retained
+ * state tangent sizes must be <= 16), and S x_r = g is solved by GPU
+ * block-Jacobi PCG using MultiplyReduced() without assembling off-diagonal
+ * blocks of S or enumerating covisibility cliques.
  *
  * Requirements (checked in Initialize()): every factor touches at most one
  * free landmark; landmarks have tangent size 1 to 3; the retained states that
  * share factors with landmarks all have one tangent size, 3, 6 or 9. Other
- * factors (between retained states only) may have any shape.
- *
- * Work per Solve() (P pairs, L landmarks, Σ k_i² clique products):
- *   - pose-major pass over the pairs: contract the pair's Jacobians, eliminate
- *     the landmark (3x3 Cholesky in registers), write V, and reduce the
- *     diagonal brackets and g with warp-segmented sums (one atomic per
- *     retained state and warp);
- *   - landmark-major pass: one warp per landmark forms -V_pi V_qiᵀ for every
- *     pair of its observations from shared memory, with coalesced atomics;
- *   - the backend solve of S, then one thread per landmark back-substitutes.
+ * factors (between retained states only) may have any shape (<= 16 in
+ * ImplicitSchur mode).
  */
 class SchurSystem : public LinearSystem {
  public:
   /**
-   * @brief Takes ownership of the solver of the reduced system.
+   * @brief Takes ownership of the solver of the reduced system
+   * (LinearSystemType::SchurComplement).
    *
    * @param solver Solver of the reduced system S.
    * @param check_failures Read back, after every Solve(), whether a landmark
@@ -112,6 +109,26 @@ class SchurSystem : public LinearSystem {
    *        landmark makes the step NaN, which the minimizer rejects.
    */
   SchurSystem(SparseLinearSolverPtr solver, bool check_failures);
+
+  /**
+   * @brief Matrix-free Schur complement solved by block-Jacobi PCG
+   * (LinearSystemType::ImplicitSchur).
+   *
+   * Never assembles off-diagonal blocks of S or the covisibility clique graph:
+   * computes S x on the fly using the cancellation-free diagonal blocks S_pp
+   * plus off-diagonal C and -V Vᵀ terms, and preconditions with SPD LDLT
+   * factors of S_pp. Reads `max_iterations`, `relative_tolerance`,
+   * `absolute_tolerance`, `pivot_floor`, and `check_period` from
+   * `pcg_options`; rejects `deterministic_mode=true` (atomics are used in the
+   * matrix-free operator and reductions), non-positive `pivot_floor`, or
+   * invalid `check_period`. `block_size`, `block_layout`, and
+   * `hessian_product` are ignored because the preconditioner always matches
+   * the retained state blocks.
+   *
+   * @param pcg_options Convergence and preconditioner knobs.
+   * @param check_failures Same landmark failure check as the explicit overload.
+   */
+  SchurSystem(BlockSparsePCGOptions pcg_options, bool check_failures);
 
   /**
    * @brief Builds the elimination plan on the GPU: landmark and retained
@@ -163,6 +180,18 @@ class SchurSystem : public LinearSystem {
   void MultiplyHessian(cudaStream_t stream, const dvector<float> &x,
                        dvector<float> &y) const override;
 
+  /**
+   * @brief Matrix-free reduced product y = S x for the modifications and pair
+   * factors V of the last Solve().
+   *
+   * Applies the assembled diagonal blocks S_pp directly (avoiding FP32
+   * large-minus-large cancellation) plus off-diagonal C and -V Vᵀ terms.
+   * Valid in both SchurComplement and ImplicitSchur modes while the Jacobians
+   * of the last Assemble() and modifications of the last Factorize() remain
+   * live. Requires `x.size() == num_retained_cols_` and `&x != &y`.
+   */
+  void MultiplyReduced(cudaStream_t stream, const dvector<float> &x, dvector<float> &y) const;
+
  private:
   /// Temporaries shared by the setup phases (defined in the implementation).
   struct SetupScratch;
@@ -177,15 +206,19 @@ class SchurSystem : public LinearSystem {
   /** @brief The pose-major entries and the Jacobian evaluation order. */
   void BuildEvaluationOrder(cudaStream_t stream, const std::vector<bool> &reorderable,
                             SetupScratch &scratch);
-  /** @brief The block pattern of S and the maps that write into it. */
+  /** @brief The block pattern of S and the maps that write into it (explicit mode). */
   void BuildReducedPattern(cudaStream_t stream, SetupScratch &scratch);
-  /** @brief The scalar CSR of S handed to the solver. */
+  /** @brief The scalar CSR of S handed to the solver (explicit mode). */
   void BuildReducedCsr(cudaStream_t stream, SetupScratch &scratch);
+  /** @brief Diagonal-only block pattern of S_pp for block-Jacobi PCG (implicit mode). */
+  void BuildDiagonalPattern(cudaStream_t stream, SetupScratch &scratch);
   /** @brief The per-solve buffers. */
   void AllocateNumericBuffers(cudaStream_t stream, const SetupScratch &scratch);
 
-  /** @brief Builds S and g from the current Jacobians and the modifications of Factorize(). */
+  /** @brief Builds S (or S_pp in implicit mode) and g from the current Jacobians. */
   void FormReducedSystem(cudaStream_t stream, const dvector<float> &rhs);
+  /** @brief Matrix-free PCG solve of S x_r = g using diagonal blocks S_pp as preconditioner. */
+  bool SolveImplicitPcg(cudaStream_t stream);
 
   /** @brief Per residual batch and per factor: where its Jacobians, slots and landmark are. */
   struct FactorTables {
@@ -233,6 +266,8 @@ class SchurSystem : public LinearSystem {
     dvector<int> rr_factor;          ///< Per C^R item: its factor.
     dvector<int> rr_slots;           ///< Per C^R item: slot a | slot b << 8 | transposed << 16.
     dvector<int> rr_block;           ///< Per C^R item: its block of S.
+    dvector<int2> rr_state_pair;     ///< Per C^R item: (state_a, state_b) retained block indices.
+    dvector<int2> rr_off_blocks;     ///< Unique off-diagonal (row < col) C^R blocks in implicit mode.
     dvector<int> col_natural;        ///< Per column of S: column of the full system.
     dvector<int> col_diagonal;       ///< Per column of S: position of its diagonal value.
     dvector<int> csr_source;         ///< Per nonzero of the scalar CSR: position in the values.
@@ -244,7 +279,9 @@ class SchurSystem : public LinearSystem {
   int NumRetainedStates() const { return static_cast<int>(pattern_.state_col.size()); }
   int NumPairs() const { return static_cast<int>(pairs_.landmark.size()); }
 
-  SparseLinearSolverPtr solver_;       ///< Solver of the reduced system.
+  SparseLinearSolverPtr solver_;       ///< Solver of the reduced system (null in implicit mode).
+  bool implicit_ = false;              ///< True for LinearSystemType::ImplicitSchur.
+  BlockSparsePCGOptions pcg_options_;  ///< PCG knobs (implicit mode only).
   bool check_failures_ = false;        ///< See the constructor.
   SystemModifications modifications_;  ///< Of the last Factorize().
   JacobianLayout layout_;              ///< Layout() (Initialize()).
@@ -268,6 +305,25 @@ class SchurSystem : public LinearSystem {
   dvector<float> reduced_rhs_;        ///< g.
   dvector<float> reduced_step_;       ///< x_r.
   dvector<int> failure_;              ///< Nonzero: a landmark block failed to factor.
+
+  /** @brief Buffers used by matrix-free ImplicitSchur PCG and MultiplyReduced(). */
+  struct ImplicitPcgBuffers {
+    dvector<int> state_dim;           ///< Per retained state: tangent size (<= 16 in implicit).
+    dvector<float> precond_factors;   ///< In-place SPD LDLT of each retained state's diagonal block.
+    dvector<float> r;                 ///< PCG residual (num_retained_cols_).
+    dvector<float> z;                 ///< Preconditioned residual (num_retained_cols_).
+    dvector<float> p;                 ///< Search direction (num_retained_cols_).
+    dvector<float> Ap;                ///< S p (num_retained_cols_).
+    dvector<int2> pm_state_landmark;
+    mutable dvector<float> landmark_t;  ///< Vᵀ x per landmark (NumLandmarks() * landmark_dim_).
+    dvector<double> scalars;          ///< Double scalars: [rz_a, r_norm2, rz_b, pAp, b_norm2].
+    dvector<int> status;              ///< Device flags: [0] = breakdown, [1] = converged_early.
+    PinnedVector<double> host_norms;  ///< Pinned [r_norm2, b_norm2] for convergence polling.
+    PinnedVector<int> host_status;    ///< Pinned [breakdown, converged_early].
+    int max_state_dim = 0;            ///< Max tangent size among retained states (host-computed).
+    int64_t total_diag_floats = 0;    ///< Σ d_p² across retained states (host-computed).
+  };
+  ImplicitPcgBuffers pcg_;
 };
 
 }  // namespace cunls

@@ -541,7 +541,7 @@ bool StreamIsCapturing(cudaStream_t stream);
  * @return Whether the stream is being captured (the call passed the checks).
  */
 bool CheckCapture(cudaStream_t stream, const std::string &caller, bool real_time,
-                  bool safety_checks, bool set_up);
+                  bool safety_checks, bool set_up, bool solver_capturable = true);
 
 /**
  * @brief The problem Minimizer::Initialize() set up last (null while none is, or

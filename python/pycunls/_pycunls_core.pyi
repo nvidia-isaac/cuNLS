@@ -115,6 +115,11 @@ class LinearSystemType(enum.Enum):
     Eliminate the state batches of Problem.set_eliminated_state_batches (the landmarks of a bundle adjustment) and solve the reduced system with the built-in supernodal Cholesky (BlockSparseCholesky; sparse_linear_solver_type is not used).
     """
 
+    ImplicitSchur = 2
+    """
+    Matrix-free Schur complement solved by block-Jacobi PCG without assembling off-diagonal blocks of S or its covisibility graph, keeping memory O(observations + states). Uses host-polled convergence checks (not CUDA graph-capturable) and whole-batch reductions.
+    """
+
 class ColumnScaling(enum.Enum):
     """
     Diagonal scaling of the normal equations: none, or hessian_diagonal (S = diag(H)^-1/2, i.e. 1 / |J column|), which helps when parameters have very different scales.
