@@ -18,6 +18,8 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <climits>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
@@ -35,6 +37,8 @@
 
 namespace cunls {
 namespace {
+
+
 
 using internal::schur::BatchGeometry;
 using internal::schur::ColumnRange;
@@ -1388,19 +1392,25 @@ __global__ void ApplyOffDiagonalRrBlocksMatvecKernel(int num_off, int num_diag,
 }
 
 /** Pose-major coalesced pass over pairs: t_l += V_plᵀ x_p (100% coalesced float4 loads of pair_v_). */
+__global__ void BuildPmStateLandmarkKernel(int num_pairs, const int *pm_pair,
+                                           const int *pair_block, const int *pair_landmark,
+                                           int2 *pm_state_landmark) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= num_pairs) return;
+  const int pair = pm_pair[t];
+  pm_state_landmark[t] = make_int2(pair_block[pair], pair_landmark[pair]);
+}
+
 template <int DE, int DP>
 __global__ void __launch_bounds__(kThreads)
-    ImplicitSchurVtPoseMajorKernel(int num_pairs, const int *__restrict__ pm_pair,
-                                   const int *__restrict__ pair_landmark,
-                                   const int *__restrict__ pair_block,
+    ImplicitSchurVtPoseMajorKernel(int num_pairs, const int2 *__restrict__ pm_state_landmark,
                                    const int *__restrict__ block_col,
                                    const float *__restrict__ pair_v,
                                    const float *__restrict__ x, float *landmark_t) {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= num_pairs) return;
-  const int pair = pm_pair[t];
-  const int p = pair_block[pair];
-  const int l = pair_landmark[pair];
+  const int2 pl = pm_state_landmark[t];
+  const int p = pl.x, l = pl.y;
   const int c0 = block_col[p];
   float out[DE];
 #pragma unroll
@@ -1497,9 +1507,7 @@ __global__ void OffDiagonalRetainedMatvecKernel(
  * already lives in diagonal block S_pp). */
 template <int DE, int DP>
 __global__ void __launch_bounds__(kThreads)
-    ImplicitSchurSubtractOffDiagVKernel(int num_pairs, const int *__restrict__ pm_pair,
-                                        const int *__restrict__ pair_landmark,
-                                        const int *__restrict__ pair_block,
+    ImplicitSchurSubtractOffDiagVKernel(int num_pairs, const int2 *__restrict__ pm_state_landmark,
                                         const int *__restrict__ block_col,
                                         const float *__restrict__ pair_v,
                                         const float *__restrict__ landmark_t,
@@ -1511,9 +1519,9 @@ __global__ void __launch_bounds__(kThreads)
   for (int r = 0; r < DP; ++r) acc[r] = 0.f;
   int p = -1 - lane;
   if (t < num_pairs) {
-    const int pair = pm_pair[t];
-    p = pair_block[pair];
-    const int l = pair_landmark[pair];
+    const int2 pl = pm_state_landmark[t];
+    p = pl.x;
+    const int l = pl.y;
     const int c0 = block_col[p];
     float tl[DE];
 #pragma unroll
@@ -2519,6 +2527,13 @@ void SchurSystem::AllocateNumericBuffers(cudaStream_t stream, const SetupScratch
     THROW_ON_CUDA_ERROR(cudaMemcpyAsync(pcg_.state_dim.data(), scratch.block_dim.data(),
                                         NB * sizeof(int), cudaMemcpyDeviceToDevice, stream));
   }
+  pcg_.pm_state_landmark.resize(P);
+  if (P > 0) {
+    BuildPmStateLandmarkKernel<<<Blocks(P), kThreads, 0, stream>>>(
+        P, pairs_.pose_major.data(), pairs_.state.data(), pairs_.landmark.data(),
+        pcg_.pm_state_landmark.data());
+    THROW_ON_CUDA_ERROR(cudaGetLastError());
+  }
   if (implicit_) {
     pcg_.precond_factors.resize(static_cast<size_t>(pcg_.total_diag_floats));
     pcg_.r.resize(num_retained_cols_);
@@ -2703,12 +2718,12 @@ void SchurSystem::MultiplyReduced(cudaStream_t stream, const dvector<float> &x,
     THROW_ON_CUDA_ERROR(cudaMemsetAsync(pcg_.landmark_t.data(), 0, lt_size * sizeof(float), stream));
     SCHUR_DISPATCH_DIMS(landmark_dim_, pair_block_dim_, {
       ImplicitSchurVtPoseMajorKernel<DE, DP><<<Blocks(NumPairs()), kThreads, 0, stream>>>(
-          NumPairs(), pairs_.pose_major.data(), pairs_.landmark.data(), pairs_.state.data(),
-          pattern_.state_col.data(), pair_v_.data(), x.data(), pcg_.landmark_t.data());
+          NumPairs(), pcg_.pm_state_landmark.data(), pattern_.state_col.data(), pair_v_.data(),
+          x.data(), pcg_.landmark_t.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
       ImplicitSchurSubtractOffDiagVKernel<DE, DP><<<Blocks(NumPairs()), kThreads, 0, stream>>>(
-          NumPairs(), pairs_.pose_major.data(), pairs_.landmark.data(), pairs_.state.data(),
-          pattern_.state_col.data(), pair_v_.data(), pcg_.landmark_t.data(), x.data(), y.data());
+          NumPairs(), pcg_.pm_state_landmark.data(), pattern_.state_col.data(), pair_v_.data(),
+          pcg_.landmark_t.data(), x.data(), y.data());
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     });
   }
@@ -2866,7 +2881,6 @@ bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<
   if (implicit_) {
     ok = SolveImplicitPcg(stream);
   } else {
-    // The reduced matrix into the solver's storage, then its factorization and solve.
     const SolverMatrixStorage storage = solver_->MatrixStorage(stream);
     const size_t nnz = reduced_.values.size();
     if (nnz > 0) {
@@ -2879,8 +2893,6 @@ bool SchurSystem::Solve(cudaStream_t stream, const dvector<float> &rhs, dvector<
       }
       THROW_ON_CUDA_ERROR(cudaGetLastError());
     }
-    // A failure still gives a step: its entries that depend on a failed pivot are non-finite
-    // (SparseLinearSolver::Solve), so only those subproblems' steps are rejected.
     const bool factored = solver_->Factorize(stream, nullptr);
     ok = solver_->Solve(stream, reduced_rhs_, reduced_step_) && factored;
   }

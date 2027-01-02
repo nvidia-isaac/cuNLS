@@ -314,6 +314,7 @@ class SchurSystem : public LinearSystem {
     dvector<float> z;                 ///< Preconditioned residual (num_retained_cols_).
     dvector<float> p;                 ///< Search direction (num_retained_cols_).
     dvector<float> Ap;                ///< S p (num_retained_cols_).
+    dvector<int2> pm_state_landmark;
     mutable dvector<float> landmark_t;  ///< Vᵀ x per landmark (NumLandmarks() * landmark_dim_).
     dvector<double> scalars;          ///< Double scalars: [rz_a, r_norm2, rz_b, pAp, b_norm2].
     dvector<int> status;              ///< Device flags: [0] = breakdown, [1] = converged_early.
